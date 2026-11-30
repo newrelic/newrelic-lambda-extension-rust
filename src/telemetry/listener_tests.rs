@@ -212,7 +212,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use crate::config::ExtensionConfig;
     use crate::newrelic::client::NewRelicClient;
-    use crate::telemetry::listener::setup_telemetry_listener;
+    use crate::telemetry::listener::{setup_telemetry_listener, setup_telemetry_listener_on_port};
 
     /// Helper: create default processors for listener tests
     fn create_test_processors() -> (
@@ -258,6 +258,47 @@ mod tests {
 
         assert_ne!(addr.port(), 0, "Should bind to a real port");
 
+        clear_telemetry_state();
+    }
+
+    /// Pick a currently free port (tiny race window before we bind it; fine for a test).
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port()
+    }
+
+    // The NR-643710 fix depends on the listener binding the exact port it is asked for,
+    // so the subscription destination is identical after a restart.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn test_setup_telemetry_listener_on_port_binds_requested_port() {
+        clear_telemetry_state();
+        let (log_processor, platform_processor) = create_test_processors();
+        let port = free_port();
+
+        let addr = setup_telemetry_listener_on_port(port, log_processor, platform_processor, false, false)
+            .await
+            .expect("listener should bind the requested port");
+
+        assert_eq!(addr.port(), port);
+        clear_telemetry_state();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn test_setup_telemetry_listener_on_port_error_names_the_port() {
+        clear_telemetry_state();
+        let (log_processor, platform_processor) = create_test_processors();
+        let port = free_port();
+        setup_telemetry_listener_on_port(port, log_processor.clone(), platform_processor.clone(), false, false)
+            .await
+            .expect("first bind should succeed");
+
+        let err = setup_telemetry_listener_on_port(port, log_processor, platform_processor, false, false)
+            .await
+            .expect_err("second bind on the same port must fail");
+
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(err.to_string().contains(&port.to_string()), "error should name the port: {err}");
         clear_telemetry_state();
     }
 
@@ -1921,5 +1962,24 @@ mod tests {
 
         reset_lmi_cold_start_seen();
         clear_telemetry_state();
+    }
+}
+
+#[cfg(test)]
+mod telemetry_port_tests {
+    use crate::telemetry::listener::telemetry_port;
+
+    #[test]
+    fn telemetry_port_defaults_and_rejects_bad_values() {
+        // single test mutating the env var to avoid cross-test races
+        std::env::remove_var("NEW_RELIC_EXTENSION_TELEMETRY_PORT");
+        assert_eq!(telemetry_port(), 4243);
+        std::env::set_var("NEW_RELIC_EXTENSION_TELEMETRY_PORT", "5000");
+        assert_eq!(telemetry_port(), 5000);
+        for bad in ["9001", "0", "abc", "70000"] {
+            std::env::set_var("NEW_RELIC_EXTENSION_TELEMETRY_PORT", bad);
+            assert_eq!(telemetry_port(), 4243, "{bad}");
+        }
+        std::env::remove_var("NEW_RELIC_EXTENSION_TELEMETRY_PORT");
     }
 }

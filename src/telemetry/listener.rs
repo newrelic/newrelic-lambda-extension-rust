@@ -58,15 +58,51 @@ pub struct TelemetryRecord {
     pub record: serde_json::Value,
 }
 
-/// Starts a simple HTTP listener to receive telemetry events.
+/// Fixed Telemetry API listener port. A stable destination makes Lambda report "Already
+/// subscribed" after a timeout-triggered extension restart in the same sandbox, instead of
+/// treating it as a new subscription and replaying earlier telemetry (duplicate logs).
+/// 9001 is reserved by Lambda.
+const DEFAULT_TELEMETRY_PORT: u16 = 4243;
+const LAMBDA_RESERVED_PORT: u16 = 9001;
+
+/// Port from `NEW_RELIC_EXTENSION_TELEMETRY_PORT`, falling back to the default if unset, invalid or reserved.
+pub fn telemetry_port() -> u16 {
+    match std::env::var("NEW_RELIC_EXTENSION_TELEMETRY_PORT") {
+        Ok(v) => match v.parse::<u16>() {
+            Ok(p) if p != 0 && p != LAMBDA_RESERVED_PORT => p,
+            _ => {
+                error!("Invalid NEW_RELIC_EXTENSION_TELEMETRY_PORT '{}', using {}", v, DEFAULT_TELEMETRY_PORT);
+                DEFAULT_TELEMETRY_PORT
+            }
+        },
+        Err(_) => DEFAULT_TELEMETRY_PORT,
+    }
+}
+
+/// Starts the telemetry listener on an OS-assigned port (used by tests, which run in parallel).
+#[cfg(test)]
 pub async fn setup_telemetry_listener(
     log_processor: Arc<LogProcessor>,
     platform_processor: Arc<PlatformProcessor>,
     is_apm_mode: bool,
     is_lmi: bool,
 ) -> Result<SocketAddr> {
-    let addr = "0.0.0.0:0";
-    let listener = TcpListener::bind(addr).await.map_err(|e| Error::new(std::io::ErrorKind::AddrInUse, e))?;
+    setup_telemetry_listener_on_port(0, log_processor, platform_processor, is_apm_mode, is_lmi).await
+}
+
+/// Starts a simple HTTP listener on `port` to receive telemetry events.
+/// tokio's `TcpListener::bind` sets SO_REUSEADDR on Unix, so a quick restart can rebind.
+pub async fn setup_telemetry_listener_on_port(
+    port: u16,
+    log_processor: Arc<LogProcessor>,
+    platform_processor: Arc<PlatformProcessor>,
+    is_apm_mode: bool,
+    is_lmi: bool,
+) -> Result<SocketAddr> {
+    let addr = format!("0.0.0.0:{port}");
+    let listener = TcpListener::bind(&addr)
+        .await
+        .map_err(|e| Error::new(e.kind(), format!("cannot bind telemetry port {port}: {e}")))?;
     let local_addr = listener.local_addr()?;
 
     tokio::spawn(async move {

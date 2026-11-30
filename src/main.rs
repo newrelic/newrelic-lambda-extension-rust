@@ -42,7 +42,7 @@ use reqwest::Client;
 
 use crate::{
     context::InvocationContext,
-    telemetry::listener::setup_telemetry_listener,
+    telemetry::listener::{setup_telemetry_listener_on_port, telemetry_port},
     newrelic::client::NewRelicClient,
     credentials::get_new_relic_license_key,
     request::ProcessorFactory,
@@ -573,7 +573,8 @@ async fn perform_one_time_initialization(
                 temp_log_processor.set_fallback_arn(arn);
             }
 
-            let telemetry_listener_address = setup_telemetry_listener(
+            let telemetry_listener_address = setup_telemetry_listener_on_port(
+                telemetry_port(),
                 temp_log_processor.clone(),
                 temp_platform_processor,
                 config.new_relic.apm_lambda_mode,
@@ -604,7 +605,8 @@ async fn perform_one_time_initialization(
                 temp_log_processor.set_fallback_arn(arn);
             }
 
-            let telemetry_listener_address = setup_telemetry_listener(
+            let telemetry_listener_address = setup_telemetry_listener_on_port(
+                telemetry_port(),
                 temp_log_processor.clone(),
                 temp_platform_processor,
                 config.new_relic.apm_lambda_mode,
