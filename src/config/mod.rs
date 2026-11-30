@@ -263,8 +263,8 @@ impl AwsConfig {
         };
 
         Some(format!(
-            "arn:aws:lambda:{}:{}:function:{}",
-            region, account_id, self.function_name
+            "arn:{}:lambda:{}:{}:function:{}",
+            arn_partition(&region), region, account_id, self.function_name
         ))
     }
 
@@ -749,6 +749,16 @@ impl Datacenter {
             Self::Eu => "https://log-api.eu.newrelic.com/log/v1",
             Self::Jp => "https://log-api.jp.newrelic.com/log/v1",
         }
+    }
+}
+
+/// Returns the AWS ARN partition for the given region.
+/// Returns "aws-us-gov" for GovCloud regions, "aws" for everything else.
+pub fn arn_partition(region: &str) -> &'static str {
+    if region.starts_with("us-gov-") {
+        "aws-us-gov"
+    } else {
+        "aws"
     }
 }
 

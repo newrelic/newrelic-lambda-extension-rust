@@ -962,6 +962,34 @@ fn test_construct_function_arn_defaults_to_us_east_1() {
 }
 
 #[test]
+fn test_arn_partition() {
+    assert_eq!(arn_partition("us-gov-west-1"), "aws-us-gov");
+    assert_eq!(arn_partition("us-gov-east-1"), "aws-us-gov");
+    assert_eq!(arn_partition("us-east-1"), "aws");
+    assert_eq!(arn_partition("eu-west-1"), "aws");
+    assert_eq!(arn_partition(""), "aws");
+}
+
+#[test]
+#[serial]
+fn test_construct_function_arn_govcloud() {
+    with_full_clean_env(|| {
+        env::set_var("AWS_REGION", "us-gov-west-1");
+
+        let mut aws_config = AwsConfig::default();
+        aws_config.function_name = "my-function".to_string();
+        aws_config.account_id = Some("123456789012".to_string());
+
+        let arn = aws_config.construct_function_arn();
+
+        assert_eq!(
+            arn,
+            Some("arn:aws-us-gov:lambda:us-gov-west-1:123456789012:function:my-function".to_string())
+        );
+    });
+}
+
+#[test]
 fn test_extract_account_id_from_arn_valid() {
     let arn = "arn:aws:lambda:us-east-1:123456789012:function:my-function";
     let account_id = AwsConfig::extract_account_id_from_arn(arn);
