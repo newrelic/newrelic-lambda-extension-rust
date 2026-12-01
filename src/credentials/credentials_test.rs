@@ -313,4 +313,17 @@ mod tests {
         );
         assert_eq!(result.unwrap(), "test-license-key-12345");
     }
+
+    #[test]
+    fn decode_license_key_error_never_echoes_secret_value() {
+        use super::super::credentials::decode_license_key;
+        // A quoted string / number is valid JSON but the wrong shape; serde's own
+        // message would echo the value.
+        for raw in [r#""NRAK-SECRETVALUE123""#, "123456789", r#"{"LicenseKey": "x""#] {
+            let err = decode_license_key(raw).unwrap_err();
+            let msg = format!("{err:#} {err:?}");
+            assert!(!msg.contains("NRAK-SECRETVALUE123") && !msg.contains("123456789"), "secret echoed: {msg}");
+        }
+        assert_eq!(decode_license_key(r#"{"LicenseKey":"abc"}"#).unwrap(), "abc");
+    }
 }

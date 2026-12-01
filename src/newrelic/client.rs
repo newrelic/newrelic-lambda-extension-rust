@@ -94,15 +94,16 @@ pub(crate) fn retry_allowed(
 /// `http://user:pass@proxy:8080` -> `http://***:***@proxy:8080`
 pub fn mask_proxy_url(url: &str) -> String {
     // Use rfind to find the LAST `@` — the credential/host separator.
-    // Handles passwords containing `@` (e.g., `http://user:P@ss@proxy:8080`)
-    if let Some(at_pos) = url.rfind('@') {
-        if let Some(scheme_end) = url.find("://") {
-            let prefix = &url[..scheme_end + 3]; // "http://" or "https://"
-            let suffix = &url[at_pos..];          // "@proxy:8080/..."
-            return format!("{prefix}***:***{suffix}");
+    // Handles passwords containing `@` (e.g., `http://user:P@ss@proxy:8080`).
+    // A scheme is kept only if `://` comes BEFORE the `@`; a scheme-less
+    // `user:pass@host` must still be masked.
+    match url.rfind('@') {
+        Some(at_pos) => {
+            let prefix = url[..at_pos].find("://").map_or("", |i| &url[..i + 3]);
+            format!("{prefix}***:***{}", &url[at_pos..])
         }
+        None => url.to_string(),
     }
-    url.to_string()
 }
 
 /// Strip the query string and fragment from a URL for safe logging.
@@ -115,6 +116,14 @@ pub fn mask_proxy_url(url: &str) -> String {
 pub fn redact_url(url: &str) -> String {
     let end = url.find(['?', '#']).unwrap_or(url.len());
     url[..end].to_string()
+}
+
+/// Mask every occurrence of `secret` in server-supplied text before logging it.
+///
+/// A proxy or middlebox error page can echo the request URL (which carries
+/// `license_key`) or headers back in the response body.
+pub fn redact_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() { text.to_string() } else { text.replace(secret, "[REDACTED]") }
 }
 
 /// Parse a proxy URL string into a `reqwest::Proxy` for all traffic.
@@ -297,6 +306,7 @@ impl NewRelicClient {
             body,
             Some(log_count),
             config.new_relic.data_collection_timeout,
+            config.new_relic.license_key.as_deref().unwrap_or_default(),
         )
         .await
     }
@@ -424,7 +434,10 @@ impl NewRelicClient {
                         debug!("Agent payload sent: {} bytes, duration: {:?}", uncompressed_size, duration);
                         return Ok(());
                     } else {
-                        let response_text = response.text().await.unwrap_or_else(|_| "Failed to read response".to_string());
+                        let response_text = redact_secret(
+                            &response.text().await.unwrap_or_else(|_| "Failed to read response".to_string()),
+                            config.new_relic.license_key.as_deref().unwrap_or_default(),
+                        );
                         if retries == 0 {
                             warn!("[agentsend] Failed to send agent payload. Status: {}, Response: {}", status, summarize_response_body(&response_text));
                         }
@@ -488,6 +501,7 @@ impl NewRelicClient {
         body: String,
         log_count: Option<usize>,
         budget: Option<std::time::Duration>,
+        license_key: &str,
     ) -> Result<(), SendError> {
         let start_time = std::time::Instant::now();
         let uncompressed_size = body.len();
@@ -548,7 +562,7 @@ impl NewRelicClient {
                         }
                         return Ok(());
                     } else {
-                        let response_text = response.text().await.unwrap_or_default();
+                        let response_text = redact_secret(&response.text().await.unwrap_or_default(), license_key);
                         if retries == 0 {
                             warn!("Failed to send data. Status: {}, Response: {}", status, response_text);
                         }

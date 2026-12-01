@@ -733,3 +733,19 @@ fn test_get_or_build_common_json_with_version_tags() {
         json
     );
 }
+
+#[test]
+fn redact_secret_masks_every_occurrence_and_ignores_empty_secret() {
+    let body = "echo ?license_key=NRAK-SECRET123&x=1 Api-Key: NRAK-SECRET123";
+    let out = redact_secret(body, "NRAK-SECRET123");
+    assert!(!out.contains("NRAK-SECRET123"));
+    assert_eq!(out, "echo ?license_key=[REDACTED]&x=1 Api-Key: [REDACTED]");
+    assert_eq!(redact_secret("plain body", ""), "plain body");
+}
+
+#[test]
+fn test_mask_proxy_url_masks_scheme_less_and_late_scheme() {
+    assert_eq!(mask_proxy_url("user:pass@proxy:8080"), "***:***@proxy:8080");
+    let masked = mask_proxy_url("user:pass@proxy:8080/x?u=http://y");
+    assert!(!masked.contains("user") && !masked.contains("pass"), "leaked: {masked}");
+}

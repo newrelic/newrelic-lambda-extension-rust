@@ -221,6 +221,14 @@ pub struct ConnectReturnValue {
     pub entity_guid: Option<String>,
 }
 
+/// Decode a JSON body, stripping the request URL from any error: reqwest's decode
+/// error Display embeds the URL, which carries `license_key` in the query.
+pub(crate) async fn decode_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, reqwest::Error> {
+    response.json().await.map_err(|e| e.without_url())
+}
+
 /// Execute PreConnect to get regional collector host
 pub async fn preconnect(
     client: &DualTlsClient,
@@ -277,7 +285,10 @@ pub async fn preconnect(
     let status = response.status();
     if !status.is_success() {
         let code = status.as_u16();
-        let error_body = response.text().await.unwrap_or_else(|_| "Unable to read response body".to_string());
+        let error_body = crate::newrelic::client::redact_secret(
+            &response.text().await.unwrap_or_else(|_| "Unable to read response body".to_string()),
+            license_key,
+        );
         // Record the collector's actual error response (not a hardcoded phrase).
         record_failure_reason(http_failure_reason(code, &error_body));
         // 401/403 are permanent (bad license key / no permission) — do not retry.
@@ -288,7 +299,7 @@ pub async fn preconnect(
         return Err(anyhow!("PreConnect failed with HTTP {} - {}", code, error_body));
     }
 
-    let preconnect_resp: PreconnectResponse = response.json().await?;
+    let preconnect_resp: PreconnectResponse = decode_json(response).await?;
     let redirect_host = preconnect_resp.return_value.redirect_host;
 
     info!("PreConnect successful, redirect host: {}", redirect_host);
@@ -383,7 +394,10 @@ pub async fn connect(
     let status = response.status();
     if !status.is_success() {
         let code = status.as_u16();
-        let error_body = response.text().await.unwrap_or_else(|_| "Unable to read response body".to_string());
+        let error_body = crate::newrelic::client::redact_secret(
+            &response.text().await.unwrap_or_else(|_| "Unable to read response body".to_string()),
+            license_key,
+        );
         // Record the collector's actual error response (not a hardcoded phrase).
         record_failure_reason(http_failure_reason(code, &error_body));
         // 401/403 are permanent (bad license key / no permission) — do not retry.
@@ -394,7 +408,7 @@ pub async fn connect(
         return Err(anyhow!("Connect failed with HTTP {} - {}", code, error_body));
     }
 
-    let connect_resp: ConnectResponse = response.json().await?;
+    let connect_resp: ConnectResponse = decode_json(response).await?;
 
     info!(
         "Connect successful, Run ID: {}, Entity GUID: {:?}",

@@ -62,6 +62,21 @@ fn build_classical_client_config() -> Result<rustls::ClientConfig, String> {
     Ok(config)
 }
 
+/// URL-free description of a send error for logs: `to <url without query> (<cause chain>)`.
+///
+/// Never format `err` itself: its Display embeds the full request URL, whose query
+/// carries `license_key` on collector calls.
+fn describe_for_log(err: &reqwest::Error) -> String {
+    let url = err.url().map_or_else(|| "<unknown>".to_string(), |u| crate::newrelic::client::redact_url(u.as_str()));
+    let mut causes = String::new();
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        causes.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    format!("to {url} ({})", causes.trim_start_matches(": "))
+}
+
 /// Classifies a failed send: returns `true` only for the connect/handshake-
 /// hang signature this fallback exists to work around. On a true positive,
 /// flips [`USE_CLASSICAL_TLS`] (idempotent — a no-op if already flipped) and
@@ -76,10 +91,10 @@ pub fn classify_and_maybe_flip(err: &reqwest::Error) -> bool {
     }
 
     debug!(
-        "Outbound send to {} failed to connect/complete its TLS handshake ({err}) — switching \
+        "Outbound send {} failed to connect/complete its TLS handshake — switching \
          to classical-only TLS key exchange (no post-quantum hybrid group) for the rest of this \
          execution environment's life (NR-617743)",
-        err.url().map_or("<unknown>", |u| u.as_str()),
+        describe_for_log(err),
     );
     true
 }
@@ -228,6 +243,20 @@ mod tests {
         USE_CLASSICAL_TLS.store(true, Ordering::Relaxed);
         assert!(std::ptr::eq(client.active(), &raw const client.classical));
         reset_for_test();
+    }
+
+    #[tokio::test]
+    async fn describe_for_log_does_not_leak_license_key() {
+        let err = reqwest::Client::new()
+            .post("http://127.0.0.1:1/agent_listener/invoke_raw_method?method=connect&license_key=SECRETKEY123")
+            .send()
+            .await
+            .expect_err("closed port must fail");
+
+        let described = describe_for_log(&err);
+
+        assert!(!described.contains("SECRETKEY123"), "license key leaked: {described}");
+        assert!(described.contains("/agent_listener/invoke_raw_method"), "url path missing: {described}");
     }
 
     #[tokio::test]

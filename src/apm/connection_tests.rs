@@ -327,3 +327,21 @@ async fn connect_timeout_covers_is_timeout_branch() {
         "unexpected reason: {reason}"
     );
 }
+
+#[tokio::test]
+async fn decode_json_error_does_not_leak_license_key_in_url() {
+    use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>not json</html>"))
+        .mount(&server)
+        .await;
+    let url = format!("{}/agent_listener/invoke_raw_method?method=connect&license_key=SECRETKEY123", server.uri());
+    let response = reqwest::Client::new().post(&url).send().await.unwrap();
+
+    let err = decode_json::<PreconnectResponse>(response).await.unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(!msg.contains("SECRETKEY123"), "license key leaked: {msg}");
+    assert!(msg.contains("error decoding response body"), "unexpected error: {msg}");
+}

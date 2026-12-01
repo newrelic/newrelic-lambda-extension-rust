@@ -242,8 +242,12 @@ async fn get_aws_clients() -> Result<&'static AwsClients> {
 }
 
 /// Decode license key from JSON string
-fn decode_license_key(raw_json: &str) -> Result<String> {
-    let secret: LicenseKeySecret = serde_json::from_str(raw_json)?;
+pub(crate) fn decode_license_key(raw_json: &str) -> Result<String> {
+    // Do not propagate serde's error as-is: for a quoted/numeric secret its message
+    // echoes the offending value (the license key itself).
+    let secret: LicenseKeySecret = serde_json::from_str(raw_json).map_err(|e| {
+        anyhow!("malformed license key secret (JSON {:?} error at line {} column {})", e.classify(), e.line(), e.column())
+    })?;
     
     if secret.license_key.is_empty() {
         return Err(anyhow!("malformed license key secret; missing LicenseKey attribute"));
