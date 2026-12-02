@@ -392,9 +392,9 @@ pub async fn send_platform_metrics(
     debug!("Platform metrics payload JSON: {}", payload_json);
 
     debug!(
-        "Sending {} platform metrics to Metric API endpoint: {} ({} bytes uncompressed)",
+        "Sending {} platform metrics to Metric API host {} ({} bytes uncompressed)",
         metrics.len(),
-        metric_endpoint,
+        crate::newrelic::client::host_of(metric_endpoint),
         payload_json.len()
     );
 

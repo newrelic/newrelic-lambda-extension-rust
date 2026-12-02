@@ -3,6 +3,7 @@
 
 //! AWS Lambda API integration to fetch layer information
 
+use aws_sdk_lambda::error::ProvideErrorMetadata;
 use tracing::{debug, warn};
 
 /// Fetch layer information from AWS Lambda API
@@ -64,8 +65,13 @@ pub async fn fetch_layer_info_from_aws(function_name: String) -> Option<String> 
             }
         }
         Err(e) => {
-            warn!("Failed to fetch function configuration from AWS: {}", e);
-            debug!("Error details: {:?}", e);
+            // Log only the AWS error code and message — not the raw SdkError, which
+            // carries the full HTTP response/request details.
+            warn!(
+                "Failed to fetch function configuration from AWS: {} ({})",
+                e.code().unwrap_or("unknown error code"),
+                e.message().unwrap_or("no message")
+            );
         }
     }
 

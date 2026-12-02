@@ -17,7 +17,6 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 
 use crate::config::deployment::DeploymentContext;
-use crate::newrelic::client::redact_url;
 
 /// Permanent APM handshake rejection (HTTP 401/403): the license key is invalid
 /// or the account lacks permission. Retrying cannot fix this, so the caller
@@ -251,7 +250,7 @@ pub async fn preconnect(
     let compressed_body = compress_inline(&body)?;
 
     // Log only the redacted endpoint (the URL query carries the license key).
-    debug!("PreConnect request to {} (timeout: {}s)", redact_url(&url), timeout_secs);
+    debug!("PreConnect request to {} (timeout: {}s)", base_host, timeout_secs);
 
     let response = client
         .active()
@@ -361,7 +360,7 @@ pub async fn connect(
     let compressed_body = compress_inline(&body)?;
 
     // Log only the redacted endpoint (the URL query carries the license key).
-    debug!("Connect request to {} (timeout: {}s)", redact_url(&url), timeout_secs);
+    debug!("Connect request to {} (timeout: {}s)", collector_host, timeout_secs);
 
     let response = client
         .active()

@@ -42,65 +42,6 @@ fn test_build_outbound_client_with_invalid_proxy_falls_back_to_no_proxy() {
 }
 
 #[test]
-fn test_mask_proxy_url_with_credentials() {
-    assert_eq!(
-        mask_proxy_url("http://user:pass@proxy.internal:8080"),
-        "http://***:***@proxy.internal:8080"
-    );
-}
-
-#[test]
-fn test_mask_proxy_url_without_credentials() {
-    assert_eq!(
-        mask_proxy_url("http://proxy.internal:8080"),
-        "http://proxy.internal:8080"
-    );
-}
-
-#[test]
-fn test_mask_proxy_url_https_with_credentials() {
-    assert_eq!(
-        mask_proxy_url("https://admin:secret123@proxy:3128"),
-        "https://***:***@proxy:3128"
-    );
-}
-
-#[test]
-fn test_mask_proxy_url_with_path() {
-    assert_eq!(
-        mask_proxy_url("http://u:p@proxy:8080/path"),
-        "http://***:***@proxy:8080/path"
-    );
-}
-
-#[test]
-fn redact_url_strips_license_key_query() {
-    let url = "https://collector.newrelic.com/agent_listener/invoke_raw_method?marshal_format=json&method=connect&license_key=NRAK-SECRET123&run_id=42";
-    let redacted = redact_url(url);
-    assert_eq!(
-        redacted,
-        "https://collector.newrelic.com/agent_listener/invoke_raw_method"
-    );
-    // The secret must not survive redaction.
-    assert!(!redacted.contains("license_key"));
-    assert!(!redacted.contains("NRAK-SECRET123"));
-}
-
-#[test]
-fn redact_url_keeps_url_without_query() {
-    let url = "https://collector.newrelic.com/agent_listener/invoke_raw_method";
-    assert_eq!(redact_url(url), url);
-}
-
-#[test]
-fn redact_url_strips_fragment_too() {
-    assert_eq!(
-        redact_url("https://host/path#section?license_key=KEY"),
-        "https://host/path"
-    );
-}
-
-#[test]
 fn test_build_proxy_valid_url() {
     let proxy = build_proxy("http://proxy:8080");
     assert!(proxy.is_some());
@@ -111,27 +52,6 @@ fn test_build_proxy_empty_url() {
     // Empty string is the one case reqwest::Proxy::all() rejects
     let proxy = build_proxy("");
     assert!(proxy.is_none());
-}
-
-#[test]
-fn test_mask_proxy_url_never_leaks_credentials() {
-    let test_cases = vec![
-        ("http://myuser:mypassword@proxy:8080", "myuser", "mypassword"),
-        ("https://admin:s3cret!@proxy.internal:3128", "admin", "s3cret!"),
-        ("http://deploy-bot:token%40abc@corp-proxy:80/path", "deploy-bot", "token%40abc"),
-        ("socks5://svc_account:P@$$w0rd@socks-proxy:1080", "svc_account", "P@$$w0rd"),
-    ];
-
-    for (url, username, password) in test_cases {
-        let masked = mask_proxy_url(url);
-        assert!(!masked.contains(username),
-            "Credential leak: masked URL '{}' still contains the original username", masked);
-        assert!(!masked.contains(password),
-            "Credential leak: masked URL '{}' still contains the original password", masked);
-        // Host must still be visible for debugging
-        assert!(masked.contains("@"), "Masked URL should preserve @ separator: {}", masked);
-        assert!(masked.contains("***:***"), "Masked URL should contain '***:***': {}", masked);
-    }
 }
 
 #[test]
@@ -744,8 +664,22 @@ fn redact_secret_masks_every_occurrence_and_ignores_empty_secret() {
 }
 
 #[test]
-fn test_mask_proxy_url_masks_scheme_less_and_late_scheme() {
-    assert_eq!(mask_proxy_url("user:pass@proxy:8080"), "***:***@proxy:8080");
-    let masked = mask_proxy_url("user:pass@proxy:8080/x?u=http://y");
-    assert!(!masked.contains("user") && !masked.contains("pass"), "leaked: {masked}");
+fn host_of_returns_host_and_port_only() {
+    assert_eq!(host_of("https://collector.newrelic.com/agent_listener/invoke_raw_method?license_key=KEY#f"), "collector.newrelic.com");
+    assert_eq!(host_of("http://127.0.0.1:9001/2020-01-01/extension/event/next"), "127.0.0.1:9001");
+    assert_eq!(host_of("not a url"), "unknown host");
+}
+
+#[test]
+fn proxy_host_drops_scheme_credentials_and_path() {
+    for (url, host) in [
+        ("http://user:pass@proxy.internal:8080", "proxy.internal:8080"),
+        ("https://admin:s3cret!@proxy:3128/path?x=1", "proxy:3128"),
+        ("socks5://svc:P@$$w0rd@socks-proxy:1080", "socks-proxy:1080"),
+        ("user:pass@proxy:8080", "proxy:8080"),
+        ("user:pass@proxy:8080/x?u=http://y", "proxy:8080"),
+        ("http://proxy:8080", "proxy:8080"),
+    ] {
+        assert_eq!(proxy_host(url), host, "input {url}");
+    }
 }

@@ -62,19 +62,19 @@ fn build_classical_client_config() -> Result<rustls::ClientConfig, String> {
     Ok(config)
 }
 
-/// URL-free description of a send error for logs: `to <url without query> (<cause chain>)`.
+/// URL-free description of a send error for logs: `to <host[:port]> (<cause chain>)`.
 ///
 /// Never format `err` itself: its Display embeds the full request URL, whose query
 /// carries `license_key` on collector calls.
 fn describe_for_log(err: &reqwest::Error) -> String {
-    let url = err.url().map_or_else(|| "<unknown>".to_string(), |u| crate::newrelic::client::redact_url(u.as_str()));
+    let host = crate::newrelic::client::error_host(err);
     let mut causes = String::new();
     let mut source = std::error::Error::source(err);
     while let Some(cause) = source {
         causes.push_str(&format!(": {cause}"));
         source = cause.source();
     }
-    format!("to {url} ({})", causes.trim_start_matches(": "))
+    format!("to {host} ({})", causes.trim_start_matches(": "))
 }
 
 /// Classifies a failed send: returns `true` only for the connect/handshake-
@@ -256,7 +256,7 @@ mod tests {
         let described = describe_for_log(&err);
 
         assert!(!described.contains("SECRETKEY123"), "license key leaked: {described}");
-        assert!(described.contains("/agent_listener/invoke_raw_method"), "url path missing: {described}");
+        assert!(described.contains("127.0.0.1:1") && !described.contains("/agent_listener"), "expected host only: {described}");
     }
 
     #[tokio::test]

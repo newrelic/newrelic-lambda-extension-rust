@@ -103,6 +103,8 @@ impl std::error::Error for RegistrationError {
 
 impl From<reqwest::Error> for RegistrationError {
     fn from(e: reqwest::Error) -> Self {
+        // reqwest's Display embeds the full request URL; never keep it.
+        let e = e.without_url();
         if e.is_decode() {
             Self::Deserialize(e)
         } else {

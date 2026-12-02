@@ -90,32 +90,30 @@ pub(crate) fn retry_allowed(
     }
 }
 
-/// Mask credentials in a proxy URL for safe logging.
-/// `http://user:pass@proxy:8080` -> `http://***:***@proxy:8080`
-pub fn mask_proxy_url(url: &str) -> String {
-    // Use rfind to find the LAST `@` — the credential/host separator.
-    // Handles passwords containing `@` (e.g., `http://user:P@ss@proxy:8080`).
-    // A scheme is kept only if `://` comes BEFORE the `@`; a scheme-less
-    // `user:pass@host` must still be masked.
-    match url.rfind('@') {
-        Some(at_pos) => {
-            let prefix = url[..at_pos].find("://").map_or("", |i| &url[..i + 3]);
-            format!("{prefix}***:***{}", &url[at_pos..])
-        }
-        None => url.to_string(),
-    }
+/// `host[:port]` of a URL string for logging — never the path or query.
+pub fn host_of(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| u.port().map_or_else(|| h.to_string(), |p| format!("{h}:{p}"))))
+        .unwrap_or_else(|| "unknown host".to_string())
 }
 
-/// Strip the query string and fragment from a URL for safe logging.
-///
-/// APM connect/preconnect and collector URLs carry the license key as a
-/// `?...&license_key=<KEY>` query parameter, so this returns only the
-/// `scheme://host/path` prefix — never query parameters or credentials.
-/// `https://collector.newrelic.com/agent_listener/invoke_raw_method?license_key=KEY`
-/// -> `https://collector.newrelic.com/agent_listener/invoke_raw_method`
-pub fn redact_url(url: &str) -> String {
-    let end = url.find(['?', '#']).unwrap_or(url.len());
-    url[..end].to_string()
+/// `host[:port]` of the request behind a reqwest error, for logging. Call BEFORE
+/// `without_url()`; never log the error's own Display until the URL is stripped.
+pub fn error_host(e: &reqwest::Error) -> String {
+    e.url().map_or_else(|| "unknown host".to_string(), |u| host_of(u.as_str()))
+}
+
+/// `host[:port]` of a proxy URL (scheme, credentials and path dropped) for logging.
+pub fn proxy_host(url: &str) -> String {
+    let after_creds = url.rsplit('@').next().unwrap_or(url);
+    let first_delim = after_creds.find(['/', '?', '#']).unwrap_or(after_creds.len());
+    // A scheme counts only if `://` comes before any path/query.
+    let rest = match after_creds.find("://") {
+        Some(i) if i < first_delim => &after_creds[i + 3..],
+        _ => after_creds,
+    };
+    rest.split(['/', '?', '#']).next().unwrap_or("").to_string()
 }
 
 /// Mask every occurrence of `secret` in server-supplied text before logging it.
@@ -136,7 +134,7 @@ pub fn build_proxy(proxy_url: &str) -> Option<Proxy> {
             Some(proxy.no_proxy(no_proxy))
         }
         Err(e) => {
-            warn!("Invalid proxy URL '{}', proceeding without proxy: {}", mask_proxy_url(proxy_url), e);
+            warn!("Invalid proxy URL (host {}), proceeding without proxy: {}", proxy_host(proxy_url), e.without_url());
             None
         }
     }
@@ -463,16 +461,18 @@ impl NewRelicClient {
                 }
                 Err(e) => {
                     crate::newrelic::tls_fallback::classify_and_maybe_flip(&e);
+                    let host = error_host(&e);
+                    let e = e.without_url();
 
                     if retries == 0 {
                         let error_msg = e.to_string();
                         if error_msg.contains("BrokenPipe") || error_msg.contains("ConnectionReset") {
-                            warn!("[agentsend] Connection issue (will retry): {}", e);
+                            warn!("[agentsend] Connection issue with {} (will retry): {}", host, e);
                         } else if e.is_timeout() {
                             let effective_timeout = config.new_relic.http_timeout.unwrap_or(std::time::Duration::from_millis(2400));
-                            warn!("[agentsend] Request timeout after {:?} (will retry): {}", effective_timeout, e);
+                            warn!("[agentsend] Request timeout after {:?} to {} (will retry): {}", effective_timeout, host, e);
                         } else {
-                            warn!("[agentsend] Network error: {}", e);
+                            warn!("[agentsend] Network error to {}: {}", host, e);
                         }
                     }
 
@@ -485,7 +485,7 @@ impl NewRelicClient {
                         debug!("[agentsend] retry attempt {}, data_collection_timeout: {:?}, next delay: {:?}", retries, budget, delay);
                         tokio::time::sleep(delay).await;
                     } else {
-                        warn!("[agentsend] Exhausted {} retries over {:?} - unable to send data to endpoint: {}", retries, start_time.elapsed(), e);
+                        warn!("[agentsend] Exhausted {} retries over {:?} - unable to send data to {}: {}", retries, start_time.elapsed(), host, e);
                         return Err(e);
                     }
                 }
@@ -585,9 +585,11 @@ impl NewRelicClient {
                 }
                 Err(e) => {
                     crate::newrelic::tls_fallback::classify_and_maybe_flip(&e);
+                    let host = error_host(&e);
+                    let e = e.without_url();
 
                     if retries == 0 {
-                        warn!("Network error sending payload: {}", e);
+                        warn!("Network error sending payload to {}: {}", host, e);
                     }
                     if retry_allowed(retries, start_time.elapsed(), budget, MAX_RETRIES) {
                         retries += 1;
