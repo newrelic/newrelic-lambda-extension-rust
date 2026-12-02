@@ -244,11 +244,18 @@ async fn get_aws_clients() -> Result<&'static AwsClients> {
 /// Decode license key from JSON string
 pub(crate) fn decode_license_key(raw_json: &str) -> Result<String> {
     // Do not propagate serde's error as-is: for a quoted/numeric secret its message
-    // echoes the offending value (the license key itself).
+    // echoes the offending value (the license key itself). "missing field" never does.
     let secret: LicenseKeySecret = serde_json::from_str(raw_json).map_err(|e| {
-        anyhow!("malformed license key secret (JSON {:?} error at line {} column {})", e.classify(), e.line(), e.column())
+        let msg = e.to_string();
+        if msg.starts_with("missing field") {
+            anyhow!("malformed license key secret ({msg})")
+        } else {
+            anyhow!("malformed license key secret (JSON {:?} error at line {} column {})", e.classify(), e.line(), e.column())
+        }
     })?;
-    
+    // A trailing newline/space in the stored secret would otherwise break every HTTP header.
+    let secret = LicenseKeySecret { license_key: secret.license_key.trim().to_string() };
+
     if secret.license_key.is_empty() {
         return Err(anyhow!("malformed license key secret; missing LicenseKey attribute"));
     }
@@ -279,7 +286,7 @@ async fn try_license_key_from_ssm_parameter(parameter_name: &str) -> Result<Stri
     
 
     
-    let parameter_value = clients.ssm.get_parameter(parameter_name).await?;
+    let parameter_value = clients.ssm.get_parameter(parameter_name).await?.trim().to_string();
 
 
 

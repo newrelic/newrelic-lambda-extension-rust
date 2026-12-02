@@ -325,5 +325,10 @@ mod tests {
             assert!(!msg.contains("NRAK-SECRETVALUE123") && !msg.contains("123456789"), "secret echoed: {msg}");
         }
         assert_eq!(decode_license_key(r#"{"LicenseKey":"abc"}"#).unwrap(), "abc");
+        // A trailing newline in the stored secret is trimmed (it would break every HTTP header).
+        assert_eq!(decode_license_key("{\"LicenseKey\":\"abc\\n\"}").unwrap(), "abc");
+        // A missing field keeps its name (helps the customer fix the secret) and never echoes a value.
+        let msg = decode_license_key(r#"{"Other":"SECRETVALUE"}"#).unwrap_err().to_string();
+        assert!(msg.contains("missing field `LicenseKey`") && !msg.contains("SECRETVALUE"), "{msg}");
     }
 }

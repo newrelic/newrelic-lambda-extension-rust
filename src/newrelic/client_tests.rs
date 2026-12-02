@@ -681,7 +681,19 @@ fn bare_host_drops_scheme_credentials_and_path() {
         ("user:pass@proxy:8080", "proxy:8080"),
         ("user:pass@proxy:8080/x?u=http://y", "proxy:8080"),
         ("http://proxy:8080", "proxy:8080"),
+        ("http://h:1/p?x=a@b", "h:1"),
+        ("https://u:p@h:1/a@b#f@g", "h:1"),
     ] {
         assert_eq!(bare_host(url), host, "input {url}");
+    }
+}
+
+#[test]
+fn new_client_does_not_panic_on_a_license_key_with_invalid_header_characters() {
+    // A key with a control or non-ASCII character used to panic at startup (HeaderValue::from_str().unwrap()).
+    for bad in ["NRAK-abc\nxyz", "NRAK-\u{043a}\u{043b}\u{044e}\u{0447}"] {
+        let mut cfg = ExtensionConfig::default();
+        cfg.new_relic.license_key = Some(bad.to_string());
+        let _client = NewRelicClient::new(&cfg); // must not panic
     }
 }

@@ -469,7 +469,7 @@ impl ExtensionConfig {
             .parse()
             .unwrap_or(true);
 
-        config.new_relic.license_key = env::var("NEW_RELIC_LICENSE_KEY").ok();
+        config.new_relic.license_key = env::var("NEW_RELIC_LICENSE_KEY").ok().map(|k| k.trim().to_string());
         config.new_relic.license_key_secret_id = env::var("NEW_RELIC_LICENSE_KEY_SECRET").unwrap_or_default();
         config.new_relic.license_key_ssm_parameter_name = env::var("NEW_RELIC_LICENSE_KEY_SSM_PARAMETER_NAME").unwrap_or_default();
         config.new_relic.lambda_handler = env::var("NEW_RELIC_LAMBDA_HANDLER").ok();

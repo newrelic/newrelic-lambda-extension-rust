@@ -79,8 +79,8 @@ async fn apply_tags_to_function(
         }
         Err(e) => {
             // Only the AWS error code and message — not the raw SdkError Debug dump.
-            let code = e.code().unwrap_or("unknown error code").to_string();
-            warn!("TagResource API call failed: {} ({})", code, e.message().unwrap_or("no message"));
+            let code = e.code().unwrap_or("").to_string();
+            warn!("TagResource API call failed: {} ({}, {})", e, if code.is_empty() { "no error code" } else { &code }, e.message().unwrap_or("no message"));
 
             if code.contains("AccessDenied") || code.contains("Unauthorized") {
                 warn!("Access denied - check IAM permissions");

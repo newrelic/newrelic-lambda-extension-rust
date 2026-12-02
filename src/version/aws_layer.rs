@@ -68,8 +68,9 @@ pub async fn fetch_layer_info_from_aws(function_name: String) -> Option<String> 
             // Log only the AWS error code and message — not the raw SdkError, which
             // carries the full HTTP response/request details.
             warn!(
-                "Failed to fetch function configuration from AWS: {} ({})",
-                e.code().unwrap_or("unknown error code"),
+                "Failed to fetch function configuration from AWS: {} ({}, {})",
+                e, // short generic kind, e.g. "timeout" / "dispatch failure" / "service error"
+                e.code().unwrap_or("no error code"),
                 e.message().unwrap_or("no message")
             );
         }

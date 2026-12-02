@@ -106,14 +106,15 @@ pub fn error_host(e: &reqwest::Error) -> String {
 
 /// `host[:port]` of a proxy URL (scheme, credentials and path dropped) for logging.
 pub fn bare_host(url: &str) -> String {
-    let after_creds = url.rsplit('@').next().unwrap_or(url);
-    let first_delim = after_creds.find(['/', '?', '#']).unwrap_or(after_creds.len());
     // A scheme counts only if `://` comes before any path/query.
-    let rest = match after_creds.find("://") {
-        Some(i) if i < first_delim => &after_creds[i + 3..],
-        _ => after_creds,
+    let first_delim = url.find(['/', '?', '#']).unwrap_or(url.len());
+    let rest = match url.find("://") {
+        Some(i) if i < first_delim => &url[i + 3..],
+        _ => url,
     };
-    rest.split(['/', '?', '#']).next().unwrap_or("").to_string()
+    // Authority = up to the first path/query/fragment; an `@` after that point is not a credential separator.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority.rsplit('@').next().unwrap_or("").to_string()
 }
 
 /// Make server-supplied text safe to log: mask every secret (license key, run id, ...)
@@ -194,10 +195,11 @@ impl NewRelicClient {
         let license_key = config.new_relic.license_key.as_deref().unwrap_or_default();
 
         let mut headers = header::HeaderMap::new();
-        headers.insert(
-            "Api-Key",
-            header::HeaderValue::from_str(license_key).unwrap(),
-        );
+        match header::HeaderValue::from_str(license_key) {
+            Ok(v) => { headers.insert("Api-Key", v); }
+            // Never panic at startup on a malformed key (stray control/non-ASCII char); never print the key.
+            Err(_) => warn!("License key contains characters not allowed in an HTTP header - Api-Key header omitted; check the key for stray whitespace or non-ASCII characters"),
+        }
         headers.insert(
             header::CONTENT_TYPE,
             header::HeaderValue::from_static("application/json"),
