@@ -44,8 +44,11 @@ fn reset_globals() {
 
 /// Runs every real entry point once against `host`; returns the error strings it produced.
 async fn drive(host: &str) -> Vec<String> {
+    // Trust the mock's throwaway CA (path from run-local.sh) instead of disabling verification.
+    let ca_path = std::env::var("LOG_HYGIENE_CA").expect("LOG_HYGIENE_CA must point at the mock's ca.pem (run-local.sh sets it)");
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(&ca_path).expect("read CA")).expect("parse CA");
     let client = DualTlsClient::build(|| {
-        reqwest::Client::builder().danger_accept_invalid_certs(true).timeout(std::time::Duration::from_secs(2))
+        reqwest::Client::builder().add_root_certificate(ca.clone()).timeout(std::time::Duration::from_secs(2))
     });
     let deployment = DeploymentContext::Normal { mode: TelemetryMode::Apm };
     let mut errs: Vec<String> = Vec::new();

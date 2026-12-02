@@ -53,7 +53,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if m == "h401": return self.send(401, b'{"error":"bad key"}')
         if m == "h429": return self.send(429, b"slow down", {"Retry-After": "1"})
         if m == "reset": self.connection.close(); return
-        if m == "redirect": return self.send(302, b"", {"Location": "https://127.0.0.1:%d%s" % (self.server.server_address[1], p)})
+        if m == "redirect": return self.send(302, b"", {"Location": "/loop"})  # constant: never build a header from request data
         if m == "hang": time.sleep(30); return
         if m == "wrongshape": return self.send(200, b"{}")
         if m == "echo":
@@ -72,6 +72,7 @@ def main():
     d = tempfile.mkdtemp(prefix="log-hygiene-ca-")
     ca, leaf, key = make_certs(d)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2  # no TLS 1.0/1.1
     ctx.load_cert_chain(leaf, key)
     ports = []
     for i, mode in enumerate(MODES):
