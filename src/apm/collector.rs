@@ -234,7 +234,7 @@ pub async fn send_error_events(
         );
         Ok(())
     } else {
-        let body = crate::newrelic::client::redact_secret(&response.text().await.unwrap_or_default(), license_key);
+        let body = crate::newrelic::client::redact_secrets(&response.text().await.unwrap_or_default(), &[license_key, run_id]);
         debug!("Status Code for {} telemetry: {}", CMD_ERROR_EVENTS, status_code);
 
         if status_code == 410 {
@@ -334,7 +334,7 @@ pub async fn send_apm_telemetry(
         );
         Ok(())
     } else {
-        let body = crate::newrelic::client::redact_secret(&response.text().await.unwrap_or_default(), license_key);
+        let body = crate::newrelic::client::redact_secrets(&response.text().await.unwrap_or_default(), &[license_key, run_id]);
 
         debug!("Status Code for {} telemetry: {}", command, status_code);
 
@@ -432,7 +432,7 @@ pub async fn send_platform_metrics(
         Ok(())
     } else if is_retryable_status(status_code) {
         let retry_after = parse_retry_after(response.headers());
-        let body = crate::newrelic::client::redact_secret(&response.text().await.unwrap_or_default(), license_key);
+        let body = crate::newrelic::client::redact_secrets(&response.text().await.unwrap_or_default(), &[license_key]);
         warn!(
             "Platform metrics transient failure (status {}, retry_after {:?}) - will retry: {}",
             status_code, retry_after, body
@@ -442,7 +442,7 @@ pub async fn send_platform_metrics(
             retry_after,
         })
     } else {
-        let body = crate::newrelic::client::redact_secret(&response.text().await.unwrap_or_default(), license_key);
+        let body = crate::newrelic::client::redact_secrets(&response.text().await.unwrap_or_default(), &[license_key]);
         warn!(
             "Platform metrics permanent failure (status {}) - dropping: {}",
             status_code, body

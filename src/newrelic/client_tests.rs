@@ -655,12 +655,14 @@ fn test_get_or_build_common_json_with_version_tags() {
 }
 
 #[test]
-fn redact_secret_masks_every_occurrence_and_ignores_empty_secret() {
-    let body = "echo ?license_key=NRAK-SECRET123&x=1 Api-Key: NRAK-SECRET123";
-    let out = redact_secret(body, "NRAK-SECRET123");
-    assert!(!out.contains("NRAK-SECRET123"));
-    assert_eq!(out, "echo ?license_key=[REDACTED]&x=1 Api-Key: [REDACTED]");
-    assert_eq!(redact_secret("plain body", ""), "plain body");
+fn redact_secrets_masks_every_secret_and_drops_url_queries() {
+    let body = "echo POST /agent_listener/invoke_raw_method?license_key=NRAK-SECRET123&run_id=RUN42 Api-Key: NRAK-SECRET123 NR-Session: RUN42";
+    let out = redact_secrets(body, &["NRAK-SECRET123", "RUN42", ""]);
+    assert!(!out.contains("NRAK-SECRET123") && !out.contains("RUN42") && !out.contains("license_key"), "leaked: {out}");
+    assert_eq!(out, "echo POST /agent_listener/invoke_raw_method?[query removed] Api-Key: [REDACTED] NR-Session: [REDACTED]");
+    // An altered (e.g. percent-encoded) key is still dropped with the query string.
+    assert!(!redact_secrets("GET /x?license_key=NRAK%2DSECRET", &["NRAK-SECRET"]).contains("SECRET"));
+    assert_eq!(redact_secrets("plain body", &[""]), "plain body");
 }
 
 #[test]
@@ -671,7 +673,7 @@ fn host_of_returns_host_and_port_only() {
 }
 
 #[test]
-fn proxy_host_drops_scheme_credentials_and_path() {
+fn bare_host_drops_scheme_credentials_and_path() {
     for (url, host) in [
         ("http://user:pass@proxy.internal:8080", "proxy.internal:8080"),
         ("https://admin:s3cret!@proxy:3128/path?x=1", "proxy:3128"),
@@ -680,6 +682,6 @@ fn proxy_host_drops_scheme_credentials_and_path() {
         ("user:pass@proxy:8080/x?u=http://y", "proxy:8080"),
         ("http://proxy:8080", "proxy:8080"),
     ] {
-        assert_eq!(proxy_host(url), host, "input {url}");
+        assert_eq!(bare_host(url), host, "input {url}");
     }
 }

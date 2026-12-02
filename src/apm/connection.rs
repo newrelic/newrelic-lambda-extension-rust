@@ -106,6 +106,14 @@ pub fn connect_cycles() -> u64 {
     CONNECT_CYCLES.load(Ordering::Relaxed)
 }
 
+/// Forget the previous attempt's reason, so a failure that records none (e.g. a decode
+/// error) is reported as itself instead of an older, unrelated failure.
+pub fn clear_failure_reason() {
+    if let Ok(mut g) = LAST_HANDSHAKE_FAILURE.lock() {
+        *g = None;
+    }
+}
+
 pub fn last_failure_reason() -> Option<String> {
     LAST_HANDSHAKE_FAILURE.lock().ok().and_then(|g| g.clone())
 }
@@ -250,7 +258,7 @@ pub async fn preconnect(
     let compressed_body = compress_inline(&body)?;
 
     // Log only the redacted endpoint (the URL query carries the license key).
-    debug!("PreConnect request to {} (timeout: {}s)", base_host, timeout_secs);
+    debug!("PreConnect request to {} (timeout: {}s)", crate::newrelic::client::bare_host(base_host), timeout_secs);
 
     let response = client
         .active()
@@ -276,7 +284,7 @@ pub async fn preconnect(
             } else {
                 "network error".to_string()
             };
-            debug!("PreConnect {} - cannot reach collector at {}", reason, base_host);
+            debug!("PreConnect {} - cannot reach collector at {}", reason, crate::newrelic::client::bare_host(base_host));
             record_failure_reason(format!("PreConnect {reason}"));
             sanitized
         })?;
@@ -284,9 +292,9 @@ pub async fn preconnect(
     let status = response.status();
     if !status.is_success() {
         let code = status.as_u16();
-        let error_body = crate::newrelic::client::redact_secret(
+        let error_body = crate::newrelic::client::redact_secrets(
             &response.text().await.unwrap_or_else(|_| "Unable to read response body".to_string()),
-            license_key,
+            &[license_key],
         );
         // Record the collector's actual error response (not a hardcoded phrase).
         record_failure_reason(http_failure_reason(code, &error_body));
@@ -360,7 +368,7 @@ pub async fn connect(
     let compressed_body = compress_inline(&body)?;
 
     // Log only the redacted endpoint (the URL query carries the license key).
-    debug!("Connect request to {} (timeout: {}s)", collector_host, timeout_secs);
+    debug!("Connect request to {} (timeout: {}s)", crate::newrelic::client::bare_host(collector_host), timeout_secs);
 
     let response = client
         .active()
@@ -385,7 +393,7 @@ pub async fn connect(
             } else {
                 "network error".to_string()
             };
-            debug!("Connect {} - cannot reach collector at {}", reason, collector_host);
+            debug!("Connect {} - cannot reach collector at {}", reason, crate::newrelic::client::bare_host(collector_host));
             record_failure_reason(format!("Connect {reason}"));
             sanitized
         })?;
@@ -393,9 +401,9 @@ pub async fn connect(
     let status = response.status();
     if !status.is_success() {
         let code = status.as_u16();
-        let error_body = crate::newrelic::client::redact_secret(
+        let error_body = crate::newrelic::client::redact_secrets(
             &response.text().await.unwrap_or_else(|_| "Unable to read response body".to_string()),
-            license_key,
+            &[license_key],
         );
         // Record the collector's actual error response (not a hardcoded phrase).
         record_failure_reason(http_failure_reason(code, &error_body));
@@ -409,11 +417,7 @@ pub async fn connect(
 
     let connect_resp: ConnectResponse = decode_json(response).await?;
 
-    info!(
-        "Connect successful, Run ID: {}, Entity GUID: {:?}",
-        connect_resp.return_value.agent_run_id,
-        connect_resp.return_value.entity_guid
-    );
+    info!("Connect successful, Entity GUID: {:?}", connect_resp.return_value.entity_guid);
 
     Ok(connect_resp)
 }

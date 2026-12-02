@@ -345,3 +345,11 @@ async fn decode_json_error_does_not_leak_license_key_in_url() {
     assert!(!msg.contains("SECRETKEY123"), "license key leaked: {msg}");
     assert!(msg.contains("error decoding response body"), "unexpected error: {msg}");
 }
+
+#[test]
+#[serial]
+fn clear_failure_reason_forgets_the_previous_attempt() {
+    record_failure_reason("PreConnect connection error");
+    clear_failure_reason();
+    assert!(last_failure_reason().is_none());
+}

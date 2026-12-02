@@ -23,6 +23,10 @@ mod event_loop;
 mod event_loop_lmi;
 mod error_synthesis;
 #[cfg(test)]
+mod log_hygiene_tests;
+#[cfg(test)]
+mod log_hygiene_local_tests;
+#[cfg(test)]
 mod error_synthesis_tests;
 
 #[cfg(debug_assertions)]
@@ -174,10 +178,7 @@ async fn run_noop_extension() -> Result<(), Box<dyn std::error::Error + Send + S
     let (client, extension_id, _registration) =
         initialize_lambda_runtime_client_and_register().await?;
 
-    debug!(
-        "Extension registered in no-op mode with ID: {}",
-        extension_id
-    );
+    debug!("Extension registered in no-op mode");
 
     loop {
         match runtime::fetch_next_event(&client, &extension_id).await {
@@ -442,10 +443,7 @@ async fn perform_one_time_initialization(
 
     let agent_telemetry_rx = agent_telemetry_rx_result?;
 
-    debug!(
-        "Extension components initialized - ID: {} (license key pre-validated)",
-        extension_id
-    );
+    debug!("Extension components initialized (license key pre-validated)");
 
     start_agent_payload_collector_background_task(agent_telemetry_rx, config.deployment);
 

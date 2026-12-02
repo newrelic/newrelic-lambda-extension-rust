@@ -554,7 +554,7 @@ impl ExtensionConfig {
 
         if let Some(ref url) = config.new_relic.proxy_url {
             // Log proxy activation at startup (eprintln ensures visibility before tracing is initialized)
-            let masked = crate::newrelic::client::proxy_host(url);
+            let masked = crate::newrelic::client::bare_host(url);
             eprintln!("[NR_EXT] INFO Proxy enabled: {masked}");
         }
 

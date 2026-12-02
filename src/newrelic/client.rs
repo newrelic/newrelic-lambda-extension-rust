@@ -105,7 +105,7 @@ pub fn error_host(e: &reqwest::Error) -> String {
 }
 
 /// `host[:port]` of a proxy URL (scheme, credentials and path dropped) for logging.
-pub fn proxy_host(url: &str) -> String {
+pub fn bare_host(url: &str) -> String {
     let after_creds = url.rsplit('@').next().unwrap_or(url);
     let first_delim = after_creds.find(['/', '?', '#']).unwrap_or(after_creds.len());
     // A scheme counts only if `://` comes before any path/query.
@@ -116,12 +116,18 @@ pub fn proxy_host(url: &str) -> String {
     rest.split(['/', '?', '#']).next().unwrap_or("").to_string()
 }
 
-/// Mask every occurrence of `secret` in server-supplied text before logging it.
+/// Make server-supplied text safe to log: mask every secret (license key, run id, ...)
+/// and drop URL query strings (`?license_key=...&run_id=...`).
 ///
-/// A proxy or middlebox error page can echo the request URL (which carries
-/// `license_key`) or headers back in the response body.
-pub fn redact_secret(text: &str, secret: &str) -> String {
-    if secret.is_empty() { text.to_string() } else { text.replace(secret, "[REDACTED]") }
+/// A proxy or middlebox error page can echo the request URL and headers back in the body.
+pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
+    static QUERY: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"\?[A-Za-z0-9_.-]+=[^\s"'<>]*"#).expect("static regex"));
+    let masked = secrets
+        .iter()
+        .filter(|s| !s.is_empty())
+        .fold(text.to_string(), |acc, s| acc.replace(*s, "[REDACTED]"));
+    QUERY.replace_all(&masked, "?[query removed]").into_owned()
 }
 
 /// Parse a proxy URL string into a `reqwest::Proxy` for all traffic.
@@ -134,7 +140,7 @@ pub fn build_proxy(proxy_url: &str) -> Option<Proxy> {
             Some(proxy.no_proxy(no_proxy))
         }
         Err(e) => {
-            warn!("Invalid proxy URL (host {}), proceeding without proxy: {}", proxy_host(proxy_url), e.without_url());
+            warn!("Invalid proxy URL (host {}), proceeding without proxy: {}", bare_host(proxy_url), e.without_url());
             None
         }
     }
@@ -432,9 +438,9 @@ impl NewRelicClient {
                         debug!("Agent payload sent: {} bytes, duration: {:?}", uncompressed_size, duration);
                         return Ok(());
                     } else {
-                        let response_text = redact_secret(
+                        let response_text = redact_secrets(
                             &response.text().await.unwrap_or_else(|_| "Failed to read response".to_string()),
-                            config.new_relic.license_key.as_deref().unwrap_or_default(),
+                            &[config.new_relic.license_key.as_deref().unwrap_or_default()],
                         );
                         if retries == 0 {
                             warn!("[agentsend] Failed to send agent payload. Status: {}, Response: {}", status, summarize_response_body(&response_text));
@@ -562,7 +568,7 @@ impl NewRelicClient {
                         }
                         return Ok(());
                     } else {
-                        let response_text = redact_secret(&response.text().await.unwrap_or_default(), license_key);
+                        let response_text = redact_secrets(&response.text().await.unwrap_or_default(), &[license_key]);
                         if retries == 0 {
                             warn!("Failed to send data. Status: {}, Response: {}", status, response_text);
                         }
