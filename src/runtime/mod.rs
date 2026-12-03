@@ -94,10 +94,7 @@ pub async fn subscribe_or_degrade(client: &Client, ext_id: &str, listener: Optio
     match subscribe_to_telemetry(client, ext_id, addr.port()).await {
         Ok(schema) => debug!("Telemetry API subscription active using schema={}", schema.name()),
         Err(e) => {
-            error!(
-                "Telemetry API unavailable: could not subscribe ({}). Logs and platform data will not be sent; agent payloads will still be sent.",
-                e
-            );
+            error!("Telemetry API unavailable: could not subscribe ({e}). Logs and platform data will not be sent; agent payloads will still be sent.");
             crate::request::set_telemetry_api_unavailable(true);
         }
     }

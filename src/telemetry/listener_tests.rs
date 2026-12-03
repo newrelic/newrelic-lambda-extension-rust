@@ -2098,7 +2098,7 @@ mod telemetry_port_tests {
         assert_eq!(telemetry_port(), 4243);
         std::env::set_var("NEW_RELIC_EXTENSION_TELEMETRY_PORT", "5000");
         assert_eq!(telemetry_port(), 5000);
-        for bad in ["9001", "0", "abc", "70000"] {
+        for bad in ["9001", "0", "80", "1024", "abc", "70000"] {
             std::env::set_var("NEW_RELIC_EXTENSION_TELEMETRY_PORT", bad);
             assert_eq!(telemetry_port(), 4243, "{bad}");
         }

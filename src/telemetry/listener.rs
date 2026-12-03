@@ -64,12 +64,14 @@ pub struct TelemetryRecord {
 /// 9001 is reserved by Lambda.
 const DEFAULT_TELEMETRY_PORT: u16 = 4243;
 const LAMBDA_RESERVED_PORT: u16 = 9001;
+/// Lambda rejects telemetry destinations on ports up to 1024 ("URI cannot use privileged port").
+const MAX_PRIVILEGED_PORT: u16 = 1024;
 
 /// Port from `NEW_RELIC_EXTENSION_TELEMETRY_PORT`, falling back to the default if unset, invalid or reserved.
 pub fn telemetry_port() -> u16 {
     match std::env::var("NEW_RELIC_EXTENSION_TELEMETRY_PORT") {
         Ok(v) => match v.parse::<u16>() {
-            Ok(p) if p != 0 && p != LAMBDA_RESERVED_PORT => p,
+            Ok(p) if p > MAX_PRIVILEGED_PORT && p != LAMBDA_RESERVED_PORT => p,
             _ => {
                 error!("Invalid NEW_RELIC_EXTENSION_TELEMETRY_PORT '{}', using {}", v, DEFAULT_TELEMETRY_PORT);
                 DEFAULT_TELEMETRY_PORT
@@ -109,10 +111,8 @@ pub(crate) async fn bind_first_available(ports: &[u16]) -> Result<TcpListener> {
         match TcpListener::bind(("0.0.0.0", port)).await {
             Ok(listener) => {
                 if Some(&port) != ports.first() {
-                    warn!(
-                        "Telemetry port {} is unavailable; listening on {} instead. Earlier telemetry may be re-sent once.",
-                        ports[0], port
-                    );
+                    let first = ports[0];
+                    warn!("Telemetry port {first} is unavailable; listening on {port} instead. Earlier telemetry may be re-sent once.");
                 }
                 return Ok(listener);
             }
@@ -153,10 +153,7 @@ pub async fn start_listener_or_degrade(
     match setup_telemetry_listener_on_port(port, log_processor, platform_processor, is_apm_mode, is_lmi).await {
         Ok(addr) => Some(addr),
         Err(e) => {
-            error!(
-                "Telemetry API unavailable: {}. Logs and platform data will not be sent; agent payloads will still be sent.",
-                e
-            );
+            error!("Telemetry API unavailable: {e}. Logs and platform data will not be sent; agent payloads will still be sent.");
             crate::request::set_telemetry_api_unavailable(true);
             None
         }
