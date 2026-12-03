@@ -662,6 +662,8 @@ fn redact_secrets_masks_every_secret_and_drops_url_queries() {
     assert_eq!(out, "echo POST /agent_listener/invoke_raw_method?[query removed] Api-Key: [REDACTED] NR-Session: [REDACTED]");
     // An altered (e.g. percent-encoded) key is still dropped with the query string.
     assert!(!redact_secrets("GET /x?license_key=NRAK%2DSECRET", &["NRAK-SECRET"]).contains("SECRET"));
+    // percent-encoded form outside a query is masked too
+    assert!(!redact_secrets("echo NRAK%2DSECRET%2Fx", &["NRAK-SECRET/x"]).contains("SECRET"));
     assert_eq!(redact_secrets("plain body", &[""]), "plain body");
 }
 

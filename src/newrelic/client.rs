@@ -124,10 +124,11 @@ pub fn bare_host(url: &str) -> String {
 pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
     static QUERY: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r#"\?[A-Za-z0-9_.-]+=[^\s"'<>]*"#).expect("static regex"));
-    let masked = secrets
-        .iter()
-        .filter(|s| !s.is_empty())
-        .fold(text.to_string(), |acc, s| acc.replace(*s, "[REDACTED]"));
+    // Also mask the percent-encoded form: a proxy can echo the key as it appeared in a URL.
+    let masked = secrets.iter().filter(|s| !s.is_empty()).fold(text.to_string(), |acc, s| {
+        let encoded: String = s.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        acc.replace(*s, "[REDACTED]").replace(&encoded, "[REDACTED]")
+    });
     QUERY.replace_all(&masked, "?[query removed]").into_owned()
 }
 
