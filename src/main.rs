@@ -23,6 +23,10 @@ mod event_loop;
 mod event_loop_lmi;
 mod error_synthesis;
 #[cfg(test)]
+mod log_hygiene_tests;
+#[cfg(test)]
+mod log_hygiene_local_tests;
+#[cfg(test)]
 mod error_synthesis_tests;
 
 #[cfg(debug_assertions)]
@@ -761,7 +765,6 @@ async fn initialize_lambda_runtime_client_and_register(
     // Detect deployment context once and dispatch the matching registration
     // schema. Standard Lambda subscribes to INVOKE+SHUTDOWN; Lambda Managed
     // Instances subscribes to SHUTDOWN only (AWS rejects INVOKE on LMI).
-    // See LMI_SUPPORT.md §3.
     let deployment = config::deployment::detect();
     let schema = runtime::schema_for(deployment);
 

@@ -454,7 +454,7 @@ fn get_labels(function_arn: &str, runtime: &str, deployment: DeploymentContext) 
         });
     }
 
-    // NEW_RELIC_LABELS (agent-specs/Labels.md) - additive, alongside NR_TAGS above.
+    // NEW_RELIC_LABELS (cross-agent Labels spec) - additive, alongside NR_TAGS above.
     // Sent unprefixed here, matching the connect payload's `label_type`/`label_value`
     // shape - confirmed against the official Python agent (agent_protocol.py's
     // _connect_payload sends settings["labels"] verbatim, built by config.py's

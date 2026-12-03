@@ -1597,7 +1597,7 @@ mod tests {
     }
 
     // ========================================================================
-    // LMI dual-mode invariant tests (per LMI_SUPPORT.md §5)
+    // LMI dual-mode invariant tests
     // ========================================================================
 
     #[tokio::test(flavor = "current_thread")]

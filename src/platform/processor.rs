@@ -219,7 +219,7 @@ impl PlatformProcessor {
             String::new()
         };
 
-        // Type-driven so Standard Lambda is provably untouched (LMI_SUPPORT.md §6).
+        // Type-driven so Standard Lambda is provably untouched.
         match self.config.deployment {
             // Normal Lambda: platform.report always carries the full metric set —
             // keep the original strict behavior verbatim (all fields required).

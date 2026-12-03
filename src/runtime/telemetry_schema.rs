@@ -20,7 +20,7 @@
 //! Schema choice is independent of [`crate::config::deployment::DeploymentContext`]
 //! — the extension always tries `2025-01-29` first and falls back only when
 //! AWS rejects the body. Tying the choice to the deployment context would
-//! conflate two orthogonal axes (see `LMI_SUPPORT.md` §6).
+//! conflate two orthogonal axes.
 
 /// Lambda Telemetry API event schema version — the `schemaVersion` field in
 /// the subscription request *body*.
@@ -61,7 +61,7 @@ impl TelemetrySchema {
 /// Typed errors from `subscribe_to_telemetry`.
 ///
 /// Replaces the previous `Box<dyn std::error::Error + Send + Sync>` per the
-/// project's Zero-Panic policy (CLAUDE.md §2): callers can pattern-match on
+/// project's zero-panic policy: callers can pattern-match on
 /// `Rejected { status: 400, .. }` to drive the schema fallback without
 /// resorting to string matching on error messages.
 #[derive(Debug)]

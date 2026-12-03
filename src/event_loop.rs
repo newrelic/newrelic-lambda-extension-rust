@@ -163,8 +163,7 @@ pub async fn run_infinite_event_loop(
 /// (Java-runtime override is encoded in `apm_mode_enabled`).
 ///
 /// The match has no `_` arm: adding a new `DeploymentContext` variant in the
-/// future is a compile error here, forcing an explicit decision (see
-/// `LMI_SUPPORT.md` §3).
+/// future is a compile error here, forcing an explicit decision.
 async fn execute_main_telemetry_processing_loop(components: &mut ExtensionComponents) -> u32 {
     match components.deployment {
         DeploymentContext::Lmi => {

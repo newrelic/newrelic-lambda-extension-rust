@@ -328,7 +328,7 @@ impl NewRelicClient {
                 debug!("Adding NR_TAGS to log payload: {}={}", key, value);
                 attrs.insert(key.clone(), serde_json::json!(value));
             }
-            // NEW_RELIC_LABELS (agent-specs/Labels.md) - additive, alongside NR_TAGS
+            // NEW_RELIC_LABELS (cross-agent Labels spec) - additive, alongside NR_TAGS
             // above. Per spec, forwarded-log attributes for labels are prefixed
             // `tags.<label_type>`; NR_TAGS attributes stay unprefixed, unchanged.
             for (key, value) in crate::config::get_new_relic_labels() {

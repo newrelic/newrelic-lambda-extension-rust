@@ -739,7 +739,7 @@ impl LogProcessor {
         per_record_request_id: Option<&str>,
     ) -> payload::LogMessage {
         if let Some(context) = self.invocation_context.safe_lock() {
-            // REQUEST_ID resolution is deployment-dependent (type-driven; LMI_SUPPORT.md §6).
+            // REQUEST_ID resolution is deployment-dependent (type-driven).
             //
             // Normal Lambda: one invocation in flight at a time. The event loop updates the
             // context on INVOKE, but telemetry logs arrive asynchronously, so a late log from

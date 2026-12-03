@@ -205,7 +205,7 @@ fn test_parse_nr_tags_empty_string() {
 }
 
 // ============================================================================
-// NEW_RELIC_LABELS (agent-specs/Labels.md) - independent of NR_TAGS above
+// NEW_RELIC_LABELS (cross-agent Labels spec) - independent of NR_TAGS above
 // ============================================================================
 
 #[test]

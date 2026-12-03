@@ -15,7 +15,7 @@
 //! Detection happens once at startup by reading
 //! [`INIT_TYPE_ENV`](AWS_LAMBDA_INITIALIZATION_TYPE). All other modules read
 //! `ExtensionConfig.deployment` instead of re-parsing env vars (single source of
-//! truth — see `LMI_SUPPORT.md` §2).
+//! truth).
 
 // Wired into the binary by follow-up commits on NR-555608 (registration
 // dispatcher + main.rs). Allow dead_code in the meantime so the staging commit
@@ -53,7 +53,7 @@ pub enum TelemetryMode {
 ///
 /// `Lmi` is intentionally a unit variant. Lambda Managed Instances supports
 /// only APM mode; adding a `mode` field would re-open the illegal
-/// `Lmi + Serverless` state. See `LMI_SUPPORT.md` §6.
+/// `Lmi + Serverless` state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeploymentContext {
     /// Standard AWS Lambda (`on-demand`, `provisioned-concurrency`, or

@@ -44,8 +44,7 @@ pub struct ExtensionConfig {
     pub extension: ExtensionSettings,
     /// Detected once at startup — single source of truth for the deployment
     /// environment (Normal Lambda vs LMI). All loop-dispatch and mode-aware
-    /// branching reads this rather than re-parsing env vars. See
-    /// `LMI_SUPPORT.md` §2.
+    /// branching reads this rather than re-parsing env vars.
     pub deployment: DeploymentContext,
 }
 
@@ -501,7 +500,7 @@ impl ExtensionConfig {
         // Detect deployment context exactly once. On LMI, APM mode is forced
         // regardless of the user-supplied `NEW_RELIC_APM_LAMBDA_MODE` value —
         // `deployment::detect()` already logs a warning when the user explicitly
-        // disabled it. See `LMI_SUPPORT.md` §7.
+        // disabled it.
         config.deployment = deployment::detect();
         if config.deployment.is_lmi() {
             config.new_relic.apm_lambda_mode = true;
@@ -810,7 +809,7 @@ pub fn get_nr_tags() -> &'static [(String, String)] {
 }
 
 /// Maximum length (in Unicode scalar values) allowed for a `NEW_RELIC_LABELS` type or
-/// value, per the cross-agent Labels spec (agent-specs/Labels.md). Longer values are
+/// value, per the cross-agent Labels spec. Longer values are
 /// truncated with a warning, not rejected.
 const MAX_LABEL_LEN: usize = 255;
 /// Maximum number of `NEW_RELIC_LABELS` type/value pairs sent per agent run, per the
@@ -820,8 +819,8 @@ const MAX_LABELS: usize = 64;
 
 /// Parse the `NEW_RELIC_LABELS` environment variable into key-value pairs.
 ///
-/// Format: `type1:value1;type2:value2`, per the cross-agent Labels spec
-/// (agent-specs/Labels.md). Deliberately independent of `NR_TAGS`/`parse_nr_tags`, which
+/// Format: `type1:value1;type2:value2`, per the cross-agent Labels spec.
+/// Deliberately independent of `NR_TAGS`/`parse_nr_tags`, which
 /// this does not touch or share state with:
 /// - The delimiters are fixed (no `NR_ENV_DELIMITER`-style override).
 /// - A duplicate label type keeps only the value from its *last* occurrence.

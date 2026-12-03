@@ -16,7 +16,6 @@
 //!
 //! That single difference is captured by the [`RegistrationSchema`] trait. The
 //! HTTP transport, headers, response parsing, and error handling are shared.
-//! See `LMI_SUPPORT.md` §3 for the full design rationale.
 
 use std::env;
 use std::time::Duration;
@@ -51,7 +50,7 @@ pub struct ExtensionRegistrationResponse {
 /// Typed errors from `register_extension`.
 ///
 /// Replaces the previous `Box<dyn std::error::Error + Send + Sync>` per the
-/// project's Zero-Panic policy (CLAUDE.md §2): structured errors at every
+/// project's zero-panic policy: structured errors at every
 /// boundary so callers can inspect failures without string-matching.
 #[derive(Debug)]
 pub enum RegistrationError {

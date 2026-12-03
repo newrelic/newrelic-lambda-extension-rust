@@ -10,12 +10,12 @@
 //! execution environment. `/event/next` therefore returns only `SHUTDOWN`,
 //! and the per-invocation work that Normal Lambda drives off `INVOKE` is
 //! moved entirely onto the Telemetry API: `platform.start`, `platform.report`,
-//! `platform.runtimeDone`. See `LMI_SUPPORT.md` §3.
+//! `platform.runtimeDone`.
 //!
 //! Reusing the existing `execute_apm_mode_event_loop` would deadlock — it
 //! blocks on `/event/next` waiting for `INVOKE` events that never arrive.
 //! Refactoring the existing loop to handle both lifecycles was rejected
-//! (Option A in `LMI_OPTION_C_PLAN.md` §0).
+//! (it would couple two different lifecycles in one loop).
 //!
 //! ## What this loop owns
 //!
