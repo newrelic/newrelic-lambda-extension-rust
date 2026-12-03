@@ -415,7 +415,7 @@ pub async fn send_platform_metrics(
             // license key travels in the `Api-Key` header here (not the URL), but
             // strip the URL anyway for defense-in-depth before logging.
             let e = e.without_url();
-            warn!("Platform metrics network error: {} - will retry", e);
+            warn!("Platform metrics network error: {} - will retry", crate::newrelic::client::error_chain(&e));
             return Err(MetricApiError::Network(anyhow::Error::new(e)));
         }
     };

@@ -287,7 +287,7 @@ pub async fn fetch_next_event(
             },
             Err(e) => {
                 let e = e.without_url();
-                error!("/next call failed after {:?}: {}", call_duration, e);
+                error!("/next call failed after {:?}: {}", call_duration, crate::newrelic::client::error_chain(&e));
                 retry_count += 1;
 
                 if e.is_timeout() {
@@ -295,7 +295,7 @@ pub async fn fetch_next_event(
                 } else if e.is_connect() {
                     warn!("Event polling connection error (attempt {}/{})", retry_count, MAX_RETRIES);
                 } else {
-                    warn!("Event polling error (attempt {}/{}): {}", retry_count, MAX_RETRIES, e);
+                    warn!("Event polling error (attempt {}/{}): {}", retry_count, MAX_RETRIES, crate::newrelic::client::error_chain(&e));
                 }
 
                 if retry_count >= MAX_RETRIES {

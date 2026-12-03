@@ -4,7 +4,7 @@
 usage: mock_collector.py [BASE_PORT=18460]   one 127.0.0.1 port per mode, in MODES order.
 Prints `ready <ca_pem> <mode>=<port> ...` when listening.
 """
-import http.server, json, os, socketserver, ssl, subprocess, sys, tempfile, threading, time
+import atexit, http.server, json, os, shutil, signal, socketserver, ssl, subprocess, sys, tempfile, threading, time
 
 MODES = ["ok", "nonjson", "h500", "h401", "h429", "reset", "redirect", "hang", "wrongshape", "echo"]
 RUN_ID = "SENTINELRUNID-7f3c91"
@@ -70,6 +70,8 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 def main():
     base = int(sys.argv[1]) if len(sys.argv) > 1 else 18460
     d = tempfile.mkdtemp(prefix="log-hygiene-ca-")
+    atexit.register(shutil.rmtree, d, ignore_errors=True)  # throwaway CA + leaf keys
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # run-local.sh stops us with SIGTERM; let atexit run
     ca, leaf, key = make_certs(d)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2  # no TLS 1.0/1.1

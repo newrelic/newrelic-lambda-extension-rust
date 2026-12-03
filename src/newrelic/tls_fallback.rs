@@ -71,10 +71,10 @@ fn describe_for_log(err: &reqwest::Error) -> String {
     let mut causes = String::new();
     let mut source = std::error::Error::source(err);
     while let Some(cause) = source {
-        causes.push_str(&format!(": {cause}"));
+        let _ = std::fmt::Write::write_fmt(&mut causes, format_args!(": {cause}"));
         source = cause.source();
     }
-    format!("to {host} ({})", causes.trim_start_matches(": "))
+    if causes.is_empty() { format!("to {host}") } else { format!("to {host} ({})", crate::newrelic::client::strip_urls(causes.trim_start_matches(": "))) }
 }
 
 /// Classifies a failed send: returns `true` only for the connect/handshake-
@@ -243,6 +243,26 @@ mod tests {
         USE_CLASSICAL_TLS.store(true, Ordering::Relaxed);
         assert!(std::ptr::eq(client.active(), &raw const client.classical));
         reset_for_test();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_flip_log_line_itself_never_prints_the_url_or_key() {
+        reset_for_test();
+        let err = reqwest::Client::new()
+            .post("http://127.0.0.1:1/agent_listener/invoke_raw_method?method=connect&license_key=SECRETKEY123")
+            .send()
+            .await
+            .expect_err("closed port must fail");
+        let buf = crate::log_hygiene_local_tests::Buf::default();
+        let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_max_level(tracing::Level::TRACE).with_ansi(false).finish();
+        let flipped = tracing::subscriber::with_default(sub, || classify_and_maybe_flip(&err));
+        let logged = String::from_utf8_lossy(&buf.0.lock().unwrap()).to_string();
+        reset_for_test();
+
+        assert!(flipped && logged.contains("switching to classical-only TLS"), "flip line not logged: {logged}");
+        assert!(logged.contains("127.0.0.1:1"), "host missing: {logged}");
+        assert!(!logged.contains("SECRETKEY123") && !logged.contains("http") && !logged.contains("/agent_listener"), "leak: {logged}");
     }
 
     #[tokio::test]

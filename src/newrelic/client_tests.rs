@@ -691,6 +691,63 @@ fn bare_host_drops_scheme_credentials_and_path() {
 }
 
 #[test]
+fn bare_host_never_returns_part_of_a_password_with_reserved_characters() {
+    // An unencoded `/`, `?` or `#` in the password used to cut the authority early and log `user:pa`.
+    for url in ["http://user:pa/ss@proxy:8080", "http://user:p?w@proxy", "http://user:pa#ss@proxy", "user:p/w@host:80"] {
+        let out = bare_host(url);
+        assert_eq!(out, "<unparseable URL>", "input {url}");
+    }
+}
+
+#[tokio::test]
+async fn error_chain_keeps_the_real_cause_without_the_url() {
+    let err = reqwest::Client::new()
+        .post("http://127.0.0.1:1/agent_listener/invoke_raw_method?license_key=SECRETKEY123")
+        .send()
+        .await
+        .expect_err("closed port must fail");
+    let chain = error_chain(&err.without_url());
+    assert!(chain.to_lowercase().contains("refused"), "cause lost: {chain}");
+    assert!(!chain.contains("SECRETKEY123") && !chain.contains("/agent_listener"), "url leaked: {chain}");
+}
+
+#[test]
+fn error_chain_removes_urls_that_a_deeper_cause_embeds() {
+    #[derive(Debug)]
+    struct Inner;
+    impl std::fmt::Display for Inner {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "proxy https://u:p@proxy.example:3128/x?license_key=K refused")
+        }
+    }
+    impl std::error::Error for Inner {}
+    #[derive(Debug)]
+    struct Outer(Inner);
+    impl std::fmt::Display for Outer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "error sending request")
+        }
+    }
+    impl std::error::Error for Outer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.0) }
+    }
+    let chain = error_chain(&Outer(Inner));
+    assert!(chain.contains("refused") && !chain.contains("http") && !chain.contains("license_key"), "{chain}");
+}
+
+#[test]
+fn empty_license_key_env_is_treated_as_unset() {
+    assert_eq!(crate::config::clean_license_key(Some("  \n".to_string())), None);
+    assert_eq!(crate::config::clean_license_key(Some(" k ".to_string())), Some("k".to_string()));
+    assert_eq!(crate::config::clean_license_key(None), None);
+}
+
+#[test]
+fn redact_secrets_masks_lowercase_percent_encoding() {
+    assert!(!redact_secrets("echo NRAK%2fSECRET%3a1", &["NRAK/SECRET:1"]).contains("SECRET"));
+}
+
+#[test]
 fn new_client_does_not_panic_on_a_license_key_with_invalid_header_characters() {
     // A key with a control or non-ASCII character used to panic at startup (HeaderValue::from_str().unwrap()).
     for bad in ["NRAK-abc\nxyz", "NRAK-\u{043a}\u{043b}\u{044e}\u{0447}"] {

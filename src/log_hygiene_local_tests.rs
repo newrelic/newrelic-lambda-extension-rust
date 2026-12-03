@@ -19,7 +19,7 @@ const RUN_ID: &str = "SENTINELRUNID-7f3c91";
 const MODES: &[&str] = &["ok", "nonjson", "h500", "h401", "h429", "reset", "redirect", "hang", "wrongshape", "echo"];
 
 #[derive(Clone, Default)]
-struct Buf(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Buf(pub(crate) Arc<Mutex<Vec<u8>>>);
 impl Write for Buf {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(b);
@@ -126,6 +126,17 @@ async fn local_log_matrix_prints_every_level_and_finds_no_secrets() {
             if e.contains(KEY) || e.contains(RUN_ID) || leak.is_match(&e_checked) {
                 leaks.push(format!("[{mode}] error: {e}"));
             }
+        }
+        // The test must prove the code ran and reached the mock: a dead mock would "pass" with zero leaks.
+        assert!(!log.is_empty(), "[{mode}] captured no logs - mock unreachable or tracing capture broken");
+        let joined = errs.join("\n");
+        match *mode {
+            "ok" => assert!(errs.is_empty(), "[ok] the mock's success path must work, got: {joined}"),
+            "nonjson" => assert!(joined.contains("decoding"), "[nonjson] expected a decode error, got: {joined}"),
+            "h500" | "echo" => assert!(joined.contains("500"), "[{mode}] expected HTTP 500 in errors, got: {joined}"),
+            "h401" => assert!(joined.contains("401"), "[h401] expected HTTP 401 in errors, got: {joined}"),
+            "h429" => assert!(joined.contains("429"), "[h429] expected HTTP 429 in errors, got: {joined}"),
+            _ => assert!(!errs.is_empty(), "[{mode}] expected at least one error, got none"),
         }
         println!("\n===== mode={mode} host={host} ({} log lines, {} errors) =====", log.lines().count(), errs.len());
         for (lvl, msgs) in &table {
