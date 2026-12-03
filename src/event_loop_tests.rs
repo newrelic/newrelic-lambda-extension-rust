@@ -5821,3 +5821,54 @@ async fn lmi_kept_report_resend_does_not_consult_the_breaker() {
     clear_metric_api_buffer();
     force_default_breaker_closed(kind);
 }
+
+fn numbered_failed_payload(n: usize) -> FailedAgentPayload {
+    let mut p = make_failed_payload(&format!("req-{n}"));
+    p.payload_bytes = vec![n as u8];
+    p
+}
+
+#[test]
+fn take_one_failed_payload_is_newest_first_and_leaves_the_rest() {
+    let mut buf: Vec<FailedAgentPayload> = (1..=15).map(numbered_failed_payload).collect();
+    let taken = take_failed_payloads_newest_first(&mut buf, Some(1));
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].request_id, "req-15");
+    assert_eq!(buf.len(), 14);
+    assert_eq!(take_failed_payloads_newest_first(&mut buf, Some(1))[0].request_id, "req-14");
+    assert_eq!(take_failed_payloads_newest_first(&mut buf, Some(1))[0].request_id, "req-13");
+    assert_eq!(buf.len(), 12);
+}
+
+#[test]
+fn take_all_failed_payloads_empties_the_buffer_newest_first() {
+    let mut buf: Vec<FailedAgentPayload> = (1..=3).map(numbered_failed_payload).collect();
+    let ids: Vec<String> = take_failed_payloads_newest_first(&mut buf, None).into_iter().map(|p| p.request_id).collect();
+    assert_eq!(ids, ["req-3", "req-2", "req-1"]);
+    assert!(buf.is_empty());
+}
+
+#[test]
+fn take_one_from_an_empty_buffer_returns_nothing() {
+    let mut buf: Vec<FailedAgentPayload> = Vec::new();
+    assert!(take_failed_payloads_newest_first(&mut buf, Some(1)).is_empty());
+}
+
+#[test]
+fn failed_payload_after_a_limited_retry_goes_to_the_oldest_end() {
+    let mut buf: Vec<FailedAgentPayload> = (1..=3).map(numbered_failed_payload).collect();
+    let newest = take_failed_payloads_newest_first(&mut buf, Some(1)).remove(0);
+    requeue_failed_payload(&mut buf, newest, true);
+    // next invoke must try req-2, not the payload that just failed
+    let next = take_failed_payloads_newest_first(&mut buf, Some(1));
+    assert_eq!(next[0].request_id, "req-2");
+    assert_eq!(buf.len(), 2);
+}
+
+#[test]
+fn failed_payload_after_a_full_flush_keeps_the_normal_order() {
+    let mut buf: Vec<FailedAgentPayload> = (1..=2).map(numbered_failed_payload).collect();
+    let p = numbered_failed_payload(3);
+    requeue_failed_payload(&mut buf, p, false);
+    assert_eq!(buf.last().map(|p| p.request_id.as_str()), Some("req-3"));
+}

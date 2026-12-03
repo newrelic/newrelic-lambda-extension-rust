@@ -224,7 +224,8 @@ async fn run_invoke_retries(
         debug!("APM mode (high): circuit breaker not closed - invoke-time retries skipped");
         return;
     }
-    tokio::spawn(retry_failed_agent_payloads(apm_app.clone()));
+    // One buffered payload per invoke, newest first (LIFO).
+    tokio::spawn(retry_one_failed_agent_payload(apm_app.clone()));
     tokio::spawn(retry_failed_platform_reports(apm_app.clone()));
 
     if apm_mode_enabled && crate::apm::telemetry_buffer::get_buffer_count() > 0 {
@@ -4098,9 +4099,51 @@ enum RetryPayloadOutcome {
 /// Payloads that still can't be sent (APM not connected) stay buffered for the next
 /// invoke / shutdown. Mirrors the Err→re-buffer convention of the initial send path.
 async fn retry_failed_agent_payloads(apm_app: crate::apm::SharedApmApp) {
+    retry_failed_agent_payloads_limited(apm_app, None).await;
+}
+
+/// Take up to `limit` payloads from the buffer, newest first (LIFO). The buffer is
+/// appended to as payloads fail, so the newest entries are at the end.
+/// `None` takes everything (shutdown flush, default tier). The returned vector is
+/// ordered newest to oldest; whatever is not taken stays buffered.
+fn take_failed_payloads_newest_first(
+    buf: &mut Vec<FailedAgentPayload>,
+    limit: Option<usize>,
+) -> Vec<FailedAgentPayload> {
+    let keep = match limit {
+        Some(n) => buf.len().saturating_sub(n),
+        None => 0,
+    };
+    let mut taken = buf.split_off(keep);
+    taken.reverse();
+    taken
+}
+
+/// Put a payload whose retry did not succeed back in the buffer. After a limited (one per
+/// invoke) retry it goes to the OLDEST end, so a payload that keeps failing (for example one
+/// the collector rejects as too large) cannot sit at the newest slot and block every older
+/// payload: the next invoke tries the next newest instead. A full flush keeps the old order.
+fn requeue_failed_payload(buf: &mut Vec<FailedAgentPayload>, payload: FailedAgentPayload, to_oldest_end: bool) {
+    push_failed_payload_capped(buf, payload);
+    if to_oldest_end && buf.len() > 1 {
+        buf.rotate_right(1);
+    }
+}
+
+/// High tier invoke-time retry: send at most ONE buffered payload per invoke,
+/// newest first, so the retry fits the 500 ms send budget alongside the invoke's
+/// own payload. Shutdown still flushes everything via `retry_failed_agent_payloads`.
+async fn retry_one_failed_agent_payload(apm_app: crate::apm::SharedApmApp) {
+    retry_failed_agent_payloads_limited(apm_app, Some(1)).await;
+}
+
+/// Retry buffered agent payloads, newest first. `limit` = `Some(n)` retries only the newest `n`
+/// (the rest stay buffered); `None` retries all. A payload that still fails is put back
+/// (see `requeue_failed_payload`).
+async fn retry_failed_agent_payloads_limited(apm_app: crate::apm::SharedApmApp, limit: Option<usize>) {
     let failed_payloads = {
         if let Ok(mut failed_payloads) = FAILED_AGENT_PAYLOADS.lock() {
-            std::mem::take(&mut *failed_payloads)
+            take_failed_payloads_newest_first(&mut failed_payloads, limit)
         } else {
             error!("Failed to lock FAILED_AGENT_PAYLOADS for retry");
             return;
@@ -4113,9 +4156,12 @@ async fn retry_failed_agent_payloads(apm_app: crate::apm::SharedApmApp) {
     }
 
     debug!(
-        "Retrying {} failed agent payloads during final flush",
-        failed_payloads.len()
+        "Retrying {} failed agent payload(s), newest first ({})",
+        failed_payloads.len(),
+        if limit.is_some() { "one per invoke" } else { "full flush" }
     );
+
+    let limited = limit.is_some();
 
     // Every payload is retried at once: a timeout on one must not make the others wait behind it.
     let apm_app = &apm_app;
@@ -4174,7 +4220,7 @@ async fn retry_failed_agent_payloads(apm_app: crate::apm::SharedApmApp) {
                 warn!("Failed to retry agent payload to APM collector: {}", e);
                 // Keep it buffered (capped) so it retries on the next invoke / reconnect.
                 if let Ok(mut failed_payloads) = FAILED_AGENT_PAYLOADS.lock() {
-                    push_failed_payload_capped(&mut failed_payloads, failed_payload);
+                    requeue_failed_payload(&mut failed_payloads, failed_payload, limited);
                 }
                 RetryPayloadOutcome::Failed
             }
@@ -4185,7 +4231,7 @@ async fn retry_failed_agent_payloads(apm_app: crate::apm::SharedApmApp) {
                     failed_payload.request_id
                 );
                 if let Ok(mut failed_payloads) = FAILED_AGENT_PAYLOADS.lock() {
-                    push_failed_payload_capped(&mut failed_payloads, failed_payload);
+                    requeue_failed_payload(&mut failed_payloads, failed_payload, limited);
                 }
                 RetryPayloadOutcome::NotConnected
             }
