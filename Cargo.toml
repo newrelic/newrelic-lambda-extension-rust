@@ -26,6 +26,10 @@ exclude = [
 	"about.hbs"
 ]
 
+[features]
+# Test-only: lets a Lambda test layer inject a panic to prove the extension never fails the customer function.
+fault-injection = []
+
 [dependencies]
 # Tokio - only load what we actually use (massive startup time improvement)
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net"] }

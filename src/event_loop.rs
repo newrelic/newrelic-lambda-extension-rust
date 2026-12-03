@@ -230,6 +230,8 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
 
         event_counter += 1;
         let is_cold_start = event_counter == 1;
+        #[cfg(feature = "fault-injection")]
+        crate::fault_injection::maybe_inject(event_counter);
 
         match runtime_event {
             runtime::LambdaRuntimeEvent::Invoke {
