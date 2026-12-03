@@ -1398,11 +1398,11 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                     *active_request = Some(request_id.clone());
                 }
 
-                // Retry any previously-failed agent payloads in the background so the
-                // HTTP round-trips happen during function execution, not post-runtime-done.
+                // Retry one previously-failed agent payload (the newest) in the background so the
+                // HTTP round-trip happens during function execution, not post-runtime-done.
                 if !is_high && collector_retry_allowed {
                     let apm = components.apm_app.clone();
-                    tokio::spawn(retry_failed_agent_payloads(apm));
+                    tokio::spawn(retry_one_failed_agent_payload(apm));
                 }
 
                 // Create per-request state (platform_processor, agent_buffer, context)
@@ -4130,9 +4130,9 @@ fn requeue_failed_payload(buf: &mut Vec<FailedAgentPayload>, payload: FailedAgen
     }
 }
 
-/// High tier invoke-time retry: send at most ONE buffered payload per invoke,
-/// newest first, so the retry fits the 500 ms send budget alongside the invoke's
-/// own payload. Shutdown still flushes everything via `retry_failed_agent_payloads`.
+/// Invoke-time retry (both tiers): send at most ONE buffered payload per invoke,
+/// newest first, so the retry stays small alongside the invoke's own payload.
+/// Shutdown still flushes everything via `retry_failed_agent_payloads`.
 async fn retry_one_failed_agent_payload(apm_app: crate::apm::SharedApmApp) {
     retry_failed_agent_payloads_limited(apm_app, Some(1)).await;
 }

@@ -5872,3 +5872,76 @@ fn failed_payload_after_a_full_flush_keeps_the_normal_order() {
     requeue_failed_payload(&mut buf, p, false);
     assert_eq!(buf.last().map(|p| p.request_id.as_str()), Some("req-3"));
 }
+
+fn fill_failed_buffer(n: usize) {
+    let mut buf = FAILED_AGENT_PAYLOADS.lock().unwrap();
+    buf.clear();
+    for i in 1..=n {
+        buf.push(numbered_failed_payload(i));
+    }
+}
+
+fn retried_request_ids() -> Vec<String> {
+    let mut ids: Vec<String> = FAILED_AGENT_PAYLOADS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.retry_count > 0)
+        .map(|p| p.request_id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+// With no APM session the retry puts the payload back ("not connected"), so the buffer size
+// stays the same and `retry_count` shows exactly which payloads were attempted.
+
+#[tokio::test]
+#[serial]
+async fn one_per_invoke_retry_attempts_only_the_newest_payload() {
+    fill_failed_buffer(3);
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    retry_one_failed_agent_payload(apm_app).await;
+
+    assert_eq!(FAILED_AGENT_PAYLOADS.lock().unwrap().len(), 3, "nothing is dropped");
+    assert_eq!(retried_request_ids(), ["req-3"], "only the newest payload is attempted");
+}
+
+#[tokio::test]
+#[serial]
+async fn one_per_invoke_retry_walks_the_buffer_newest_first_without_repeating() {
+    fill_failed_buffer(3);
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    retry_one_failed_agent_payload(apm_app.clone()).await;
+    assert_eq!(retried_request_ids(), ["req-3"]);
+    retry_one_failed_agent_payload(apm_app.clone()).await;
+    assert_eq!(retried_request_ids(), ["req-2", "req-3"], "second invoke takes the next newest, not req-3 again");
+    retry_one_failed_agent_payload(apm_app).await;
+    assert_eq!(retried_request_ids(), ["req-1", "req-2", "req-3"]);
+    assert!(FAILED_AGENT_PAYLOADS.lock().unwrap().iter().all(|p| p.retry_count == 1), "each payload attempted exactly once");
+}
+
+#[tokio::test]
+#[serial]
+async fn full_flush_retry_attempts_every_payload() {
+    fill_failed_buffer(3);
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    retry_failed_agent_payloads(apm_app).await;
+
+    assert_eq!(FAILED_AGENT_PAYLOADS.lock().unwrap().len(), 3);
+    assert_eq!(retried_request_ids(), ["req-1", "req-2", "req-3"], "shutdown still retries the whole buffer");
+}
+
+#[tokio::test]
+#[serial]
+async fn one_per_invoke_retry_on_an_empty_buffer_does_nothing() {
+    FAILED_AGENT_PAYLOADS.lock().unwrap().clear();
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    retry_one_failed_agent_payload(apm_app).await;
+
+    assert!(FAILED_AGENT_PAYLOADS.lock().unwrap().is_empty());
+}
