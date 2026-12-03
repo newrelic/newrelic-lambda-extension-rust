@@ -27,8 +27,6 @@ mod log_hygiene_tests;
 #[cfg(test)]
 mod no_panic_tests;
 mod sync_util;
-#[cfg(feature = "fault-injection")]
-mod fault_injection;
 #[cfg(test)]
 mod log_hygiene_local_tests;
 #[cfg(test)]
