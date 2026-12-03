@@ -66,14 +66,15 @@ const DEFAULT_TELEMETRY_PORT: u16 = 4243;
 const LAMBDA_RESERVED_PORT: u16 = 9001;
 /// Lambda rejects telemetry destinations on ports up to 1024 ("URI cannot use privileged port").
 const MAX_PRIVILEGED_PORT: u16 = 1024;
+const PORT_SEARCH_LIMIT: u16 = 10;
 
 /// Port from `NEW_RELIC_EXTENSION_TELEMETRY_PORT`, falling back to the default if unset, invalid or reserved.
-pub fn telemetry_port() -> u16 {
+pub(crate) fn telemetry_port() -> u16 {
     match std::env::var("NEW_RELIC_EXTENSION_TELEMETRY_PORT") {
         Ok(v) => match v.parse::<u16>() {
             Ok(p) if p > MAX_PRIVILEGED_PORT && p != LAMBDA_RESERVED_PORT => p,
             _ => {
-                error!("Invalid NEW_RELIC_EXTENSION_TELEMETRY_PORT '{}', using {}", v, DEFAULT_TELEMETRY_PORT);
+                error!("Invalid NEW_RELIC_EXTENSION_TELEMETRY_PORT '{:.16}' (must be a number above {} and not {}), using {}", v, MAX_PRIVILEGED_PORT, LAMBDA_RESERVED_PORT, DEFAULT_TELEMETRY_PORT);
                 DEFAULT_TELEMETRY_PORT
             }
         },
@@ -83,7 +84,7 @@ pub fn telemetry_port() -> u16 {
 
 /// Starts the telemetry listener on an OS-assigned port (used by tests, which run in parallel).
 #[cfg(test)]
-pub async fn setup_telemetry_listener(
+pub(crate) async fn setup_telemetry_listener(
     log_processor: Arc<LogProcessor>,
     platform_processor: Arc<PlatformProcessor>,
     is_apm_mode: bool,
@@ -91,8 +92,6 @@ pub async fn setup_telemetry_listener(
 ) -> Result<SocketAddr> {
     setup_telemetry_listener_on_port(0, log_processor, platform_processor, is_apm_mode, is_lmi).await
 }
-
-const PORT_SEARCH_LIMIT: u16 = 10;
 
 /// Fixed order, so a restart picks the same port again and the subscription destination stays stable.
 pub(crate) fn candidate_ports(start: u16) -> Vec<u16> {
@@ -107,10 +106,10 @@ pub(crate) fn candidate_ports(start: u16) -> Vec<u16> {
 /// A fallback port may replay earlier telemetry once (duplicates); the extension keeps working.
 pub(crate) async fn bind_first_available(ports: &[u16]) -> Result<TcpListener> {
     let mut last_err = None;
-    for &port in ports {
+    for (index, &port) in ports.iter().enumerate() {
         match TcpListener::bind(("0.0.0.0", port)).await {
             Ok(listener) => {
-                if Some(&port) != ports.first() {
+                if index > 0 {
                     let first = ports[0];
                     warn!("Telemetry port {first} is unavailable; listening on {port} instead. Earlier telemetry may be re-sent once.");
                 }
@@ -127,7 +126,8 @@ pub(crate) async fn bind_first_available(ports: &[u16]) -> Result<TcpListener> {
     Err(Error::new(e.kind(), format!("cannot bind any telemetry port (tried {tried}): {e}")))
 }
 
-pub async fn start_listener_for_config(
+/// Starts the listener on the configured port for this deployment; `None` means degraded mode.
+pub(crate) async fn start_listener_for_config(
     config: &crate::config::ExtensionConfig,
     log_processor: Arc<LogProcessor>,
     platform_processor: Arc<PlatformProcessor>,
@@ -143,7 +143,7 @@ pub async fn start_listener_for_config(
 }
 
 /// Degraded mode (no port bound): no logs or platform data, agent payloads are still sent.
-pub async fn start_listener_or_degrade(
+pub(crate) async fn start_listener_or_degrade(
     port: u16,
     log_processor: Arc<LogProcessor>,
     platform_processor: Arc<PlatformProcessor>,
@@ -153,15 +153,15 @@ pub async fn start_listener_or_degrade(
     match setup_telemetry_listener_on_port(port, log_processor, platform_processor, is_apm_mode, is_lmi).await {
         Ok(addr) => Some(addr),
         Err(e) => {
-            error!("Telemetry API unavailable: {e}. Logs and platform data will not be sent; agent payloads will still be sent.");
-            crate::request::set_telemetry_api_unavailable(true);
+            crate::request::degrade_telemetry_api(e);
             None
         }
     }
 }
 
-/// tokio's `TcpListener::bind` sets SO_REUSEADDR on Unix, so a quick restart can rebind.
-pub async fn setup_telemetry_listener_on_port(
+/// Serves telemetry records on the first free port of `candidate_ports(port)`.
+/// tokio's `TcpListener::bind` sets `SO_REUSEADDR` on Unix, so a quick restart can rebind.
+pub(crate) async fn setup_telemetry_listener_on_port(
     port: u16,
     log_processor: Arc<LogProcessor>,
     platform_processor: Arc<PlatformProcessor>,

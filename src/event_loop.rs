@@ -27,7 +27,7 @@ use crate::{
     agent::batch::{
         add_to_batch, should_send_batch_by_threshold, 
         send_batched_payloads_with_reports_only,
-        send_all_pending_payloads_on_shutdown,
+        send_all_pending_payloads,
     },
     error_synthesis,
     trace,
@@ -1215,7 +1215,7 @@ pub async fn execute_standard_mode_event_loop(components: &mut ExtensionComponen
 
                 // CRITICAL: Send ALL remaining payloads at shutdown (with or without reports)
                 debug!("Standard mode shutdown: Sending ALL remaining payloads (including those without reports)");
-                send_all_pending_payloads_on_shutdown(
+                send_all_pending_payloads(
                     components.newrelic_client.clone(),
                     components.config.clone(),
                     Some(&components.global_log_processor),
@@ -1549,9 +1549,12 @@ pub async fn process_apm_request(
 /// Flow-1 check in `process_apm_request`) must always call it regardless of any
 /// unrelated logging config — `NEW_RELIC_EXTENSION_SEND_FUNCTION_LOGS=false` must not
 /// silently disable the agent-payload same-invoke-send fix.
+///
+/// The one exception is degraded mode (no Telemetry API subscription): `runtimeDone` can never
+/// arrive, so this returns `false` at once instead of waiting.
 async fn wait_for_runtime_done(request_id: &str, deadline_ms: i64) -> bool {
-    // Without the Telemetry API, runtimeDone never arrives; the payload is picked up next invocation.
-    if request::telemetry_api_unavailable() {
+    // No runtimeDone will come, so do not wait; the payload is picked up next invocation.
+    if !request::runtime_done_expected() {
         return false;
     }
     let Some(notify) = request::get_runtime_done_notify(request_id) else {
@@ -2017,11 +2020,18 @@ pub async fn process_request_concurrently(
     };
 
     // No platform.report will ever pair with unsent payloads, so send them now, before /next.
-    if request::telemetry_api_unavailable() {
-        let (client, cfg, log_processor) = (newrelic_client.clone(), config.clone(), global_log_processor.clone());
-        let sweep = tokio::spawn(async move { send_all_pending_payloads_on_shutdown(client, cfg, Some(&log_processor)).await });
-        let budget_ms = bounded_wait_budget_ms(deadline_ms, u64::MAX);
-        let _ = tokio::time::timeout(Duration::from_millis(budget_ms), sweep).await;
+    if !request::payloads_wait_for_reports() {
+        let sweep_budget_ms = bounded_wait_budget_ms(deadline_ms, u64::MAX);
+        if sweep_budget_ms > 0 {
+            // Spawned so the timeout only stops waiting: cancelling mid-chunk would lose payloads already taken from the buffers.
+            let (client, cfg, log_processor) = (newrelic_client.clone(), config.clone(), global_log_processor.clone());
+            let sweep = tokio::spawn(async move { send_all_pending_payloads(client, cfg, Some(&log_processor)).await });
+            match tokio::time::timeout(Duration::from_millis(sweep_budget_ms), sweep).await {
+                Ok(Err(e)) => error!("Pending payload sweep failed: {}", e),
+                Err(_) => warn!("Pending payload sweep still running after {sweep_budget_ms}ms; continuing in the background"),
+                Ok(Ok(())) => {}
+            }
+        }
     }
 
     // This caller only ever needed the wait for log-flush purposes (unlike
@@ -2435,8 +2445,7 @@ pub(crate) async fn process_pending_agent_payloads(
             remove_pending_report(&request_id);
         }
 
-        // Degraded mode does not wait for payloads, so keep an empty entry for a payload that is still on its way.
-        if had_payloads || !request::telemetry_api_unavailable() {
+        if had_payloads || !request::late_payload_expected(config.deployment) {
             cleanup_request_processing_state_internal(&request_id, false);
         }
     }

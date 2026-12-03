@@ -24,6 +24,8 @@ mod event_loop_lmi;
 mod error_synthesis;
 #[cfg(test)]
 mod error_synthesis_tests;
+#[cfg(test)]
+mod startup_tests;
 
 #[cfg(debug_assertions)]
 mod test_telemetry;
@@ -440,14 +442,12 @@ async fn perform_one_time_initialization(
         async { Arc::new(NewRelicClient::new(&config)) },
     );
 
-    let agent_telemetry_rx = agent_telemetry_rx_result?;
-
     debug!(
         "Extension components initialized - ID: {} (license key pre-validated)",
         extension_id
     );
 
-    start_agent_payload_collector_background_task(agent_telemetry_rx, config.deployment);
+    start_agent_collector_if_pipe_ready(agent_telemetry_rx_result, config.deployment);
 
     cleanup_old_failed_payloads();
 
@@ -772,6 +772,23 @@ async fn initialize_agent_telemetry_ipc_channel(
                 e
             );
             Err(Box::new(e))
+        }
+    }
+}
+
+/// A failed pipe must not fail init: after registration that would hang Lambda's init, so run without agent data instead.
+fn start_agent_collector_if_pipe_ready(
+    pipe: Result<mpsc::Receiver<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>>,
+    deployment: config::deployment::DeploymentContext,
+) -> bool {
+    match pipe {
+        Ok(receiver) => {
+            start_agent_payload_collector_background_task(receiver, deployment);
+            true
+        }
+        Err(e) => {
+            error!("Agent payload pipe unavailable: {e}. No agent data will be sent; the function is not affected.");
+            false
         }
     }
 }

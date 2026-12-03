@@ -264,9 +264,13 @@ mod tests {
         clear_telemetry_state();
     }
 
-    /// Pick a currently free port (tiny race window before we bind it; fine for a test).
+    fn hold_port() -> std::net::TcpListener {
+        std::net::TcpListener::bind("0.0.0.0:0").expect("bind a local port")
+    }
+
+    /// A currently free port (tiny race window before it is bound again; fine for a test).
     fn free_port() -> u16 {
-        std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port()
+        hold_port().local_addr().expect("local address").port()
     }
 
     // The NR-643710 fix depends on the listener binding the exact port it is asked for,
@@ -311,7 +315,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn test_bind_first_available_uses_next_port_when_first_is_taken() {
-        let taken = std::net::TcpListener::bind("0.0.0.0:0").expect("bind a local port");
+        let taken = hold_port();
         let taken_port = taken.local_addr().expect("local address").port();
         let free = free_port();
 
@@ -333,8 +337,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn test_bind_first_available_error_names_the_ports_when_all_taken() {
-        let a = std::net::TcpListener::bind("0.0.0.0:0").expect("bind a local port");
-        let b = std::net::TcpListener::bind("0.0.0.0:0").expect("bind a local port");
+        let a = hold_port();
+        let b = hold_port();
         let (pa, pb) = (a.local_addr().expect("local address").port(), b.local_addr().expect("local address").port());
 
         let err = bind_first_available(&[pa, pb]).await.expect_err("all ports are taken");
@@ -351,7 +355,7 @@ mod tests {
         clear_telemetry_state();
         let (log_processor, platform_processor) = create_test_processors();
         let taken = loop {
-            let candidate = std::net::TcpListener::bind("0.0.0.0:0").expect("bind a local port");
+            let candidate = hold_port();
             if candidate.local_addr().expect("local address").port() < 65000 {
                 break candidate;
             }
@@ -2090,8 +2094,10 @@ mod tests {
 #[cfg(test)]
 mod telemetry_port_tests {
     use crate::telemetry::listener::telemetry_port;
+    use serial_test::serial;
 
     #[test]
+    #[serial]
     fn telemetry_port_defaults_and_rejects_bad_values() {
         // single test mutating the env var to avoid cross-test races
         std::env::remove_var("NEW_RELIC_EXTENSION_TELEMETRY_PORT");
