@@ -292,6 +292,34 @@ pub fn record_runtime_done(request_id: &str) {
     }
 }
 
+static TELEMETRY_API_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_telemetry_api_unavailable(unavailable: bool) {
+    TELEMETRY_API_UNAVAILABLE.store(unavailable, Ordering::Relaxed);
+}
+
+pub fn telemetry_api_unavailable() -> bool {
+    TELEMETRY_API_UNAVAILABLE.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) struct TelemetryUnavailableGuard;
+
+#[cfg(test)]
+impl TelemetryUnavailableGuard {
+    pub(crate) fn new() -> Self {
+        set_telemetry_api_unavailable(true);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TelemetryUnavailableGuard {
+    fn drop(&mut self) {
+        set_telemetry_api_unavailable(false);
+    }
+}
+
 /// Epoch-ms elapsed since `request_id`'s `platform.runtimeDone`, or `None` if it hasn't
 /// fired yet (or the request is unregistered). Used to log exactly how late a deferred
 /// agent payload is, instead of just that it was late.

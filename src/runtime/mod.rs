@@ -87,6 +87,22 @@ pub enum LambdaRuntimeEvent {
     },
 }
 
+pub async fn subscribe_or_degrade(client: &Client, ext_id: &str, listener: Option<std::net::SocketAddr>) {
+    let Some(addr) = listener else {
+        return;
+    };
+    match subscribe_to_telemetry(client, ext_id, addr.port()).await {
+        Ok(schema) => debug!("Telemetry API subscription active using schema={}", schema.name()),
+        Err(e) => {
+            error!(
+                "Telemetry API unavailable: could not subscribe ({}). Logs and platform data will not be sent; agent payloads will still be sent.",
+                e
+            );
+            crate::request::set_telemetry_api_unavailable(true);
+        }
+    }
+}
+
 /// Subscribe to the Lambda Telemetry API.
 ///
 /// Both attempts PUT to the fixed [`TELEMETRY_API_VERSION`] endpoint; only the

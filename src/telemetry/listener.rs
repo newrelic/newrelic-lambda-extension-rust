@@ -90,7 +90,79 @@ pub async fn setup_telemetry_listener(
     setup_telemetry_listener_on_port(0, log_processor, platform_processor, is_apm_mode, is_lmi).await
 }
 
-/// Starts a simple HTTP listener on `port` to receive telemetry events.
+const PORT_SEARCH_LIMIT: u16 = 10;
+
+/// Fixed order, so a restart picks the same port again and the subscription destination stays stable.
+pub(crate) fn candidate_ports(start: u16) -> Vec<u16> {
+    if start == 0 {
+        return vec![0];
+    }
+    (start..=start.saturating_add(PORT_SEARCH_LIMIT - 1))
+        .filter(|p| *p != LAMBDA_RESERVED_PORT)
+        .collect()
+}
+
+/// A fallback port may replay earlier telemetry once (duplicates); the extension keeps working.
+pub(crate) async fn bind_first_available(ports: &[u16]) -> Result<TcpListener> {
+    let mut last_err = None;
+    for &port in ports {
+        match TcpListener::bind(("0.0.0.0", port)).await {
+            Ok(listener) => {
+                if Some(&port) != ports.first() {
+                    warn!(
+                        "Telemetry port {} is unavailable; listening on {} instead. Earlier telemetry may be re-sent once.",
+                        ports[0], port
+                    );
+                }
+                return Ok(listener);
+            }
+            Err(e) => {
+                debug!("Cannot bind telemetry port {}: {}", port, e);
+                last_err = Some(e);
+            }
+        }
+    }
+    let e = last_err.unwrap_or_else(|| Error::new(std::io::ErrorKind::InvalidInput, "no telemetry ports to try"));
+    let tried = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+    Err(Error::new(e.kind(), format!("cannot bind any telemetry port (tried {tried}): {e}")))
+}
+
+pub async fn start_listener_for_config(
+    config: &crate::config::ExtensionConfig,
+    log_processor: Arc<LogProcessor>,
+    platform_processor: Arc<PlatformProcessor>,
+) -> Option<SocketAddr> {
+    start_listener_or_degrade(
+        telemetry_port(),
+        log_processor,
+        platform_processor,
+        config.new_relic.apm_lambda_mode,
+        config.deployment.is_lmi(),
+    )
+    .await
+}
+
+/// Degraded mode (no port bound): no logs or platform data, agent payloads are still sent.
+pub async fn start_listener_or_degrade(
+    port: u16,
+    log_processor: Arc<LogProcessor>,
+    platform_processor: Arc<PlatformProcessor>,
+    is_apm_mode: bool,
+    is_lmi: bool,
+) -> Option<SocketAddr> {
+    match setup_telemetry_listener_on_port(port, log_processor, platform_processor, is_apm_mode, is_lmi).await {
+        Ok(addr) => Some(addr),
+        Err(e) => {
+            error!(
+                "Telemetry API unavailable: {}. Logs and platform data will not be sent; agent payloads will still be sent.",
+                e
+            );
+            crate::request::set_telemetry_api_unavailable(true);
+            None
+        }
+    }
+}
+
 /// tokio's `TcpListener::bind` sets SO_REUSEADDR on Unix, so a quick restart can rebind.
 pub async fn setup_telemetry_listener_on_port(
     port: u16,
@@ -99,10 +171,7 @@ pub async fn setup_telemetry_listener_on_port(
     is_apm_mode: bool,
     is_lmi: bool,
 ) -> Result<SocketAddr> {
-    let addr = format!("0.0.0.0:{port}");
-    let listener = TcpListener::bind(&addr)
-        .await
-        .map_err(|e| Error::new(e.kind(), format!("cannot bind telemetry port {port}: {e}")))?;
+    let listener = bind_first_available(&candidate_ports(port)).await?;
     let local_addr = listener.local_addr()?;
 
     tokio::spawn(async move {

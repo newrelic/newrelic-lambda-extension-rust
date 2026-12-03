@@ -1550,6 +1550,10 @@ pub async fn process_apm_request(
 /// unrelated logging config — `NEW_RELIC_EXTENSION_SEND_FUNCTION_LOGS=false` must not
 /// silently disable the agent-payload same-invoke-send fix.
 async fn wait_for_runtime_done(request_id: &str, deadline_ms: i64) -> bool {
+    // Without the Telemetry API, runtimeDone never arrives; the payload is picked up next invocation.
+    if request::telemetry_api_unavailable() {
+        return false;
+    }
     let Some(notify) = request::get_runtime_done_notify(request_id) else {
         return false;
     };
@@ -2012,6 +2016,14 @@ pub async fn process_request_concurrently(
         None
     };
 
+    // No platform.report will ever pair with unsent payloads, so send them now, before /next.
+    if request::telemetry_api_unavailable() {
+        let (client, cfg, log_processor) = (newrelic_client.clone(), config.clone(), global_log_processor.clone());
+        let sweep = tokio::spawn(async move { send_all_pending_payloads_on_shutdown(client, cfg, Some(&log_processor)).await });
+        let budget_ms = bounded_wait_budget_ms(deadline_ms, u64::MAX);
+        let _ = tokio::time::timeout(Duration::from_millis(budget_ms), sweep).await;
+    }
+
     // This caller only ever needed the wait for log-flush purposes (unlike
     // process_apm_request, which now needs it unconditionally for agent-payload
     // correctness) — so preserve the original behavior of skipping the wait
@@ -2334,7 +2346,8 @@ pub(crate) async fn process_pending_agent_payloads(
             }
         };
 
-        if !payloads.is_empty() {
+        let had_payloads = !payloads.is_empty();
+        if had_payloads {
             let chunk_count = payloads.len();
             debug!(
                 "Found {} pending agent payload(s) for previous request: {}",
@@ -2422,7 +2435,10 @@ pub(crate) async fn process_pending_agent_payloads(
             remove_pending_report(&request_id);
         }
 
-        cleanup_request_processing_state_internal(&request_id, false);
+        // Degraded mode does not wait for payloads, so keep an empty entry for a payload that is still on its way.
+        if had_payloads || !request::telemetry_api_unavailable() {
+            cleanup_request_processing_state_internal(&request_id, false);
+        }
     }
 }
 

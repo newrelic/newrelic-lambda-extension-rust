@@ -42,7 +42,7 @@ use reqwest::Client;
 
 use crate::{
     context::InvocationContext,
-    telemetry::listener::{setup_telemetry_listener_on_port, telemetry_port},
+    telemetry::listener::start_listener_for_config,
     newrelic::client::NewRelicClient,
     credentials::get_new_relic_license_key,
     request::ProcessorFactory,
@@ -573,14 +573,8 @@ async fn perform_one_time_initialization(
                 temp_log_processor.set_fallback_arn(arn);
             }
 
-            let telemetry_listener_address = setup_telemetry_listener_on_port(
-                telemetry_port(),
-                temp_log_processor.clone(),
-                temp_platform_processor,
-                config.new_relic.apm_lambda_mode,
-                config.deployment.is_lmi(),
-            )
-            .await?;
+            let telemetry_listener_address =
+                start_listener_for_config(&config, temp_log_processor.clone(), temp_platform_processor).await;
 
             (apm_app, processor_factory, temp_log_processor, telemetry_listener_address)
         } else {
@@ -605,14 +599,8 @@ async fn perform_one_time_initialization(
                 temp_log_processor.set_fallback_arn(arn);
             }
 
-            let telemetry_listener_address = setup_telemetry_listener_on_port(
-                telemetry_port(),
-                temp_log_processor.clone(),
-                temp_platform_processor,
-                config.new_relic.apm_lambda_mode,
-                config.deployment.is_lmi(),
-            )
-            .await?;
+            let telemetry_listener_address =
+                start_listener_for_config(&config, temp_log_processor.clone(), temp_platform_processor).await;
 
             (apm_app, processor_factory, temp_log_processor, telemetry_listener_address)
         };
@@ -629,16 +617,7 @@ async fn perform_one_time_initialization(
         temp_log_processor.clone(),
     ));
 
-    let telemetry_schema = runtime::subscribe_to_telemetry(
-        &client,
-        &extension_id,
-        telemetry_listener_address.port(),
-    )
-    .await?;
-    debug!(
-        "Telemetry API subscription active using schema={}",
-        telemetry_schema.name()
-    );
+    runtime::subscribe_or_degrade(&client, &extension_id, telemetry_listener_address).await;
 
     // Log flushing is event-driven: size-based auto-flush inside LogProcessor, plus
     // end-of-execution flush in the event loop gated on platform.runtimeDone, plus
