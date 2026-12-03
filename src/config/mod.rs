@@ -945,8 +945,7 @@ pub fn init_config() -> &'static ExtensionConfig {
                 Err(e) => {
                     eprintln!("[NR_EXT] ERROR: Failed to parse log level filter '{}': {}. Falling back to 'info' level.", filter_directive, e);
                     let fallback_directive = "newrelic_lambda_extension=info,aws_config=info,aws_sdk_lambda=info,aws_smithy_runtime=info,aws_smithy_runtime_api=info,aws_sigv4=info,hyper=info,h2=info,info";
-                    EnvFilter::try_new(fallback_directive)
-                        .expect("Fallback filter directive should always be valid")
+                    EnvFilter::try_new(fallback_directive).unwrap_or_else(|_| EnvFilter::new("info"))
                 }
             };
 
@@ -957,8 +956,9 @@ pub fn init_config() -> &'static ExtensionConfig {
                 })
                 .finish();
 
-            tracing::subscriber::set_global_default(subscriber)
-                .expect("setting default subscriber failed");
+            if let Err(e) = tracing::subscriber::set_global_default(subscriber) {
+                eprintln!("[NR_EXT] WARN: could not install the log subscriber (logging disabled): {e}");
+            }
 
             debug!("New Relic Lambda Extension v{} started", env!("CARGO_PKG_VERSION"));
 
@@ -967,7 +967,8 @@ pub fn init_config() -> &'static ExtensionConfig {
 
         #[allow(static_mut_refs)]
         {
-            GLOBAL_CONFIG.as_ref().unwrap()
+            // Always Some after `call_once`; the fallback only exists so this can never panic.
+            GLOBAL_CONFIG.get_or_insert_with(ExtensionConfig::default)
         }
     }
 }

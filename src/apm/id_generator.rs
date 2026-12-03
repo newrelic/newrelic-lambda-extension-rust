@@ -6,6 +6,7 @@
 //! Generates trace IDs, span IDs, and GUIDs for APM telemetry
 //! Based on id_generator.go
 
+use crate::sync_util::LockExt;
 use rand::{Rng, SeedableRng};
 use rand::rngs::StdRng;
 use std::sync::Mutex;
@@ -29,7 +30,7 @@ impl TraceIDGenerator {
 
     /// Generate a random float32
     pub fn float32(&self) -> f32 {
-        let mut rng = self.rng.lock().unwrap();
+        let mut rng = self.rng.lock_safe();
         rng.random()
     }
 
@@ -45,7 +46,7 @@ impl TraceIDGenerator {
 
     /// Generate an ID of specified byte length as hex string
     fn generate_id(&self, byte_len: usize) -> String {
-        let mut rng = self.rng.lock().unwrap();
+        let mut rng = self.rng.lock_safe();
         let mut bytes = vec![0u8; byte_len];
         rng.fill(&mut bytes[..]);
 

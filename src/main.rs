@@ -25,6 +25,9 @@ mod error_synthesis;
 #[cfg(test)]
 mod log_hygiene_tests;
 #[cfg(test)]
+mod no_panic_tests;
+mod sync_util;
+#[cfg(test)]
 mod log_hygiene_local_tests;
 #[cfg(test)]
 mod error_synthesis_tests;
@@ -223,7 +226,7 @@ async fn run_extension() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     let extension_components = match perform_one_time_initialization().await {
         Ok(components) => {
             info!("Extension initialization successful");
-            Some(components)
+            components
         }
         Err(e) => {
             error!(
@@ -239,9 +242,6 @@ async fn run_extension() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
             return Ok(());
         }
     };
-
-    let extension_components =
-        extension_components.expect("extension_components should exist after error handling");
 
     info!(
         "Cold start initialization complete (duration: {:?})",
@@ -476,7 +476,7 @@ async fn perform_one_time_initialization(
                 .new_relic
                 .license_key
                 .clone()
-                .expect("License key must be available for APM mode");
+                .ok_or_else(|| "License key must be available for APM mode".to_string())?;
 
             let handshake_timeout = config.new_relic.apm_handshake_timeout_secs;
 

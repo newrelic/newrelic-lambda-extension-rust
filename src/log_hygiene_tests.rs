@@ -92,8 +92,8 @@ fn violations_in_body(body: &str) -> Vec<String> {
 
 /// Production source only: remove every INLINE `#[cfg(test)] mod name { ... }` body (brace-balanced), so code
 /// after a test module is still scanned. Out-of-line declarations (`#[cfg(test)] mod name;`) are kept.
-fn production_part(src: &str) -> String {
-    let re = Regex::new(r"#\[cfg\(test\)\]\s*(#\[[^\]]*\]\s*)*(pub(\([a-z]+\))?\s+)?mod\s+\w+\s*\{").unwrap();
+pub(crate) fn production_part(src: &str) -> String {
+    let re = Regex::new(r"#\[cfg\(test\)\]\s*(#\[[^\]]*\]\s*)*(pub(\([a-z]+\))?\s+)?(mod\s+\w+|(async\s+)?fn\s+\w+[^{;]*)\s*\{").unwrap();
     let mut out = String::new();
     let mut rest = src;
     while let Some(m) = re.find(rest) {
@@ -113,7 +113,7 @@ fn production_part(src: &str) -> String {
     out
 }
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {

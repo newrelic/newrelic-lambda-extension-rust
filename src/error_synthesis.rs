@@ -361,8 +361,7 @@ pub async fn send_lambda_error(
             // Last resort: construct from config (account_id is always available from AWS Lambda registration)
             format!("arn:aws:lambda:{}:{}:function:{}",
                 std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string()),
-                config.aws.account_id.as_ref()
-                    .expect("Account ID must be available from registration"),
+                config.aws.account_id.as_deref().unwrap_or("000000000000"),
                 config.aws.function_name)
         }
     } else {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 
+use crate::sync_util::LockExt;
 use tracing::{debug, error, info, trace, warn};
 use crate::{
     config::ExtensionConfig,
@@ -264,12 +265,13 @@ impl RequestLogBuffer {
     /// `max_total` (oldest request first) so the caller can route them to the batch
     /// unstamped.
     fn push(&mut self, request_id: &str, log: payload::LogMessage) -> Vec<payload::LogMessage> {
-        if !self.by_request.contains_key(request_id) {
-            self.order.push_back(request_id.to_string());
-            self.by_request.insert(request_id.to_string(), Vec::new());
+        match self.by_request.get_mut(request_id) {
+            Some(logs) => logs.push(log),
+            None => {
+                self.order.push_back(request_id.to_string());
+                self.by_request.insert(request_id.to_string(), vec![log]);
+            }
         }
-        // unwrap: key inserted above if absent
-        self.by_request.get_mut(request_id).unwrap().push(log);
         self.total += 1;
 
         let mut evicted = Vec::new();
@@ -503,7 +505,7 @@ impl LogProcessor {
         const LMI_FLUSH_THRESHOLD_BYTES: usize = 1_000_000;
 
         let logs_to_send = {
-            let mut batch = self.log_batch.lock().unwrap();
+            let mut batch = self.log_batch.lock_safe();
             let should_flush = if self.config.deployment.is_lmi() {
                 let batch_bytes: usize = batch.iter().map(estimate_log_size).sum();
                 batch_bytes >= LMI_FLUSH_THRESHOLD_BYTES
@@ -769,7 +771,7 @@ impl LogProcessor {
             // earlier request gets ITS trace, not the current invocation's.
             if !effective_request_id.is_empty() && effective_request_id != "unknown" {
                 if let Some(ref trace_map) = self.request_trace_ids {
-                    if let Some(trace_id) = trace_map.lock().unwrap().get(&effective_request_id) {
+                    if let Some(trace_id) = trace_map.lock_safe().get(&effective_request_id) {
                         log_message.attributes.insert(ATTR_TRACE_ID.to_string(),
                             serde_json::Value::String(trace_id.to_string()));
                     }
@@ -906,7 +908,7 @@ impl LogProcessor {
             };
 
             if !has_arn {
-                let mut pre_invoke_buf = self.pre_invoke_buffer.lock().unwrap();
+                let mut pre_invoke_buf = self.pre_invoke_buffer.lock_safe();
                 pre_invoke_buf.push(log_message);
                 return;
             }
@@ -918,7 +920,7 @@ impl LogProcessor {
             if !has_valid_request_id {
                 match self.config.deployment {
                     DeploymentContext::Normal { .. } => {
-                        let mut request_buffer = self.request_id_buffer.lock().unwrap();
+                        let mut request_buffer = self.request_id_buffer.lock_safe();
                         request_buffer.push(log_message);
                         return;
                     }
@@ -946,13 +948,13 @@ impl LogProcessor {
                     if let Some(req) = req {
                         // Hold it; capacity overflow evicts the oldest request's logs,
                         // which we route to the batch unstamped (no trace available yet).
-                        let evicted = pending.lock().unwrap().push(&req, log_message);
+                        let evicted = pending.lock_safe().push(&req, log_message);
                         if !evicted.is_empty() {
                             debug!(
                                 "pending_logs at capacity — routing {} log(s) to log_batch without trace.id",
                                 evicted.len()
                             );
-                            self.log_batch.lock().unwrap().extend(evicted);
+                            self.log_batch.lock_safe().extend(evicted);
                             self.try_spawn_auto_flush();
                         }
                         return;
@@ -962,7 +964,7 @@ impl LogProcessor {
             }
 
             {
-                let mut batch = self.log_batch.lock().unwrap();
+                let mut batch = self.log_batch.lock_safe();
                 batch.push(log_message);
             }
             self.try_spawn_auto_flush();
@@ -1120,7 +1122,7 @@ impl LogProcessor {
         // Drain atomically per-type — release lock before any async work.
         // drain_partitioned returns (Function+Platform, Extension) already split.
         let (high_pri, low_pri): (Vec<_>, Vec<_>) = {
-            let mut buf = self.failed_logs_buffer.lock().unwrap();
+            let mut buf = self.failed_logs_buffer.lock_safe();
             if buf.is_empty() {
                 return;
             }
@@ -1202,7 +1204,7 @@ impl LogProcessor {
             send_with_rebuffer(low_pri,  &client, &config, &arn, &proc_clone).await;
         });
 
-        let mut slot = self.invocation_retry_handle.lock().unwrap();
+        let mut slot = self.invocation_retry_handle.lock_safe();
         if let Some(prev) = slot.take() {
             if !prev.is_finished() {
                 // Invariant: flush() should have been awaited between two
@@ -1244,7 +1246,7 @@ impl LogProcessor {
         };
         
         if !context_valid {
-            let buf_size = self.pre_invoke_buffer.lock().unwrap().len();
+            let buf_size = self.pre_invoke_buffer.lock_safe().len();
             if buf_size > 0 {
                 debug!("Skipping pre-invoke log processing - context not ready yet ({} logs waiting)", buf_size);
             }
@@ -1252,7 +1254,7 @@ impl LogProcessor {
         }
         
         let mut pre_invoke_logs = {
-            let mut buf = self.pre_invoke_buffer.lock().unwrap();
+            let mut buf = self.pre_invoke_buffer.lock_safe();
             std::mem::take(&mut *buf)
         };
         
@@ -1280,7 +1282,7 @@ impl LogProcessor {
                 // Stamp trace.id from the request->trace map if this request's
                 // trace is already known (usually not yet for INIT-phase logs).
                 if let Some(ref trace_map) = self.request_trace_ids {
-                    if let Some(trace_id) = trace_map.lock().unwrap().get(&context.request_id) {
+                    if let Some(trace_id) = trace_map.lock_safe().get(&context.request_id) {
                         log.attributes.insert("trace.id".to_string(),
                             serde_json::Value::String(trace_id.to_string()));
                     }
@@ -1332,7 +1334,7 @@ impl LogProcessor {
                 match (req, self.pending_logs.as_ref()) {
                     (Some(req), Some(pending)) => {
                         // Overflow eviction (if any) still carries ARN + request_id.
-                        let evicted = pending.lock().unwrap().push(&req, log);
+                        let evicted = pending.lock_safe().push(&req, log);
                         to_batch.extend(evicted);
                     }
                     // Defensive: faas.execution was just stamped, so this is unreachable;
@@ -1364,7 +1366,7 @@ impl LogProcessor {
         }
 
         let pre_invoke_logs = {
-            let mut buf = self.pre_invoke_buffer.lock().unwrap();
+            let mut buf = self.pre_invoke_buffer.lock_safe();
             if buf.is_empty() {
                 return;
             }
@@ -1400,7 +1402,7 @@ impl LogProcessor {
     /// Error case (crash before first invoke): Send with nr.forceFlushed=true marker
     pub async fn flush_pre_invoke_buffer_on_shutdown(&self) -> std::io::Result<()> {
         let mut pre_invoke_logs = {
-            let mut buf = self.pre_invoke_buffer.lock().unwrap();
+            let mut buf = self.pre_invoke_buffer.lock_safe();
             std::mem::take(&mut *buf)
         };
         
@@ -1595,14 +1597,14 @@ impl LogProcessor {
     pub async fn on_trace_id_extracted(&self, request_id: &str, trace_id: &str) -> std::io::Result<()> {
         // Record request -> trace.id FIRST, before any early return.
         if let Some(ref trace_map) = self.request_trace_ids {
-            trace_map.lock().unwrap().insert(request_id, trace_id);
+            trace_map.lock_safe().insert(request_id, trace_id);
         }
 
         let Some(ref pending) = self.pending_logs else {
             return Ok(());
         };
 
-        let mut logs = pending.lock().unwrap().take(request_id);
+        let mut logs = pending.lock_safe().take(request_id);
         if logs.is_empty() {
             return Ok(());
         }
@@ -1632,7 +1634,7 @@ impl LogProcessor {
         }
 
         // Route through log_batch so ARN fallback chain, dedup, and chunked send apply.
-        self.log_batch.lock().unwrap().extend(logs);
+        self.log_batch.lock_safe().extend(logs);
         self.try_spawn_auto_flush();
         Ok(())
     }
@@ -1644,7 +1646,7 @@ impl LogProcessor {
         let Some(ref pending) = self.pending_logs else {
             return;
         };
-        let mut logs = pending.lock().unwrap().drain_all();
+        let mut logs = pending.lock_safe().drain_all();
         if logs.is_empty() {
             return;
         }
@@ -1668,7 +1670,7 @@ impl LogProcessor {
                 );
             }
         }
-        self.log_batch.lock().unwrap().extend(logs);
+        self.log_batch.lock_safe().extend(logs);
         self.try_spawn_auto_flush();
     }
 
@@ -1679,7 +1681,7 @@ impl LogProcessor {
         // task that is awaited in flush() before GET /next. Nothing to do here.
 
         let buffered_logs = {
-            let mut buffer = self.request_id_buffer.lock().unwrap();
+            let mut buffer = self.request_id_buffer.lock_safe();
             std::mem::take(&mut *buffer)
         };
         
@@ -1722,7 +1724,7 @@ impl LogProcessor {
                     // Resolve this request's trace.id from the request->trace map
                     // (populated when its agent payload was parsed).
                     let trace_id_opt: Option<String> = self.request_trace_ids.as_ref().and_then(|m| {
-                        m.lock().unwrap().get(request_id).map(|s| s.to_string())
+                        m.lock_safe().get(request_id).map(|s| s.to_string())
                     });
 
                     match trace_id_opt {
@@ -1735,9 +1737,9 @@ impl LogProcessor {
                         }
                         // Not known yet — hold under this request until its trace arrives.
                         None => {
-                            let evicted = pending.lock().unwrap().push(request_id, log_message);
+                            let evicted = pending.lock_safe().push(request_id, log_message);
                             if !evicted.is_empty() {
-                                self.log_batch.lock().unwrap().extend(evicted);
+                                self.log_batch.lock_safe().extend(evicted);
                                 self.try_spawn_auto_flush();
                             }
                             continue;
@@ -1768,7 +1770,7 @@ impl LogProcessor {
                     }
                 }
 
-                let mut batch = self.log_batch.lock().unwrap();
+                let mut batch = self.log_batch.lock_safe();
                 batch.push(log_message);
             }
         }
@@ -1802,7 +1804,7 @@ impl LogProcessor {
                 break;
             }
             let handle_opt = {
-                let mut guard = self.pending_flush_handles.lock().unwrap();
+                let mut guard = self.pending_flush_handles.lock_safe();
                 guard.take()
             };
             match handle_opt {
@@ -1816,7 +1818,7 @@ impl LogProcessor {
         }
 
         let batch = {
-            let mut batch_guard = self.log_batch.lock().unwrap();
+            let mut batch_guard = self.log_batch.lock_safe();
             std::mem::take(&mut *batch_guard)
         };
         
@@ -2114,10 +2116,10 @@ impl Flush for LogProcessor {
     async fn flush(&self) -> std::io::Result<()> {
         // Fast-path: nothing to do — skip all lock acquisitions and allocations.
         {
-            let no_retry = self.invocation_retry_handle.lock().unwrap().is_none();
-            let batch_empty = self.log_batch.lock().unwrap().is_empty();
+            let no_retry = self.invocation_retry_handle.lock_safe().is_none();
+            let batch_empty = self.log_batch.lock_safe().is_empty();
             let not_flushing = !self.is_auto_flushing.load(Ordering::Acquire);
-            let no_handles = self.pending_flush_handles.lock().unwrap()
+            let no_handles = self.pending_flush_handles.lock_safe()
                 .as_ref().map_or(true, |h| h.is_finished());
             if no_retry && batch_empty && not_flushing && no_handles {
                 return Ok(());
@@ -2125,7 +2127,7 @@ impl Flush for LogProcessor {
         }
 
         // Take the handle before the join to avoid holding the Mutex across an await
-        let retry_handle = self.invocation_retry_handle.lock().unwrap().take();
+        let retry_handle = self.invocation_retry_handle.lock_safe().take();
 
         // Invariant: retry task and main batch send operate on disjoint sets of logs.
         // Retry drains failed_logs_buffer at start_invocation_retry() time (before function runs).

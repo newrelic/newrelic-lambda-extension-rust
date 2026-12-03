@@ -121,15 +121,16 @@ impl DualTlsClient {
     /// just won't have this specific fallback available in that execution
     /// environment.
     pub fn build(make_base: impl Fn() -> reqwest::ClientBuilder) -> Self {
-        let primary = make_base()
-            .build()
-            .expect("failed to build primary (post-quantum) outbound HTTP client");
+        let primary = make_base().build().unwrap_or_else(|e| {
+            warn!("Failed to build the primary outbound HTTP client ({e}); using reqwest defaults");
+            reqwest::Client::new()
+        });
 
         let classical = match build_classical_client_config() {
-            Ok(tls_config) => make_base()
-                .tls_backend_preconfigured(tls_config)
-                .build()
-                .expect("failed to build classical-only outbound HTTP client"),
+            Ok(tls_config) => make_base().tls_backend_preconfigured(tls_config).build().unwrap_or_else(|e| {
+                warn!("Failed to build the classical-only outbound HTTP client ({e}); the NR-617743 TLS fallback uses the primary client");
+                primary.clone()
+            }),
             Err(e) => {
                 warn!(
                     "Failed to build classical-only TLS fallback client ({e}) — the NR-617743 \
