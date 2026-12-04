@@ -469,7 +469,7 @@ impl ExtensionConfig {
             .parse()
             .unwrap_or(true);
 
-        config.new_relic.license_key = env::var("NEW_RELIC_LICENSE_KEY").ok();
+        config.new_relic.license_key = clean_license_key(env::var("NEW_RELIC_LICENSE_KEY").ok());
         config.new_relic.license_key_secret_id = env::var("NEW_RELIC_LICENSE_KEY_SECRET").unwrap_or_default();
         config.new_relic.license_key_ssm_parameter_name = env::var("NEW_RELIC_LICENSE_KEY_SSM_PARAMETER_NAME").unwrap_or_default();
         config.new_relic.lambda_handler = env::var("NEW_RELIC_LAMBDA_HANDLER").ok();
@@ -554,12 +554,7 @@ impl ExtensionConfig {
 
         if let Some(ref url) = config.new_relic.proxy_url {
             // Log proxy activation at startup (eprintln ensures visibility before tracing is initialized)
-            // Mask credentials: http://user:pass@host -> http://***:***@host
-            let masked = if let (Some(scheme_end), Some(at_pos)) = (url.find("://"), url.rfind('@')) {
-                format!("{}***:***{}", &url[..scheme_end + 3], &url[at_pos..])
-            } else {
-                url.clone()
-            };
+            let masked = crate::newrelic::client::bare_host(url);
             eprintln!("[NR_EXT] INFO Proxy enabled: {masked}");
         }
 
@@ -950,8 +945,7 @@ pub fn init_config() -> &'static ExtensionConfig {
                 Err(e) => {
                     eprintln!("[NR_EXT] ERROR: Failed to parse log level filter '{}': {}. Falling back to 'info' level.", filter_directive, e);
                     let fallback_directive = "newrelic_lambda_extension=info,aws_config=info,aws_sdk_lambda=info,aws_smithy_runtime=info,aws_smithy_runtime_api=info,aws_sigv4=info,hyper=info,h2=info,info";
-                    EnvFilter::try_new(fallback_directive)
-                        .expect("Fallback filter directive should always be valid")
+                    EnvFilter::try_new(fallback_directive).unwrap_or_else(|_| EnvFilter::new("info"))
                 }
             };
 
@@ -962,8 +956,9 @@ pub fn init_config() -> &'static ExtensionConfig {
                 })
                 .finish();
 
-            tracing::subscriber::set_global_default(subscriber)
-                .expect("setting default subscriber failed");
+            if let Err(e) = tracing::subscriber::set_global_default(subscriber) {
+                eprintln!("[NR_EXT] WARN: could not install the log subscriber (logging disabled): {e}");
+            }
 
             debug!("New Relic Lambda Extension v{} started", env!("CARGO_PKG_VERSION"));
 
@@ -972,10 +967,15 @@ pub fn init_config() -> &'static ExtensionConfig {
 
         #[allow(static_mut_refs)]
         {
-            GLOBAL_CONFIG.as_ref().unwrap()
+            // Always Some after `call_once`; the fallback only exists so this can never panic.
+            GLOBAL_CONFIG.get_or_insert_with(ExtensionConfig::default)
         }
     }
 }
 
 #[cfg(test)]
 mod mod_test;
+/// Trim a license key from the environment; an empty or whitespace-only value counts as unset.
+pub(crate) fn clean_license_key(k: Option<String>) -> Option<String> {
+    k.map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+}

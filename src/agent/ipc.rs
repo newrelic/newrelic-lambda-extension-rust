@@ -30,7 +30,7 @@ pub async fn init_telemetry_channel() -> Result<mpsc::Receiver<Vec<u8>>> {
         Err(e) => return Err(e),
     }
 
-    let mode = stat::Mode::from_bits(0o666).unwrap();
+    let mode = stat::Mode::from_bits_truncate(0o666);
     unistd::mkfifo(path, mode)
         .map_err(|e| Error::new(ErrorKind::Other, format!("Failed to create FIFO: {}", e)))?;
     debug!("Created new telemetry pipe at {}", TELEMETRY_NAMED_PIPE_PATH);

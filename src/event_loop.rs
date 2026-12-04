@@ -370,9 +370,11 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                     updated_config.aws.extract_and_update_account_id_from_arn(&invoked_function_arn);
                     components.config = Arc::new(updated_config);
 
+                    // Only present on the Java agent layer; absence is expected for every other runtime.
                     match std::fs::read_to_string("/opt/newrelic/java-agent-version.txt") {
                         Ok(version) => info!("Java agent version: {}", version.trim()),
-                        Err(e) => info!("Java agent version file not found at /opt/newrelic/java-agent-version.txt: {}", e),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => debug!("Java agent version file present but unreadable: {}", e),
                     }
                 }
 

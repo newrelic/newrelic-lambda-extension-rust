@@ -208,7 +208,7 @@ async fn subscribe_once(
     });
 
     debug!(
-        "[NR_EXT] attempting Telemetry API subscription schema={} url={url}",
+        "[NR_EXT] attempting Telemetry API subscription schema={} host={runtime_api}",
         schema.name()
     );
 
@@ -219,7 +219,7 @@ async fn subscribe_once(
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .map_err(TelemetrySubscriptionError::Transport)?;
+        .map_err(|e| TelemetrySubscriptionError::Transport(e.without_url()))?;
 
     if !response.status().is_success() {
         let status = response.status().as_u16();
@@ -277,7 +277,7 @@ pub async fn fetch_next_event(
                 }
 
                 debug!("Parsing /next response JSON...");
-                let event: LambdaRuntimeEvent = resp.json().await?;
+                let event: LambdaRuntimeEvent = resp.json().await.map_err(|e| e.without_url())?;
                 let event_type_str = match &event {
                     LambdaRuntimeEvent::Invoke { .. } => "INVOKE",
                     LambdaRuntimeEvent::Shutdown { .. } => "SHUTDOWN",
@@ -286,7 +286,8 @@ pub async fn fetch_next_event(
                 return Ok(event);
             },
             Err(e) => {
-                error!("/next call failed after {:?}: {}", call_duration, e);
+                let e = e.without_url();
+                error!("/next call failed after {:?}: {}", call_duration, crate::newrelic::client::error_chain(&e));
                 retry_count += 1;
 
                 if e.is_timeout() {
@@ -294,7 +295,7 @@ pub async fn fetch_next_event(
                 } else if e.is_connect() {
                     warn!("Event polling connection error (attempt {}/{})", retry_count, MAX_RETRIES);
                 } else {
-                    warn!("Event polling error (attempt {}/{}): {}", retry_count, MAX_RETRIES, e);
+                    warn!("Event polling error (attempt {}/{}): {}", retry_count, MAX_RETRIES, crate::newrelic::client::error_chain(&e));
                 }
 
                 if retry_count >= MAX_RETRIES {
