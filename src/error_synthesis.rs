@@ -359,11 +359,14 @@ pub async fn send_lambda_error(
         } else {
             error!("CRITICAL: Global context ARN is empty during error synthesis (request: {}) - this should never happen after registration", request_id);
             // Last resort: construct from config (account_id is always available from AWS Lambda registration)
-            format!("arn:aws:lambda:{}:{}:function:{}",
-                std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string()),
-                config.aws.account_id.as_ref()
-                    .expect("Account ID must be available from registration"),
-                config.aws.function_name)
+            {
+                let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
+                format!("arn:{}:lambda:{}:{}:function:{}",
+                    crate::config::arn_partition(&region), region,
+                    config.aws.account_id.as_ref()
+                        .expect("Account ID must be available from registration"),
+                    config.aws.function_name)
+            }
         }
     } else {
         invoked_function_arn.to_string()

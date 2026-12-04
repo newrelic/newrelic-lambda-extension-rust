@@ -210,8 +210,8 @@ impl ApmApp {
 
         // Construct ARN using actual Lambda function name, not the app name override
         let function_arn = format!(
-            "arn:aws:lambda:{}:{}:function:{}",
-            region, account_id, lambda_function_name
+            "arn:{}:lambda:{}:{}:function:{}",
+            crate::config::arn_partition(&region), region, account_id, lambda_function_name
         );
 
         debug!(

@@ -365,11 +365,10 @@ async fn perform_one_time_initialization(
     // This ARN is used for all telemetry before the first INVOKE event provides the actual invoked_function_arn
     // Also used as fallback when invoked_function_arn is not available
     let registration_fallback_arn = if let Some(ref account_id) = registration.account_id {
+        let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
         let arn = format!(
-            "arn:aws:lambda:{}:{}:function:{}",
-            std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string()),
-            account_id,
-            registration.function_name
+            "arn:{}:lambda:{}:{}:function:{}",
+            crate::config::arn_partition(&region), region, account_id, registration.function_name
         );
         info!("Registration fallback ARN constructed: {}", arn);
         
