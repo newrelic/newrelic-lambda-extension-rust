@@ -743,6 +743,22 @@ fn empty_license_key_env_is_treated_as_unset() {
 }
 
 #[test]
+fn redact_secrets_masks_a_key_containing_slash_plus_and_equals() {
+    // Base64-looking keys contain `/ + =`; a proxy may echo them raw, percent-encoded (upper or lower case),
+    // or inside a query string.
+    let key = "NRAK/ab+cd=ef==";
+    for echoed in [
+        "raw NRAK/ab+cd=ef== end",
+        "enc NRAK%2Fab%2Bcd%3Def%3D%3D end",
+        "enc NRAK%2fab%2bcd%3def%3d%3d end",
+        "GET /x?license_key=NRAK%2Fab%2Bcd%3Def%3D%3D&run=1 HTTP/1.1",
+    ] {
+        let out = redact_secrets(echoed, &[key]);
+        assert!(!out.contains("ab") && !out.contains("cd=") && !out.contains("%2B") && !out.contains("%2b"), "leaked: {echoed} -> {out}");
+    }
+}
+
+#[test]
 fn redact_secrets_masks_lowercase_percent_encoding() {
     assert!(!redact_secrets("echo NRAK%2fSECRET%3a1", &["NRAK/SECRET:1"]).contains("SECRET"));
 }
