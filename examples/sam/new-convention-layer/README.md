@@ -1,19 +1,20 @@
 # New Relic Lambda: the new convention
 
-The new convention is the simple way to instrument a Lambda function with New Relic,
-for any runtime. You keep your function exactly as you wrote it. There is no wrapper
-file and no handler to replace. You add the New Relic layer by its name, and you tell
-New Relic the name of your handler in an environment variable.
+The new convention changes one thing: **the layer name**.
+
+You still set up the function the same way as before: the New Relic wrapper is the
+`Handler`, and `NEW_RELIC_LAMBDA_HANDLER` names your own handler. What is new is how you
+pick the layer. Instead of a layer name for each runtime version, you use one layer name
+for the language, for any runtime version.
 
 ## What changes from the old convention
 
 | | Old convention | New convention |
 |---|---|---|
-| `Handler` in the template | the New Relic wrapper for your runtime | your own handler, unchanged |
-| Where your handler's name goes | built into the wrapper setup | the `NEW_RELIC_LAMBDA_HANDLER` environment variable |
-| Layer | a different layer name for each runtime version | one layer name for the language |
+| Layer name | a different name for each runtime version (for example `NewRelicNodeJS22X`) | one name for the language (for example `NewRelicNodeJS`) |
 | Moving to a newer runtime version | switch to a different layer name | keep the same layer, change `Runtime` |
-| Account ID | a template parameter | the `NEW_RELIC_ACCOUNT_ID` environment variable |
+
+Everything else in the template stays as it was.
 
 ## Building and deploying
 
@@ -31,15 +32,15 @@ AWS Region, and included the `--enable-license-key-secret` flag.
 
 In your SAM template:
 
-1. Add the New Relic layer for your language, by its name, to `Layers`.
-2. Leave `Handler` pointing at your own handler.
-3. Set these environment variables:
+1. Set `Handler` to the New Relic wrapper for your runtime, as before.
+2. Add the New Relic layer for your language to `Layers`, using the new layer name.
+3. Set these environment variables, as before:
 
 ```yaml
 Environment:
   Variables:
     NEW_RELIC_ACCOUNT_ID: <Your-New-Relic-Account-ID>
-    NEW_RELIC_LAMBDA_HANDLER: <your own handler>   # same value as Handler
+    NEW_RELIC_LAMBDA_HANDLER: <your own handler>
 ```
 
 The license key comes from the secret that `newrelic-lambda integrations install`
@@ -47,6 +48,8 @@ created. If you don't use that secret, also set `NEW_RELIC_LICENSE_KEY`.
 
 Optional: `NEW_RELIC_EXTENSION_LOG_LEVEL` (for example `DEBUG`),
 `NEW_RELIC_EXTENSION_SEND_EXTENSION_LOGS` and `NEW_RELIC_EXTENSION_SEND_FUNCTION_LOGS`.
+
+See `node-example/template.yaml` for a complete template.
 
 ### Deploy
 
