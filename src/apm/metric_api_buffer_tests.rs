@@ -513,3 +513,125 @@ fn push_capped_never_exceeds_cap_and_evicts_oldest_by_failed_at() {
     assert_eq!(buf.len(), 2);
     assert!(buf.iter().all(|i| i.metrics[0]["id"] != 5), "oldest evicted first");
 }
+
+// ── one batch per invoke, newest first ────────────────────────────────────────
+
+fn batch_for(request_id: &str, endpoint: &str) -> FailedMetricApi {
+    FailedMetricApi {
+        metrics: vec![json!({"name": "m", "attributes": {"aws.requestId": request_id}})],
+        endpoint: endpoint.to_string(),
+        failed_at: Utc::now(),
+        retry_count: 0,
+        next_retry_at: None,
+    }
+}
+
+fn push_batch(request_id: &str, endpoint: &str) {
+    FAILED_METRIC_API_BUFFER.lock().unwrap().push(batch_for(request_id, endpoint));
+}
+
+/// The request ids in buffer order, oldest first.
+fn buffered_order() -> Vec<String> {
+    let buf = FAILED_METRIC_API_BUFFER.lock().unwrap();
+    buf.iter()
+        .map(|b| b.metrics[0]["attributes"]["aws.requestId"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn retry_count_of(request_id: &str) -> Option<usize> {
+    let buf = FAILED_METRIC_API_BUFFER.lock().unwrap();
+    buf.iter()
+        .find(|b| b.metrics[0]["attributes"]["aws.requestId"] == request_id)
+        .map(|b| b.retry_count)
+}
+
+#[test]
+fn take_newest_batch_takes_only_the_last_batch() {
+    let mut buf = vec![batch_for("r1", "http://x"), batch_for("r2", "http://x"), batch_for("r3", "http://x")];
+    let taken = take_newest_batch(&mut buf);
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].metrics[0]["attributes"]["aws.requestId"], "r3");
+    assert_eq!(buf.len(), 2);
+}
+
+#[test]
+fn take_newest_batch_from_an_empty_buffer_returns_nothing() {
+    let mut buf: Vec<FailedMetricApi> = Vec::new();
+    assert!(take_newest_batch(&mut buf).is_empty());
+}
+
+#[test]
+fn push_capped_at_puts_the_batch_at_the_oldest_end_on_request() {
+    let mut buf = vec![batch_for("r1", "http://x"), batch_for("r2", "http://x")];
+    push_capped_at(&mut buf, batch_for("r3", "http://x"), 10, true);
+    assert_eq!(buf[0].metrics[0]["attributes"]["aws.requestId"], "r3");
+    push_capped_at(&mut buf, batch_for("r4", "http://x"), 10, false);
+    assert_eq!(buf.last().unwrap().metrics[0]["attributes"]["aws.requestId"], "r4");
+}
+
+/// The invoke-time retry sends ONE request for the newest batch, and the older batches stay buffered.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn newest_retry_sends_only_the_newest_batch() {
+    clear();
+    let url = mock_server(vec![202]).await; // serves exactly one request
+    let client = crate::newrelic::tls_fallback::test_client();
+    for id in ["r1", "r2", "r3"] {
+        push_batch(id, &url);
+    }
+
+    retry_newest_buffered_metric_api(&client, "lk").await;
+
+    assert_eq!(buffered_order(), ["r1", "r2"], "r3 was delivered; the older batches were not sent");
+    assert_eq!(retry_count_of("r1"), Some(0), "r1 was not even attempted");
+    assert_eq!(retry_count_of("r2"), Some(0), "r2 was not even attempted");
+    clear();
+}
+
+/// A failed newest batch goes to the oldest end, so the next invoke tries the next newest one.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn newest_retry_walks_back_when_the_newest_batch_keeps_failing() {
+    clear();
+    let url = mock_server(vec![503, 202]).await;
+    let client = crate::newrelic::tls_fallback::test_client();
+    for id in ["r1", "r2", "r3"] {
+        push_batch(id, &url);
+    }
+
+    retry_newest_buffered_metric_api(&client, "lk").await; // r3 -> 503
+    assert_eq!(buffered_order(), ["r3", "r1", "r2"], "the failed r3 moved to the oldest end");
+    assert_eq!(retry_count_of("r3"), Some(1));
+
+    retry_newest_buffered_metric_api(&client, "lk").await; // r2 -> 202
+    assert_eq!(buffered_order(), ["r3", "r1"], "r2 delivered; r3 was not retried again");
+    assert_eq!(retry_count_of("r3"), Some(1));
+    assert_eq!(retry_count_of("r1"), Some(0));
+    clear();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn newest_retry_on_an_empty_buffer_is_a_noop() {
+    clear();
+    let client = crate::newrelic::tls_fallback::test_client();
+    retry_newest_buffered_metric_api(&client, "lk").await;
+    assert_eq!(get_metric_api_buffer_count(), 0);
+}
+
+/// Shutdown keeps the full flush: every batch goes out (merged into one request).
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn full_retry_still_sends_every_batch() {
+    clear();
+    let url = mock_server(vec![202]).await; // one merged request
+    let client = crate::newrelic::tls_fallback::test_client();
+    for id in ["r1", "r2", "r3"] {
+        push_batch(id, &url);
+    }
+
+    retry_buffered_metric_api(&client, "lk").await;
+
+    assert_eq!(get_metric_api_buffer_count(), 0, "the shutdown flush sends everything");
+    clear();
+}

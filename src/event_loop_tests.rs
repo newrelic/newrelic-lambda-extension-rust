@@ -5945,3 +5945,118 @@ async fn one_per_invoke_retry_on_an_empty_buffer_does_nothing() {
 
     assert!(FAILED_AGENT_PAYLOADS.lock().unwrap().is_empty());
 }
+
+// ── platform reports and the other retry buffers: one invocation per invoke ─────
+
+fn failed_report_for(request_id: &str) -> FailedPlatformReport {
+    FailedPlatformReport {
+        report_line: format!("REPORT RequestId: {request_id}"),
+        request_id: request_id.to_string(),
+        invoked_function_arn: "arn:aws:lambda:us-east-1:123:function:test".to_string(),
+        retry_count: 0,
+        failed_at: chrono::Utc::now(),
+    }
+}
+
+#[test]
+fn take_newest_platform_reports_takes_the_newest_request_and_leaves_the_rest() {
+    let mut buf: Vec<FailedPlatformReport> = ["req-1", "req-2", "req-3"].into_iter().map(failed_report_for).collect();
+    let taken = take_newest_platform_reports(&mut buf);
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].request_id, "req-3");
+    let left: Vec<&str> = buf.iter().map(|r| r.request_id.as_str()).collect();
+    assert_eq!(left, ["req-1", "req-2"]);
+}
+
+#[test]
+fn take_newest_platform_reports_takes_every_report_of_the_newest_request() {
+    let mut buf = vec![failed_report_for("req-1"), failed_report_for("req-2"), failed_report_for("req-2")];
+    let taken = take_newest_platform_reports(&mut buf);
+    assert_eq!(taken.len(), 2);
+    assert_eq!(buf.len(), 1);
+}
+
+#[test]
+fn take_newest_platform_reports_from_an_empty_buffer_returns_nothing() {
+    let mut buf: Vec<FailedPlatformReport> = Vec::new();
+    assert!(take_newest_platform_reports(&mut buf).is_empty());
+}
+
+#[test]
+fn failed_platform_report_after_a_newest_only_retry_goes_to_the_oldest_end() {
+    let mut buf: Vec<FailedPlatformReport> = ["req-1", "req-2", "req-3"].into_iter().map(failed_report_for).collect();
+    let newest = take_newest_platform_reports(&mut buf).remove(0);
+    requeue_failed_platform_report(&mut buf, newest, true);
+    // the next invoke must try req-2, not the report that just failed
+    let next = take_newest_platform_reports(&mut buf);
+    assert_eq!(next[0].request_id, "req-2");
+    assert_eq!(buf.len(), 2);
+}
+
+#[test]
+fn failed_platform_report_after_a_full_flush_keeps_the_normal_order() {
+    let mut buf: Vec<FailedPlatformReport> = ["req-1", "req-2"].into_iter().map(failed_report_for).collect();
+    requeue_failed_platform_report(&mut buf, failed_report_for("req-3"), false);
+    assert_eq!(buf.last().map(|r| r.request_id.as_str()), Some("req-3"));
+}
+
+#[test]
+fn requeueing_a_platform_report_into_a_full_buffer_evicts_the_oldest() {
+    let mut buf: Vec<FailedPlatformReport> =
+        (0..MAX_FAILED_PLATFORM_REPORTS).map(|i| failed_report_for(&format!("req-{i}"))).collect();
+    requeue_failed_platform_report(&mut buf, failed_report_for("req-new"), false);
+    assert_eq!(buf.len(), MAX_FAILED_PLATFORM_REPORTS, "the cap holds");
+    assert_eq!(buf.first().map(|r| r.request_id.as_str()), Some("req-1"), "req-0 was evicted");
+}
+
+/// With APM not connected the retry must not lose or reorder anything, in either mode.
+#[tokio::test]
+#[serial]
+async fn newest_platform_report_retry_without_apm_keeps_every_report_in_order() {
+    {
+        let mut buf = FAILED_PLATFORM_REPORTS.lock().unwrap();
+        buf.clear();
+        buf.extend(["req-1", "req-2", "req-3"].into_iter().map(failed_report_for));
+    }
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    retry_newest_failed_platform_reports(apm_app).await;
+
+    let buf = FAILED_PLATFORM_REPORTS.lock().unwrap();
+    let ids: Vec<&str> = buf.iter().map(|r| r.request_id.as_str()).collect();
+    assert_eq!(ids, ["req-1", "req-2", "req-3"]);
+    assert!(buf.iter().all(|r| r.retry_count == 0), "no retry attempt was burned");
+    drop(buf);
+    FAILED_PLATFORM_REPORTS.lock().unwrap().clear();
+}
+
+/// Guard against the bug this change fixes: a call site in the invoke path that retries a whole
+/// buffer. The full retries may only run at SHUTDOWN; the invoke path must use the newest-only
+/// versions. (An ungated full telemetry retry in the invoke path was missed once already.)
+#[test]
+fn only_the_shutdown_path_flushes_a_whole_retry_buffer() {
+    let source = include_str!("event_loop.rs");
+    let production = &source[..source.rfind("\n#[cfg(test)]").expect("test module marker")];
+    let shutdown = production
+        .find("APM mode shutdown: Retrying all buffered telemetry")
+        .expect("shutdown retry marker");
+
+    for call in [
+        "crate::apm::telemetry_buffer::retry_buffered_telemetry(",
+        "crate::apm::metric_api_buffer::retry_buffered_metric_api(",
+        "retry_failed_agent_payloads(components",
+        "retry_failed_platform_reports(components",
+    ] {
+        for (at, _) in production.match_indices(call) {
+            assert!(at > shutdown, "`{call}` is called before the shutdown path: invoke-time retries must send only the newest invocation");
+        }
+    }
+    for call in [
+        "retry_newest_buffered_telemetry(",
+        "retry_newest_buffered_metric_api(",
+        "retry_newest_failed_platform_reports(",
+        "retry_one_failed_agent_payload(",
+    ] {
+        assert!(production.contains(call), "the invoke path no longer calls `{call}`");
+    }
+}

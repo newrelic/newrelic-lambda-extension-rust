@@ -226,7 +226,7 @@ async fn run_invoke_retries(
     }
     // One buffered payload per invoke, newest first (LIFO).
     tokio::spawn(retry_one_failed_agent_payload(apm_app.clone()));
-    tokio::spawn(retry_failed_platform_reports(apm_app.clone()));
+    tokio::spawn(retry_newest_failed_platform_reports(apm_app.clone()));
 
     if apm_mode_enabled && crate::apm::telemetry_buffer::get_buffer_count() > 0 {
         let session = apm_app
@@ -237,7 +237,7 @@ async fn run_invoke_retries(
         if let Some((run_id, collector_host)) = session {
             let (client, key) = (apm_client.clone(), license_key.clone());
             tokio::spawn(async move {
-                crate::apm::telemetry_buffer::retry_buffered_telemetry(
+                crate::apm::telemetry_buffer::retry_newest_buffered_telemetry(
                     &client,
                     &key,
                     Some(run_id.as_str()),
@@ -249,7 +249,7 @@ async fn run_invoke_retries(
     }
     if apm_mode_enabled && crate::apm::metric_api_buffer::get_metric_api_buffer_count() > 0 {
         tokio::spawn(async move {
-            crate::apm::metric_api_buffer::retry_buffered_metric_api(&apm_client, &license_key).await;
+            crate::apm::metric_api_buffer::retry_newest_buffered_metric_api(&apm_client, &license_key).await;
         });
     }
 }
@@ -261,8 +261,50 @@ async fn run_invoke_retries(
 /// never blocks `/next`. If `apm_app` isn't ready yet, puts everything back
 /// untouched rather than burning a retry attempt on a guaranteed failure.
 async fn retry_failed_platform_reports(apm_app: crate::apm::SharedApmApp) {
+    retry_failed_platform_reports_inner(apm_app, false).await;
+}
+
+/// Invoke-time retry (both tiers): retry only the NEWEST invocation's buffered platform reports,
+/// leaving the older ones for later invokes. Shutdown still flushes everything through
+/// `retry_failed_platform_reports`.
+async fn retry_newest_failed_platform_reports(apm_app: crate::apm::SharedApmApp) {
+    retry_failed_platform_reports_inner(apm_app, true).await;
+}
+
+/// Take every report of the NEWEST invocation (the request id of the last report in the
+/// buffer) and leave the rest buffered.
+fn take_newest_platform_reports(buf: &mut Vec<FailedPlatformReport>) -> Vec<FailedPlatformReport> {
+    let Some(newest) = buf.last().map(|r| r.request_id.clone()) else {
+        return Vec::new();
+    };
+    let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(buf).into_iter().partition(|r| r.request_id == newest);
+    *buf = kept;
+    taken
+}
+
+/// Put a report whose retry failed back in the buffer. After a newest-only retry it goes to the
+/// OLDEST end, so a report that keeps failing cannot sit at the newest slot and block the older
+/// ones. A full flush keeps the old behaviour (newest end, evicting the oldest when full).
+fn requeue_failed_platform_report(buf: &mut Vec<FailedPlatformReport>, entry: FailedPlatformReport, to_oldest_end: bool) {
+    if buf.len() >= MAX_FAILED_PLATFORM_REPORTS {
+        buf.remove(0);
+    }
+    if to_oldest_end {
+        buf.insert(0, entry);
+    } else {
+        buf.push(entry);
+    }
+}
+
+async fn retry_failed_platform_reports_inner(apm_app: crate::apm::SharedApmApp, newest_only: bool) {
     let pending = match FAILED_PLATFORM_REPORTS.lock() {
-        Ok(mut buf) => std::mem::take(&mut *buf),
+        Ok(mut buf) => {
+            if newest_only {
+                take_newest_platform_reports(&mut buf)
+            } else {
+                std::mem::take(&mut *buf)
+            }
+        }
         Err(e) => {
             error!("Failed to lock FAILED_PLATFORM_REPORTS for retry: {}", e);
             return;
@@ -320,10 +362,7 @@ async fn retry_failed_platform_reports(apm_app: crate::apm::SharedApmApp) {
                     entry.request_id, entry.retry_count, e
                 );
                 if let Ok(mut buf) = FAILED_PLATFORM_REPORTS.lock() {
-                    if buf.len() >= MAX_FAILED_PLATFORM_REPORTS {
-                        buf.remove(0);
-                    }
-                    buf.push(entry);
+                    requeue_failed_platform_report(&mut buf, entry, newest_only);
                 }
             }
         }
@@ -1269,7 +1308,7 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                     let apm_client = components.apm_client.clone();
                     let license_key = components.config.new_relic.license_key.clone().unwrap_or_default();
                     tokio::spawn(async move {
-                        crate::apm::telemetry_buffer::retry_buffered_telemetry(
+                        crate::apm::telemetry_buffer::retry_newest_buffered_telemetry(
                             &apm_client,
                             &license_key,
                             cur_run_id.as_deref(),
@@ -1287,7 +1326,7 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                     let apm_client = components.apm_client.clone();
                     let license_key = components.config.new_relic.license_key.clone().unwrap_or_default();
                     tokio::spawn(async move {
-                        crate::apm::metric_api_buffer::retry_buffered_metric_api(
+                        crate::apm::metric_api_buffer::retry_newest_buffered_metric_api(
                             &apm_client,
                             &license_key,
                         )
@@ -1844,8 +1883,9 @@ pub async fn execute_standard_mode_event_loop(components: &mut ExtensionComponen
 
                 error_synthesis::clear_sent_errors_for_request(&request_id);
 
-                // Spawn error and telemetry retries into the background so they run during
-                // function execution, not pre-invoke. Lambda freeze suspends the tokio runtime,
+                // Spawn the error retry into the background so it runs during
+                // function execution, not pre-invoke. (Buffered telemetry is retried above, one
+                // invocation at a time and only while the breaker is closed.) Lambda freeze suspends the tokio runtime,
                 // so sleeping/retrying tasks are paused and resume cleanly on unfreeze —
                 // retry counts are only incremented on actual HTTP failures, not on suspensions.
                 {
@@ -1855,20 +1895,6 @@ pub async fn execute_standard_mode_event_loop(components: &mut ExtensionComponen
                         error_synthesis::retry_failed_errors(&nr, &cfg).await;
                     });
                 }
-                {
-                    let apm_client = components.apm_client.clone();
-                    let license_key = components.config.new_relic.license_key.clone();
-                    tokio::spawn(async move {
-                        crate::apm::telemetry_buffer::retry_buffered_telemetry(
-                            &apm_client,
-                            license_key.as_deref().unwrap_or(""),
-                            None,
-                            None,
-                        )
-                        .await;
-                    });
-                }
-
                 if is_cold_start && components.config.new_relic.add_version_detail_tags {
                     tag_lambda_function_once(invoked_function_arn.clone(), &components.config);
                 }

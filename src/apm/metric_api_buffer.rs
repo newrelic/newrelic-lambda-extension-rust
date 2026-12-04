@@ -78,9 +78,31 @@ pub fn buffer_failed_metric_api(metrics: Vec<Value>, endpoint: String, retry_aft
 /// the same time. If the API rejects a merged request for good, each batch is tried on its
 /// own so one bad batch cannot take the others with it.
 pub async fn retry_buffered_metric_api(client: &crate::newrelic::tls_fallback::DualTlsClient, license_key: &str) {
+    retry_buffered_metric_api_inner(client, license_key, false).await;
+}
+
+/// Invoke-time retry (both tiers): retry only the NEWEST buffered batch, leaving the older ones
+/// for later invokes. A batch that fails again goes back at the oldest end, so one stuck batch
+/// cannot block the others. Shutdown still flushes everything through `retry_buffered_metric_api`.
+pub async fn retry_newest_buffered_metric_api(
+    client: &crate::newrelic::tls_fallback::DualTlsClient,
+    license_key: &str,
+) {
+    retry_buffered_metric_api_inner(client, license_key, true).await;
+}
+
+async fn retry_buffered_metric_api_inner(
+    client: &crate::newrelic::tls_fallback::DualTlsClient,
+    license_key: &str,
+    newest_only: bool,
+) {
     let buffered = {
         if let Ok(mut buffer) = FAILED_METRIC_API_BUFFER.lock() {
-            std::mem::take(&mut *buffer)
+            if newest_only {
+                take_newest_batch(&mut buffer)
+            } else {
+                std::mem::take(&mut *buffer)
+            }
         } else {
             error!("Failed to lock metric API buffer for retry");
             return;
@@ -126,7 +148,7 @@ pub async fn retry_buffered_metric_api(client: &crate::newrelic::tls_fallback::D
         requests
             .into_iter()
             .map(|(endpoint, items)| {
-                Box::pin(send_merged(client, license_key, endpoint, items)) as BoxedFuture<'_, (usize, usize)>
+                Box::pin(send_merged(client, license_key, endpoint, items, newest_only)) as BoxedFuture<'_, (usize, usize)>
             })
             .collect(),
     )
@@ -173,9 +195,10 @@ async fn send_merged(
     license_key: &str,
     endpoint: String,
     items: Vec<FailedMetricApi>,
+    to_oldest_end: bool,
 ) -> (usize, usize) {
     if items.len() == 1 {
-        return send_one(client, license_key, items.into_iter().next().unwrap_or_else(|| unreachable!())).await;
+        return send_one(client, license_key, items.into_iter().next().unwrap_or_else(|| unreachable!()), to_oldest_end).await;
     }
 
     let merged: Vec<Value> = items.iter().flat_map(|item| item.metrics.iter().cloned()).collect();
@@ -199,7 +222,7 @@ async fn send_merged(
             let outcomes = join_all_concurrently(
                 items
                     .into_iter()
-                    .map(|item| Box::pin(send_one(client, license_key, item)) as BoxedFuture<'_, (usize, usize)>)
+                    .map(|item| Box::pin(send_one(client, license_key, item, to_oldest_end)) as BoxedFuture<'_, (usize, usize)>)
                     .collect(),
             )
             .await;
@@ -211,7 +234,7 @@ async fn send_merged(
         Err(e) => {
             let failed = items.len();
             for item in items {
-                reschedule_or_drop(item, &e);
+                reschedule_or_drop(item, &e, to_oldest_end);
             }
             (0, failed)
         }
@@ -223,6 +246,7 @@ async fn send_one(
     client: &crate::newrelic::tls_fallback::DualTlsClient,
     license_key: &str,
     item: FailedMetricApi,
+    to_oldest_end: bool,
 ) -> (usize, usize) {
     match super::collector::send_platform_metrics(client, license_key, &item.endpoint, &item.metrics).await {
         Ok(()) => {
@@ -234,7 +258,7 @@ async fn send_one(
             (0, 1)
         }
         Err(e) => {
-            reschedule_or_drop(item, &e);
+            reschedule_or_drop(item, &e, to_oldest_end);
             (0, 1)
         }
     }
@@ -242,12 +266,12 @@ async fn send_one(
 
 /// A transient failure: keep the batch for another try (honoring Retry-After), or drop it
 /// once it has used all its attempts.
-fn reschedule_or_drop(mut item: FailedMetricApi, e: &super::collector::MetricApiError) {
+fn reschedule_or_drop(mut item: FailedMetricApi, e: &super::collector::MetricApiError, to_oldest_end: bool) {
     if item.retry_count < MAX_RETRY_ATTEMPTS {
         item.next_retry_at = e
             .retry_after()
             .and_then(|d| chrono::Duration::from_std(d).ok().map(|cd| Utc::now() + cd));
-        re_buffer(item);
+        re_buffer_at(item, to_oldest_end);
     } else {
         error!(
             "Dropping platform metrics after {} retry attempts: {}",
@@ -257,15 +281,35 @@ fn reschedule_or_drop(mut item: FailedMetricApi, e: &super::collector::MetricApi
 }
 
 fn re_buffer(item: FailedMetricApi) {
+    re_buffer_at(item, false);
+}
+
+fn re_buffer_at(item: FailedMetricApi, to_oldest_end: bool) {
     if let Ok(mut buffer) = FAILED_METRIC_API_BUFFER.lock() {
-        push_capped(&mut buffer, item, MAX_BUFFERED_BATCHES);
+        push_capped_at(&mut buffer, item, MAX_BUFFERED_BATCHES, to_oldest_end);
     }
+}
+
+/// Take the NEWEST buffered batch (the last one: the buffer is appended to as sends fail) and
+/// leave the rest. One batch can hold the REPORT metrics of several invocations that were sent
+/// together, so the unit here is one batch.
+fn take_newest_batch(buffer: &mut Vec<FailedMetricApi>) -> Vec<FailedMetricApi> {
+    buffer.pop().into_iter().collect()
 }
 
 /// Push `item`, then drop the oldest (by `failed_at`) if over `cap`. Shared by the
 /// fresh-failure and re-buffer paths so a retry pass can never push past the cap.
 fn push_capped(buffer: &mut Vec<FailedMetricApi>, item: FailedMetricApi, cap: usize) {
-    buffer.push(item);
+    push_capped_at(buffer, item, cap, false);
+}
+
+/// Like `push_capped`; `to_oldest_end` puts the item at the front instead of the back.
+fn push_capped_at(buffer: &mut Vec<FailedMetricApi>, item: FailedMetricApi, cap: usize, to_oldest_end: bool) {
+    if to_oldest_end {
+        buffer.insert(0, item);
+    } else {
+        buffer.push(item);
+    }
     if buffer.len() > cap {
         if let Some(i) = (0..buffer.len()).min_by_key(|&i| buffer[i].failed_at) {
             buffer.remove(i);

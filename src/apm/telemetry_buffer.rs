@@ -31,7 +31,18 @@ fn max_buffered_items() -> usize {
 /// one (by `failed_at`). The cap counts invocations like the agent payload buffer, so it matches
 /// the breaker's 3N rule. Used by both the fresh-failure and re-buffer paths.
 fn push_capped(buffer: &mut Vec<FailedTelemetry>, item: FailedTelemetry, cap: usize) {
-    buffer.push(item);
+    push_capped_at(buffer, item, cap, false);
+}
+
+/// Like `push_capped`. `to_oldest_end` puts the item at the front instead of the back. A
+/// one-invoke retry that fails uses it, so an invocation that keeps failing cannot sit in the
+/// newest slot and block every older one: the next invoke tries the next newest.
+fn push_capped_at(buffer: &mut Vec<FailedTelemetry>, item: FailedTelemetry, cap: usize, to_oldest_end: bool) {
+    if to_oldest_end {
+        buffer.insert(0, item);
+    } else {
+        buffer.push(item);
+    }
     let ids: std::collections::HashSet<&str> = buffer.iter().map(|i| i.request_id.as_str()).collect();
     if ids.len() > cap {
         if let Some(oldest) = buffer.iter().min_by_key(|i| i.failed_at).map(|i| i.request_id.clone()) {
@@ -94,6 +105,19 @@ pub fn buffer_failed_telemetry(
     }
 }
 
+/// Take every item of the NEWEST invocation (the request id of the last item in the buffer) and
+/// leave the rest buffered. The buffer is appended to as sends fail, so the newest are at the end.
+fn take_newest_invocation(buffer: &mut Vec<FailedTelemetry>) -> Vec<FailedTelemetry> {
+    let Some(newest) = buffer.last().map(|item| item.request_id.clone()) else {
+        return Vec::new();
+    };
+    let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(buffer)
+        .into_iter()
+        .partition(|item| item.request_id == newest);
+    *buffer = kept;
+    taken
+}
+
 /// What happened to one buffered item during a retry pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RetryOutcome {
@@ -117,9 +141,37 @@ pub async fn retry_buffered_telemetry(
     current_run_id: Option<&str>,
     current_collector_host: Option<&str>,
 ) {
+    retry_buffered_telemetry_inner(client, license_key, current_run_id, current_collector_host, false).await;
+}
+
+/// Invoke-time retry (both tiers): retry only the NEWEST invocation's buffered telemetry,
+/// leaving the older ones for later invokes. Shutdown still flushes everything through
+/// `retry_buffered_telemetry`.
+pub async fn retry_newest_buffered_telemetry(
+    client: &crate::newrelic::tls_fallback::DualTlsClient,
+    license_key: &str,
+    current_run_id: Option<&str>,
+    current_collector_host: Option<&str>,
+) {
+    retry_buffered_telemetry_inner(client, license_key, current_run_id, current_collector_host, true).await;
+}
+
+/// `newest_only`: take only the newest invocation's items, and put a failed one back at the
+/// oldest end.
+async fn retry_buffered_telemetry_inner(
+    client: &crate::newrelic::tls_fallback::DualTlsClient,
+    license_key: &str,
+    current_run_id: Option<&str>,
+    current_collector_host: Option<&str>,
+    newest_only: bool,
+) {
     let failed_telemetry = {
         if let Ok(mut buffer) = FAILED_TELEMETRY_BUFFER.lock() {
-            std::mem::take(&mut *buffer)
+            if newest_only {
+                take_newest_invocation(&mut buffer)
+            } else {
+                std::mem::take(&mut *buffer)
+            }
         } else {
             error!("Failed to lock telemetry buffer for retry");
             return;
@@ -224,13 +276,13 @@ pub async fn retry_buffered_telemetry(
 
                 if is_restart {
                     if let Ok(mut buffer) = FAILED_TELEMETRY_BUFFER.lock() {
-                        push_capped(&mut buffer, item, max_buffered_items());
+                        push_capped_at(&mut buffer, item, max_buffered_items(), newest_only);
                     }
                 } else {
                     item.retry_count += 1;
                     if item.retry_count < 10 {
                         if let Ok(mut buffer) = FAILED_TELEMETRY_BUFFER.lock() {
-                            push_capped(&mut buffer, item, max_buffered_items());
+                            push_capped_at(&mut buffer, item, max_buffered_items(), newest_only);
                         }
                     } else {
                         error!(
