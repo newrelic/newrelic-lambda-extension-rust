@@ -2127,3 +2127,43 @@ mod tests {
         clear_request_state();
     }
 }
+
+#[cfg(test)]
+mod degraded_mode_questions_tests {
+    use serial_test::serial;
+
+    use crate::config::deployment::{DeploymentContext, TelemetryMode};
+    use crate::request::*;
+
+    const NORMAL: DeploymentContext = DeploymentContext::Normal { mode: TelemetryMode::Serverless };
+    const LMI: DeploymentContext = DeploymentContext::Lmi;
+
+    #[test]
+    #[serial]
+    fn with_the_telemetry_api_every_signal_is_expected_and_no_payload_is_late() {
+        set_telemetry_api_unavailable(false);
+
+        assert!(runtime_done_expected());
+        assert!(payloads_wait_for_reports());
+        assert!(!late_payload_expected(NORMAL));
+        assert!(!late_payload_expected(LMI));
+    }
+
+    #[test]
+    #[serial]
+    fn in_degraded_mode_nothing_comes_from_the_telemetry_api_and_a_payload_may_be_late() {
+        let _degraded = TelemetryUnavailableGuard::new();
+
+        assert!(!runtime_done_expected());
+        assert!(!payloads_wait_for_reports());
+        assert!(late_payload_expected(NORMAL));
+    }
+
+    #[test]
+    #[serial]
+    fn lmi_never_keeps_entries_for_late_payloads_because_it_has_no_invocation_cleanup() {
+        let _degraded = TelemetryUnavailableGuard::new();
+
+        assert!(!late_payload_expected(LMI));
+    }
+}
