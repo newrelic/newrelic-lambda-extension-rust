@@ -258,7 +258,7 @@ pub async fn send_batched_payloads_with_reports_only(
         }
     }
 
-    let most_recent = batch_items.last().expect("batch_items should not be empty");
+    let Some(most_recent) = batch_items.last() else { return };
 
     let entry = serde_json::json!({
         "logEvents": log_events,
@@ -408,7 +408,7 @@ pub async fn send_all_pending_payloads(
             push_agent_log_events(&mut log_events, item);
         }
 
-        let most_recent = chunk_items.last().expect("chunk should not be empty");
+        let Some(most_recent) = chunk_items.last() else { continue };
 
         let entry = serde_json::json!({
             "logEvents": log_events,
@@ -547,7 +547,7 @@ pub async fn cleanup_old_batch_entries(
         push_agent_log_events(&mut log_events, item);
     }
 
-    let most_recent = old_entries.last().expect("old_entries should not be empty");
+    let Some(most_recent) = old_entries.last() else { return };
 
     let entry = serde_json::json!({
         "logEvents": log_events,

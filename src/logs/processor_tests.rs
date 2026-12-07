@@ -1488,6 +1488,28 @@ mod tests {
             "orphan log has no trace.id (no payload arrived)");
     }
 
+    #[tokio::test]
+    async fn test_process_buffered_logs_routes_overflow_to_the_batch_when_the_trace_buffer_is_full() {
+        use crate::config::{ExtensionConfig, NewRelicConfig};
+        // Room for one held log: the second log evicts the first, which must go to the batch unstamped.
+        let mut config = ExtensionConfig::default();
+        config.new_relic = NewRelicConfig { collect_trace_id: true, trace_id_log_buffer_max: 1, ..NewRelicConfig::default() };
+        let newrelic_client = Arc::new(crate::newrelic::client::NewRelicClient::new(&Arc::new(ExtensionConfig::default())));
+        let invocation_context = Arc::new(Mutex::new(crate::context::InvocationContext::default()));
+        let p = LogProcessor::new(newrelic_client, Arc::new(config), invocation_context, None);
+
+        hold_log(&p, "old-req", "old"); // fills the single slot
+        p.request_id_buffer.lock().unwrap().push(make_log_msg("new"));
+
+        p.process_buffered_logs_with_request_id("req-overflow"); // no trace id known yet -> hold, evicting the oldest request
+
+        let batch = p.log_batch.lock().unwrap();
+        assert_eq!(batch.len(), 1, "the evicted log goes to the batch");
+        assert_eq!(batch[0].message, "old");
+        assert!(!batch[0].attributes.contains_key("trace.id"), "evicted log has no trace.id");
+        assert_eq!(p.pending_logs.as_ref().unwrap().lock().unwrap().total(), 1, "the newer log is still held");
+    }
+
     #[test]
     fn test_process_buffered_logs_stamps_entity_guid_and_trace_id() {
         let p = create_apm_processor("direct-path-guid");

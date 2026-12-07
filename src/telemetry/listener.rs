@@ -222,10 +222,7 @@ async fn handle_telemetry_request(
     let body_bytes = match req.collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
-            return Ok(Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::from("Failed to read body")))
-                .unwrap())
+            return Ok(simple_response(StatusCode::BAD_REQUEST, "Failed to read body"))
         }
     };
     
@@ -480,10 +477,13 @@ async fn handle_telemetry_request(
         }
     }
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .body(Full::new(Bytes::from("OK")))
-        .unwrap())
+    Ok(simple_response(StatusCode::OK, "OK"))
+}
+
+/// A plain-text response. `Response::builder()` only fails on an invalid status/header, which a
+/// constant never is; the fallback keeps even that case from panicking.
+fn simple_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
+    Response::builder().status(status).body(Full::new(Bytes::from(body))).unwrap_or_else(|_| Response::new(Full::new(Bytes::from(body))))
 }
 
 /// Drain all buffered agent payloads for `request_id` and retry any previously-failed

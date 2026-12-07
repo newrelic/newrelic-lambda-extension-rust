@@ -234,7 +234,7 @@ pub async fn send_error_events(
         );
         Ok(())
     } else {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::newrelic::client::redact_secrets(&response.text().await.unwrap_or_else(|_| "Unable to read response body".to_string()), &[license_key, run_id]);
         debug!("Status Code for {} telemetry: {}", CMD_ERROR_EVENTS, status_code);
 
         if status_code == 410 {
@@ -334,7 +334,7 @@ pub async fn send_apm_telemetry(
         );
         Ok(())
     } else {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::newrelic::client::redact_secrets(&response.text().await.unwrap_or_else(|_| "Unable to read response body".to_string()), &[license_key, run_id]);
 
         debug!("Status Code for {} telemetry: {}", command, status_code);
 
@@ -392,9 +392,9 @@ pub async fn send_platform_metrics(
     debug!("Platform metrics payload JSON: {}", payload_json);
 
     debug!(
-        "Sending {} platform metrics to Metric API endpoint: {} ({} bytes uncompressed)",
+        "Sending {} platform metrics to Metric API host {} ({} bytes uncompressed)",
         metrics.len(),
-        metric_endpoint,
+        crate::newrelic::client::host_of(metric_endpoint),
         payload_json.len()
     );
 
@@ -415,7 +415,7 @@ pub async fn send_platform_metrics(
             // license key travels in the `Api-Key` header here (not the URL), but
             // strip the URL anyway for defense-in-depth before logging.
             let e = e.without_url();
-            warn!("Platform metrics network error: {} - will retry", e);
+            warn!("Platform metrics network error: {} - will retry", crate::newrelic::client::error_chain(&e));
             return Err(MetricApiError::Network(anyhow::Error::new(e)));
         }
     };
@@ -432,7 +432,7 @@ pub async fn send_platform_metrics(
         Ok(())
     } else if is_retryable_status(status_code) {
         let retry_after = parse_retry_after(response.headers());
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::newrelic::client::redact_secrets(&response.text().await.unwrap_or_else(|_| "Unable to read response body".to_string()), &[license_key]);
         warn!(
             "Platform metrics transient failure (status {}, retry_after {:?}) - will retry: {}",
             status_code, retry_after, body
@@ -442,7 +442,7 @@ pub async fn send_platform_metrics(
             retry_after,
         })
     } else {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::newrelic::client::redact_secrets(&response.text().await.unwrap_or_else(|_| "Unable to read response body".to_string()), &[license_key]);
         warn!(
             "Platform metrics permanent failure (status {}) - dropping: {}",
             status_code, body

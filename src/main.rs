@@ -23,6 +23,13 @@ mod event_loop;
 mod event_loop_lmi;
 mod error_synthesis;
 #[cfg(test)]
+mod log_hygiene_tests;
+#[cfg(test)]
+mod no_panic_tests;
+mod sync_util;
+#[cfg(test)]
+mod log_hygiene_local_tests;
+#[cfg(test)]
 mod error_synthesis_tests;
 #[cfg(test)]
 mod startup_tests;
@@ -150,6 +157,7 @@ async fn main() -> std::io::Result<()> {
                     e
                 );
                 eprintln!("[NR_EXT] WARN Lambda function will continue without New Relic monitoring");
+                stay_alive_until_shutdown().await;
                 return Ok(());
             }
         },
@@ -160,6 +168,7 @@ async fn main() -> std::io::Result<()> {
                 eprintln!("[NR_EXT] CRITICAL Panic detected: {:?}", join_error);
             }
             eprintln!("[NR_EXT] INFO Lambda function will continue without New Relic monitoring");
+            stay_alive_until_shutdown().await;
             return Ok(());
         }
     }
@@ -173,13 +182,9 @@ async fn run_noop_extension() -> Result<(), Box<dyn std::error::Error + Send + S
         "[NR_EXT] INFO Extension running in NO-OP mode - Lambda function will continue normally"
     );
 
-    let (client, extension_id, _registration) =
-        initialize_lambda_runtime_client_and_register().await?;
+    let (client, extension_id) = registered_client().await?;
 
-    debug!(
-        "Extension registered in no-op mode with ID: {}",
-        extension_id
-    );
+    debug!("Extension registered in no-op mode");
 
     loop {
         match runtime::fetch_next_event(&client, &extension_id).await {
@@ -205,6 +210,7 @@ async fn run_noop_extension() -> Result<(), Box<dyn std::error::Error + Send + S
                     "Error receiving next event in no-op mode: {:?}. Continuing.",
                     e
                 );
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
     }
@@ -224,7 +230,7 @@ async fn run_extension() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     let extension_components = match perform_one_time_initialization().await {
         Ok(components) => {
             info!("Extension initialization successful");
-            Some(components)
+            components
         }
         Err(e) => {
             error!(
@@ -240,9 +246,6 @@ async fn run_extension() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
             return Ok(());
         }
     };
-
-    let extension_components =
-        extension_components.expect("extension_components should exist after error handling");
 
     info!(
         "Cold start initialization complete (duration: {:?})",
@@ -442,10 +445,7 @@ async fn perform_one_time_initialization(
         async { Arc::new(NewRelicClient::new(&config)) },
     );
 
-    debug!(
-        "Extension components initialized - ID: {} (license key pre-validated)",
-        extension_id
-    );
+    debug!("Extension components initialized (license key pre-validated)");
 
     start_agent_collector_if_pipe_ready(agent_telemetry_rx_result, config.deployment);
 
@@ -478,7 +478,7 @@ async fn perform_one_time_initialization(
                 .new_relic
                 .license_key
                 .clone()
-                .expect("License key must be available for APM mode");
+                .ok_or_else(|| "License key must be available for APM mode".to_string())?;
 
             let handshake_timeout = config.new_relic.apm_handshake_timeout_secs;
 
@@ -718,6 +718,27 @@ async fn resolve_license_key_with_aws_fallback(
 
 /// Initialize Lambda runtime client and register extension
 /// This ensures /next polling is never affected by other HTTP operations
+/// The one registration this process made. Lambda allows a single registration per extension process,
+/// so every fallback path (no-op mode, panic recovery) must reuse it instead of registering again.
+static REGISTRATION: std::sync::OnceLock<(Arc<Client>, String)> = std::sync::OnceLock::new();
+
+async fn registered_client() -> Result<(Arc<Client>, String), Box<dyn std::error::Error + Send + Sync>> {
+    if let Some((client, id)) = REGISTRATION.get() {
+        return Ok((Arc::clone(client), id.clone()));
+    }
+    let (client, id, _registration) = initialize_lambda_runtime_client_and_register().await?;
+    Ok((client, id))
+}
+
+/// Last line of defence: the extension task panicked or failed. Exiting the process would make Lambda
+/// fail the customer's invocation with `Extension.Crash`, so keep answering `/next` (no telemetry)
+/// until Lambda sends SHUTDOWN.
+async fn stay_alive_until_shutdown() {
+    if let Err(e) = run_noop_extension().await {
+        eprintln!("[NR_EXT] ERROR could not keep the extension alive: {e}");
+    }
+}
+
 async fn initialize_lambda_runtime_client_and_register(
 ) -> Result<
     (
@@ -752,6 +773,7 @@ async fn initialize_lambda_runtime_client_and_register(
         schema,
     )
     .await?;
+    let _ = REGISTRATION.set((Arc::clone(&lambda_runtime_client), extension_id.clone()));
     Ok((lambda_runtime_client, extension_id, registration))
 }
 

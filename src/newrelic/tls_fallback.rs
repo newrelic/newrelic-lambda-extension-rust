@@ -62,6 +62,21 @@ fn build_classical_client_config() -> Result<rustls::ClientConfig, String> {
     Ok(config)
 }
 
+/// URL-free description of a send error for logs: `to <host[:port]> (<cause chain>)`.
+///
+/// Never format `err` itself: its Display embeds the full request URL, whose query
+/// carries `license_key` on collector calls.
+fn describe_for_log(err: &reqwest::Error) -> String {
+    let host = crate::newrelic::client::error_host(err);
+    let mut causes = String::new();
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        let _ = std::fmt::Write::write_fmt(&mut causes, format_args!(": {cause}"));
+        source = cause.source();
+    }
+    if causes.is_empty() { format!("to {host}") } else { format!("to {host} ({})", crate::newrelic::client::strip_urls(causes.trim_start_matches(": "))) }
+}
+
 /// Classifies a failed send: returns `true` only for the connect/handshake-
 /// hang signature this fallback exists to work around. On a true positive,
 /// flips [`USE_CLASSICAL_TLS`] (idempotent — a no-op if already flipped) and
@@ -76,10 +91,10 @@ pub fn classify_and_maybe_flip(err: &reqwest::Error) -> bool {
     }
 
     debug!(
-        "Outbound send to {} failed to connect/complete its TLS handshake ({err}) — switching \
+        "Outbound send {} failed to connect/complete its TLS handshake — switching \
          to classical-only TLS key exchange (no post-quantum hybrid group) for the rest of this \
          execution environment's life (NR-617743)",
-        err.url().map_or("<unknown>", |u| u.as_str()),
+        describe_for_log(err),
     );
     true
 }
@@ -106,15 +121,16 @@ impl DualTlsClient {
     /// just won't have this specific fallback available in that execution
     /// environment.
     pub fn build(make_base: impl Fn() -> reqwest::ClientBuilder) -> Self {
-        let primary = make_base()
-            .build()
-            .expect("failed to build primary (post-quantum) outbound HTTP client");
+        let primary = make_base().build().unwrap_or_else(|e| {
+            warn!("Failed to build the primary outbound HTTP client ({e}); using reqwest defaults");
+            reqwest::Client::new()
+        });
 
         let classical = match build_classical_client_config() {
-            Ok(tls_config) => make_base()
-                .tls_backend_preconfigured(tls_config)
-                .build()
-                .expect("failed to build classical-only outbound HTTP client"),
+            Ok(tls_config) => make_base().tls_backend_preconfigured(tls_config).build().unwrap_or_else(|e| {
+                warn!("Failed to build the classical-only outbound HTTP client ({e}); the NR-617743 TLS fallback uses the primary client");
+                primary.clone()
+            }),
             Err(e) => {
                 warn!(
                     "Failed to build classical-only TLS fallback client ({e}) — the NR-617743 \
@@ -194,6 +210,13 @@ mod tests {
     use serial_test::serial;
 
     #[test]
+    fn build_falls_back_to_default_clients_instead_of_panicking_when_the_builder_fails() {
+        // An invalid User-Agent makes every `build()` fail.
+        let client = DualTlsClient::build(|| reqwest::Client::builder().user_agent("bad\nvalue"));
+        let _usable = client.active().clone();
+    }
+
+    #[test]
     fn classical_kx_groups_exclude_all_hybrid_pq_groups() {
         let config = build_classical_client_config().expect("classical config should build");
         let classical_groups: Vec<rustls::NamedGroup> =
@@ -228,6 +251,40 @@ mod tests {
         USE_CLASSICAL_TLS.store(true, Ordering::Relaxed);
         assert!(std::ptr::eq(client.active(), &raw const client.classical));
         reset_for_test();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_flip_log_line_itself_never_prints_the_url_or_key() {
+        reset_for_test();
+        let err = reqwest::Client::new()
+            .post("http://127.0.0.1:1/agent_listener/invoke_raw_method?method=connect&license_key=SECRETKEY123")
+            .send()
+            .await
+            .expect_err("closed port must fail");
+        let buf = crate::log_hygiene_local_tests::Buf::default();
+        let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_max_level(tracing::Level::TRACE).with_ansi(false).finish();
+        let flipped = tracing::subscriber::with_default(sub, || classify_and_maybe_flip(&err));
+        let logged = String::from_utf8_lossy(&buf.0.lock().unwrap()).to_string();
+        reset_for_test();
+
+        assert!(flipped && logged.contains("switching to classical-only TLS"), "flip line not logged: {logged}");
+        assert!(logged.contains("127.0.0.1:1"), "host missing: {logged}");
+        assert!(!logged.contains("SECRETKEY123") && !logged.contains("http") && !logged.contains("/agent_listener"), "leak: {logged}");
+    }
+
+    #[tokio::test]
+    async fn describe_for_log_does_not_leak_license_key() {
+        let err = reqwest::Client::new()
+            .post("http://127.0.0.1:1/agent_listener/invoke_raw_method?method=connect&license_key=SECRETKEY123")
+            .send()
+            .await
+            .expect_err("closed port must fail");
+
+        let described = describe_for_log(&err);
+
+        assert!(!described.contains("SECRETKEY123"), "license key leaked: {described}");
+        assert!(described.contains("127.0.0.1:1") && !described.contains("/agent_listener"), "expected host only: {described}");
     }
 
     #[tokio::test]
