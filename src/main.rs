@@ -31,6 +31,8 @@ mod sync_util;
 mod log_hygiene_local_tests;
 #[cfg(test)]
 mod error_synthesis_tests;
+#[cfg(test)]
+mod startup_tests;
 
 #[cfg(debug_assertions)]
 mod test_telemetry;
@@ -49,7 +51,7 @@ use reqwest::Client;
 
 use crate::{
     context::InvocationContext,
-    telemetry::listener::setup_telemetry_listener,
+    telemetry::listener::start_listener_for_config,
     newrelic::client::NewRelicClient,
     credentials::get_new_relic_license_key,
     request::ProcessorFactory,
@@ -443,11 +445,9 @@ async fn perform_one_time_initialization(
         async { Arc::new(NewRelicClient::new(&config)) },
     );
 
-    let agent_telemetry_rx = agent_telemetry_rx_result?;
-
     debug!("Extension components initialized (license key pre-validated)");
 
-    start_agent_payload_collector_background_task(agent_telemetry_rx, config.deployment);
+    start_agent_collector_if_pipe_ready(agent_telemetry_rx_result, config.deployment);
 
     cleanup_old_failed_payloads();
 
@@ -573,13 +573,8 @@ async fn perform_one_time_initialization(
                 temp_log_processor.set_fallback_arn(arn);
             }
 
-            let telemetry_listener_address = setup_telemetry_listener(
-                temp_log_processor.clone(),
-                temp_platform_processor,
-                config.new_relic.apm_lambda_mode,
-                config.deployment.is_lmi(),
-            )
-            .await?;
+            let telemetry_listener_address =
+                start_listener_for_config(&config, temp_log_processor.clone(), temp_platform_processor).await;
 
             (apm_app, processor_factory, temp_log_processor, telemetry_listener_address)
         } else {
@@ -604,13 +599,8 @@ async fn perform_one_time_initialization(
                 temp_log_processor.set_fallback_arn(arn);
             }
 
-            let telemetry_listener_address = setup_telemetry_listener(
-                temp_log_processor.clone(),
-                temp_platform_processor,
-                config.new_relic.apm_lambda_mode,
-                config.deployment.is_lmi(),
-            )
-            .await?;
+            let telemetry_listener_address =
+                start_listener_for_config(&config, temp_log_processor.clone(), temp_platform_processor).await;
 
             (apm_app, processor_factory, temp_log_processor, telemetry_listener_address)
         };
@@ -627,16 +617,7 @@ async fn perform_one_time_initialization(
         temp_log_processor.clone(),
     ));
 
-    let telemetry_schema = runtime::subscribe_to_telemetry(
-        &client,
-        &extension_id,
-        telemetry_listener_address.port(),
-    )
-    .await?;
-    debug!(
-        "Telemetry API subscription active using schema={}",
-        telemetry_schema.name()
-    );
+    runtime::subscribe_or_degrade(&client, &extension_id, telemetry_listener_address).await;
 
     // Log flushing is event-driven: size-based auto-flush inside LogProcessor, plus
     // end-of-execution flush in the event loop gated on platform.runtimeDone, plus
@@ -813,6 +794,23 @@ async fn initialize_agent_telemetry_ipc_channel(
                 e
             );
             Err(Box::new(e))
+        }
+    }
+}
+
+/// A failed pipe must not fail init: after registration that would hang Lambda's init, so run without agent data instead.
+fn start_agent_collector_if_pipe_ready(
+    pipe: Result<mpsc::Receiver<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>>,
+    deployment: config::deployment::DeploymentContext,
+) -> bool {
+    match pipe {
+        Ok(receiver) => {
+            start_agent_payload_collector_background_task(receiver, deployment);
+            true
+        }
+        Err(e) => {
+            error!("Agent payload pipe unavailable: {e}. No agent data will be sent; the function is not affected.");
+            false
         }
     }
 }
