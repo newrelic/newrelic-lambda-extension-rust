@@ -210,6 +210,13 @@ mod tests {
     use serial_test::serial;
 
     #[test]
+    fn build_falls_back_to_default_clients_instead_of_panicking_when_the_builder_fails() {
+        // An invalid User-Agent makes every `build()` fail.
+        let client = DualTlsClient::build(|| reqwest::Client::builder().user_agent("bad\nvalue"));
+        let _usable = client.active().clone();
+    }
+
+    #[test]
     fn classical_kx_groups_exclude_all_hybrid_pq_groups() {
         let config = build_classical_client_config().expect("classical config should build");
         let classical_groups: Vec<rustls::NamedGroup> =

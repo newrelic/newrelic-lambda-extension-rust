@@ -2275,3 +2275,10 @@ fn test_from_env_http_timeout_invalid_value_falls_back_to_default() {
     });
 }
 
+
+#[test]
+fn log_filter_falls_back_to_info_for_an_unparseable_level_and_honours_a_valid_one() {
+    use tracing_subscriber::Layer;
+    assert_eq!(env_filter_for("notalevel").max_level_hint(), Some(tracing::level_filters::LevelFilter::INFO));
+    assert_eq!(env_filter_for("debug").max_level_hint(), Some(tracing::level_filters::LevelFilter::DEBUG));
+}

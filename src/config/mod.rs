@@ -921,6 +921,21 @@ pub fn get_new_relic_labels() -> &'static [(String, String)] {
 static mut GLOBAL_CONFIG: Option<ExtensionConfig> = None;
 static CONFIG_INIT: std::sync::Once = std::sync::Once::new();
 
+/// Build the log filter for `log_level`; an unparseable level falls back to `info` instead of failing startup.
+fn env_filter_for(log_level: &str) -> EnvFilter {
+    let filter_directive = format!(
+        "newrelic_lambda_extension={log_level},aws_config=info,aws_sdk_lambda=info,aws_smithy_runtime=info,aws_smithy_runtime_api=info,aws_sigv4=info,hyper=info,h2=info,{log_level}"
+    );
+    match EnvFilter::try_new(&filter_directive) {
+        Ok(filter) => filter,
+        Err(e) => {
+            eprintln!("[NR_EXT] ERROR: Failed to parse log level filter '{filter_directive}': {e}. Falling back to 'info' level.");
+            let fallback_directive = "newrelic_lambda_extension=info,aws_config=info,aws_sdk_lambda=info,aws_smithy_runtime=info,aws_smithy_runtime_api=info,aws_sigv4=info,hyper=info,h2=info,info";
+            EnvFilter::try_new(fallback_directive).unwrap_or_else(|_| EnvFilter::new("info"))
+        }
+    }
+}
+
 /// Initialize the global configuration and logging
 pub fn init_config() -> &'static ExtensionConfig {
     unsafe {
@@ -933,21 +948,7 @@ pub fn init_config() -> &'static ExtensionConfig {
                 config.extension.log_level.clone()
             };
 
-            let filter_directive = format!(
-                "newrelic_lambda_extension={},aws_config=info,aws_sdk_lambda=info,aws_smithy_runtime=info,aws_smithy_runtime_api=info,aws_sigv4=info,hyper=info,h2=info,{}",
-                log_level,
-                log_level
-            );
-
-            // Try to create EnvFilter with the configured log level, fallback to "info" if it fails
-            let env_filter = match EnvFilter::try_new(&filter_directive) {
-                Ok(filter) => filter,
-                Err(e) => {
-                    eprintln!("[NR_EXT] ERROR: Failed to parse log level filter '{}': {}. Falling back to 'info' level.", filter_directive, e);
-                    let fallback_directive = "newrelic_lambda_extension=info,aws_config=info,aws_sdk_lambda=info,aws_smithy_runtime=info,aws_smithy_runtime_api=info,aws_sigv4=info,hyper=info,h2=info,info";
-                    EnvFilter::try_new(fallback_directive).unwrap_or_else(|_| EnvFilter::new("info"))
-                }
-            };
+            let env_filter = env_filter_for(&log_level);
 
             let subscriber = fmt::Subscriber::builder()
                 .with_env_filter(env_filter)

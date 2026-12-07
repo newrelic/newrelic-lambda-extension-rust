@@ -167,6 +167,19 @@ async fn standard_schema_sends_invoke_and_shutdown_on_the_wire() {
 }
 
 #[tokio::test]
+async fn registration_error_from_reqwest_drops_the_request_url() {
+    let err = reqwest::Client::new()
+        .post("http://127.0.0.1:1/2020-01-01/extension/register?license_key=SECRETKEY123")
+        .send()
+        .await
+        .expect_err("closed port must fail");
+    let converted = RegistrationError::from(err);
+    let shown = format!("{converted} {converted:?}");
+    assert!(!shown.contains("SECRETKEY123") && !shown.contains("/2020-01-01"), "URL leaked: {shown}");
+    assert!(matches!(converted, RegistrationError::Transport(_)));
+}
+
+#[tokio::test]
 #[serial]
 async fn managed_schema_sends_shutdown_only_on_the_wire() {
     let server = MockServer::start().await;
