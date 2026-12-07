@@ -7,6 +7,12 @@ A high-performance Rust implementation of the AWS Lambda extension to collect, e
 This lightweight AWS Lambda Extension runs alongside your AWS Lambda functions and automatically handles the collection and transport of telemetry data from
 supported New Relic serverless agents. The extension requires a telemetry payload from a New Relic agent. Conditions that delay or prevent that payload from being written may result in longer-than-expected invocation durations.
 
+> [!TIP]
+> **New convention layers are available.** Layers are now named once per language (for example
+> `NewRelicNodeJS`) instead of once per runtime version (for example `NewRelicNodeJS22X`).
+> Only the layer name changes. See the
+> [`new-convention-layer`](examples/sam/new-convention-layer) example.
+
 ## New: Lambda Managed Instances (LMI) Support
 
 Starting with extension version **`2.7.0`**, this extension supports [AWS Lambda Managed
@@ -28,12 +34,6 @@ routing for you.
 
 Ready-to-deploy SAM examples for Python, Node.js, Java, .NET, and Go are in
 [`examples/LMI`](examples/LMI).
-
-## New Convention Layers
-
-Layers are now named once per language (for example `NewRelicNodeJS`) instead of once
-per runtime version (for example `NewRelicNodeJS22X`). Only the layer name changes.
-See the [`new-convention-layer`](examples/sam/new-convention-layer) example.
 
 ## Installation
 
