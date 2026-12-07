@@ -29,6 +29,12 @@ routing for you.
 Ready-to-deploy SAM examples for Python, Node.js, Java, .NET, and Go are in
 [`examples/LMI`](examples/LMI).
 
+## New Convention Layers
+
+Layers are now named once per language (for example `NewRelicNodeJS`) instead of once
+per runtime version (for example `NewRelicNodeJS22X`). Only the layer name changes.
+See the [`new-convention-layer`](examples/sam/new-convention-layer) example.
+
 ## Installation
 
 To install the extension, simply include the layer with your instrumented
