@@ -87,6 +87,18 @@ pub enum LambdaRuntimeEvent {
     },
 }
 
+/// Subscribes the listener to the Telemetry API. A failure switches to degraded mode instead of failing init;
+/// `None` means no listener was started, so there is nothing to subscribe.
+pub(crate) async fn subscribe_or_degrade(client: &Client, ext_id: &str, listener: Option<std::net::SocketAddr>) {
+    let Some(addr) = listener else {
+        return;
+    };
+    match subscribe_to_telemetry(client, ext_id, addr.port()).await {
+        Ok(schema) => debug!("Telemetry API subscription active using schema={}", schema.name()),
+        Err(e) => crate::request::degrade_telemetry_api(format!("could not subscribe ({e})")),
+    }
+}
+
 /// Subscribe to the Lambda Telemetry API.
 ///
 /// Both attempts PUT to the fixed [`TELEMETRY_API_VERSION`] endpoint; only the

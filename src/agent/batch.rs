@@ -72,20 +72,31 @@ pub fn add_to_batch(
     report_line: Option<String>,
     arn: String,
 ) {
-    let timestamp = chrono::Utc::now();
+    insert_into_batch(request_id, Arc::new(agent_bytes), report_line, arn, chrono::Utc::now());
+}
 
+/// Shared by `add_to_batch` and the re-queue of unsent chunks. A re-queued payload keeps its original
+/// `timestamp`, so the 5-minute cleanup still ages it out when New Relic stays unreachable.
+fn insert_into_batch(
+    request_id: String,
+    agent_bytes: Arc<Vec<u8>>,
+    report_line: Option<String>,
+    arn: String,
+    timestamp: chrono::DateTime<chrono::Utc>,
+) {
     let is_new_key = if let Some(mut existing) = AGENT_BATCH_BUFFER.get_mut(&request_id) {
-        existing.agent_payload_bytes.push(Arc::new(agent_bytes));
+        existing.agent_payload_bytes.push(agent_bytes);
         if report_line.is_some() {
             existing.report_line = report_line;
         }
+        existing.timestamp = existing.timestamp.min(timestamp);
         false
     } else {
         AGENT_BATCH_BUFFER.insert(
             request_id.clone(),
             BatchedAgentPayload {
                 request_id,
-                agent_payload_bytes: vec![Arc::new(agent_bytes)],
+                agent_payload_bytes: vec![agent_bytes],
                 report_line,
                 invoked_function_arn: arn,
                 timestamp,
@@ -121,14 +132,14 @@ pub fn should_send_batch_by_threshold() -> bool {
     false
 }
 
-/// Get all batched payloads and clear the buffer
+/// Get all batched payloads and clear the buffer.
+/// Entries are removed one by one, so a payload added while this runs stays in the buffer for the next call.
 pub fn get_and_clear_batch() -> Vec<BatchedAgentPayload> {
-    let items: Vec<BatchedAgentPayload> = AGENT_BATCH_BUFFER
-        .iter()
-        .map(|entry| entry.value().clone())
+    let keys: Vec<String> = AGENT_BATCH_BUFFER.iter().map(|entry| entry.key().clone()).collect();
+    let items: Vec<BatchedAgentPayload> = keys
+        .into_iter()
+        .filter_map(|key| AGENT_BATCH_BUFFER.remove(&key).map(|(_, item)| item))
         .collect();
-
-    AGENT_BATCH_BUFFER.clear();
 
     if let Ok(mut meta) = BATCH_META.lock() {
         meta.agent_count = 0;
@@ -288,23 +299,23 @@ pub async fn send_batched_payloads_with_reports_only(
     }
 }
 
-/// Send all pending payloads on shutdown with 1MB chunking
+/// Send all pending payloads with 1MB chunking: at shutdown, and at the start of an invocation when no `platform.report` can pair with them.
 /// Collects from: AGENT_BATCH_BUFFER, REQUEST_DATA (agent buffers + pending reports)
 /// Splits into 1MB chunks while keeping each payload + report together
-pub async fn send_all_pending_payloads_on_shutdown(
+pub async fn send_all_pending_payloads(
     newrelic_client: Arc<NewRelicClient>,
     config: Arc<ExtensionConfig>,
     log_processor: Option<&Arc<crate::logs::processor::LogProcessor>>,
 ) {
     use crate::request::{REQUEST_DATA, get_request_context, remove_pending_report};
 
-    debug!("Shutdown: Collecting all pending telemetry payloads");
+    debug!("Pending payloads: Collecting all pending telemetry payloads");
 
     let mut all_payloads: Vec<BatchedAgentPayload> = Vec::new();
 
     // 1. Collect from AGENT_BATCH_BUFFER (already batched payloads)
     let batched_items = get_and_clear_batch();
-    debug!("Shutdown: Found {} payloads in batch buffer", batched_items.len());
+    debug!("Pending payloads: Found {} payloads in batch buffer", batched_items.len());
     all_payloads.extend(batched_items);
 
     // 2. Collect from REQUEST_DATA (late/unbatched payloads)
@@ -322,7 +333,7 @@ pub async fn send_all_pending_payloads_on_shutdown(
             };
 
             if !payloads.is_empty() {
-                debug!("Shutdown: Found {} unbatched payload(s) for request: {}", payloads.len(), request_id);
+                debug!("Pending payloads: Found {} unbatched payload(s) for request: {}", payloads.len(), request_id);
 
                 // Get report line if available
                 let report_line = remove_pending_report(&request_id);
@@ -352,11 +363,11 @@ pub async fn send_all_pending_payloads_on_shutdown(
     }
 
     if all_payloads.is_empty() {
-        debug!("Shutdown: No pending payloads to send");
+        debug!("Pending payloads: No pending payloads to send");
         return;
     }
 
-    debug!("Shutdown: Total {} payload(s) to send", all_payloads.len());
+    debug!("Pending payloads: Total {} payload(s) to send", all_payloads.len());
 
     // Last chance to stamp trace.id: a request whose payload never paired before
     // shutdown still has logs held in pending_logs. Extract its trace here so those
@@ -384,16 +395,16 @@ pub async fn send_all_pending_payloads_on_shutdown(
 
     let chunks = split_into_chunks(all_payloads, MAX_CHUNK_SIZE, &config);
 
-    debug!("Shutdown: Sending {} chunk(s)", chunks.len());
+    debug!("Pending payloads: Sending {} chunk(s)", chunks.len());
 
     // 4. Send each chunk
-    for (idx, chunk_items) in chunks.iter().enumerate() {
-        debug!("Shutdown: Sending chunk {} with {} payload(s)", idx + 1, chunk_items.len());
+    for (idx, chunk_items) in chunks.into_iter().enumerate() {
+        debug!("Pending payloads: Sending chunk {} with {} payload(s)", idx + 1, chunk_items.len());
 
         // Pre-allocate capacity: each item needs 1-2 log events (agent + optional report)
         let mut log_events = Vec::with_capacity(chunk_items.len() * 2);
 
-        for item in chunk_items {
+        for item in &chunk_items {
             push_agent_log_events(&mut log_events, item);
         }
 
@@ -420,13 +431,23 @@ pub async fn send_all_pending_payloads_on_shutdown(
         let payload_json = payload.to_string();
 
         if let Err(e) = newrelic_client.send_agent_payload(&config, &payload_json).await {
-            error!("Shutdown: Failed to send chunk {}: {}", idx + 1, e);
+            error!("Pending payloads: Failed to send chunk {}: {}", idx + 1, e);
+            requeue_chunk(chunk_items);
         } else {
-            info!("Shutdown: Successfully sent chunk {} with {} payload(s)", idx + 1, chunk_items.len());
+            info!("Pending payloads: Successfully sent chunk {} with {} payload(s)", idx + 1, chunk_items.len());
         }
     }
 
-    info!("Shutdown: Completed sending all pending payloads");
+    info!("Pending payloads: Completed sending all pending payloads");
+}
+
+/// Put a chunk that could not be sent back in the batch buffer so the next sweep retries it.
+fn requeue_chunk(chunk_items: Vec<BatchedAgentPayload>) {
+    for item in chunk_items {
+        for payload_bytes in item.agent_payload_bytes {
+            insert_into_batch(item.request_id.clone(), payload_bytes, item.report_line.clone(), item.invoked_function_arn.clone(), item.timestamp);
+        }
+    }
 }
 
 /// Split payloads into chunks of max_size, keeping each payload + report together

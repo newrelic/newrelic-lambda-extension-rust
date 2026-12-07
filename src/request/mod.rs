@@ -8,7 +8,7 @@
 //! Each request gets isolated processors with their own InvocationContext.
 
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use once_cell::sync::Lazy;
 use dashmap::DashMap;
 use tokio::sync::Notify;
@@ -289,6 +289,59 @@ pub fn record_runtime_done(request_id: &str) {
         entry.runtime_done_notify.notify_one();
     } else {
         PREFIRED_RUNTIME_DONE.insert(request_id.to_string(), now_ms);
+    }
+}
+
+/// Process-wide degraded-mode flag, set at start-up when no Telemetry API listener or subscription could be
+/// established. It is only ever switched on, and before request tasks run, so `Relaxed` is enough.
+static TELEMETRY_API_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn set_telemetry_api_unavailable(unavailable: bool) {
+    TELEMETRY_API_UNAVAILABLE.store(unavailable, Ordering::Relaxed);
+}
+
+pub(crate) fn telemetry_api_unavailable() -> bool {
+    TELEMETRY_API_UNAVAILABLE.load(Ordering::Relaxed)
+}
+
+/// `platform.runtimeDone` reaches us only through the Telemetry API.
+pub(crate) fn runtime_done_expected() -> bool {
+    !telemetry_api_unavailable()
+}
+
+/// Standard mode holds a payload until its `platform.report` arrives, which only the Telemetry API delivers.
+pub(crate) fn payloads_wait_for_reports() -> bool {
+    !telemetry_api_unavailable()
+}
+
+/// Without `runtimeDone` we do not wait for the handler, so its payload may still be on its way when the
+/// previous request is swept. Not on LMI: it has no invocation-count cleanup, so a kept entry would never go.
+pub(crate) fn late_payload_expected(deployment: DeploymentContext) -> bool {
+    telemetry_api_unavailable() && !deployment.is_lmi()
+}
+
+/// Degraded mode: no logs or platform data, agent payloads are still sent.
+pub(crate) fn degrade_telemetry_api(reason: impl std::fmt::Display) {
+    error!("Telemetry API unavailable: {reason}. Logs and platform data will not be sent; agent payloads will still be sent.");
+    TELEMETRY_API_UNAVAILABLE.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) struct TelemetryUnavailableGuard;
+
+#[cfg(test)]
+impl TelemetryUnavailableGuard {
+    pub(crate) fn new() -> Self {
+        set_telemetry_api_unavailable(true);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TelemetryUnavailableGuard {
+    fn drop(&mut self) {
+        set_telemetry_api_unavailable(false);
     }
 }
 
