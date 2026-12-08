@@ -16,6 +16,26 @@ for the language, for any runtime version.
 
 Everything else in the template stays as it was.
 
+### Example: Node 22 and Node 24
+
+**Before**, each runtime needed its own layer:
+
+- Node 22: `arn:aws:lambda:<aws-region>:451483290750:layer:NewRelicNodeJS22X:120`
+- Node 24: `arn:aws:lambda:<aws-region>:451483290750:layer:NewRelicNodeJS24X:67`
+
+**Now**, both runtimes use the same layer:
+
+- Node 22 and Node 24: `arn:aws:lambda:<aws-region>:451483290750:layer:NewRelicNodeJS:49`
+
+In a SAM template the layer is one line, shared by every function:
+
+```yaml
+Layers:
+  - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:451483290750:layer:NewRelicNodeJS:49
+```
+
+To move a function from Node 22 to Node 24, change `Runtime` only. The layer stays the same.
+
 ## Building and deploying
 
 ### Prerequisites

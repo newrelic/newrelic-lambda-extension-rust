@@ -10,10 +10,17 @@ This lightweight AWS Lambda Extension runs alongside your AWS Lambda functions a
 supported New Relic serverless agents. The extension requires a telemetry payload from a New Relic agent. Conditions that delay or prevent that payload from being written may result in longer-than-expected invocation durations.
 
 > [!TIP]
-> **New convention layers are available.** Layers are now named once per language (for example
-> `NewRelicNodeJS`) instead of once per runtime version (for example `NewRelicNodeJS22X`).
-> Only the layer name changes. See the
+> **New convention layers are available.** One layer per language now works for every runtime
+> version. The layer name no longer includes the runtime version, so moving to a newer runtime
+> means changing `Runtime`, not the layer. See the
 > [`new-convention-layer`](examples/sam/new-convention-layer) example.
+>
+> **Before**, Node 22 and Node 24 each needed their own layer:
+> - Node 22: `arn:aws:lambda:<aws-region>:451483290750:layer:NewRelicNodeJS22X:120`
+> - Node 24: `arn:aws:lambda:<aws-region>:451483290750:layer:NewRelicNodeJS24X:67`
+>
+> **Now**, both use the same layer:
+> - Node 22 and Node 24: `arn:aws:lambda:<aws-region>:451483290750:layer:NewRelicNodeJS:49`
 
 ## New: Lambda Managed Instances (LMI) Support
 
