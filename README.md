@@ -274,6 +274,27 @@ The New Relic Lambda Extension offers various features, which can be configured 
 | `NEW_RELIC_LAMBDA_HANDLER` | | String | Override the Lambda handler value (for agent initialization). |
 | `NEW_RELIC_HARVEST_INTERVAL_SECONDS` | `5` | Number | Interval in seconds for periodically flushing logs to reduce memory usage. Does not affect telemetry, which is sent when the Lambda REPORT line is detected. |
 
+### APM Send Tiers and Circuit Breaker
+
+In APM mode the extension can send an invocation's telemetry in one of two ways, and it protects the invocation from a failing New Relic endpoint with a circuit breaker.
+
+- **`default` tier** (default): the invocation's own data is sent during that invocation, before the extension returns control to Lambda.
+- **`high` tier** (APM mode only): an invocation's data is sent during the *next* invocation, in parallel with that invocation's handler, instead of after the handler of its own invocation.
+
+**Circuit breaker.** Each endpoint (APM collector, Metric API, Logs) has its own breaker. After `N` consecutive failed sends it opens and skips sends for `2N` invocations; the data is buffered instead. The next invocation then makes one probe send: if it succeeds the breaker closes and the buffers drain, if it fails the breaker reopens. Cooldowns count **invocations, not time**, because a Lambda sandbox is frozen between invocations.
+
+**Retries and buffers.** While a breaker is closed, each retry buffer (agent payloads, per-type telemetry, Metric API batches, platform reports) retries its newest entry once per invocation, never in the invocation that failed. A retry that fails again goes to the oldest end of its buffer so one bad entry cannot block the rest. The agent payload and telemetry buffers hold at most `3N` invocations; when full, the oldest invocation is dropped and the log names its request id (`dropping … of request <id> (the oldest) …`).
+
+| Environment variable | Default value | Options | Description |
+|--------|-----------|-------------|-------------|
+| `NEW_RELIC_EXTENSION_SEND_TIER` | `default` | `default`, `high` | Send tier (see above). Case-insensitive; an unknown value logs a warning and falls back to `default`. `high` has no effect outside APM mode. |
+| `NEW_RELIC_EXTENSION_CIRCUIT_BREAKER_THRESHOLD` | `10` (`default` tier), `5` (`high` tier) | Number (min: 1) | `N`, the consecutive failures that open a breaker. The skip window is `2N` invocations and the buffer cap `3N`. An empty value uses the tier default; an invalid value logs a warning and uses the tier default; `0` is raised to `1`. |
+| `NEW_RELIC_EXTENSION_APM_SHORT_INVOKE_THRESHOLD_MS` | `0` (off) | Number (0–1000) | `high` tier only, **opt-in**. By default every invocation is sent. When set above `0`, an invocation shorter than this many milliseconds (judged from the agent's transaction duration or `platform.runtimeDone`) is treated as a short invoke: nothing is sent for it and its own data is dropped, unless it recorded an error, in which case its agent payload, report and `ERROR` logs are kept for the next long invoke. Invalid values leave it off. |
+| `NEW_RELIC_EXTENSION_APM_PAYLOAD_WINDOW_MS` | `25` | Number (0–250) | `high` tier only. Longest wait at `runtimeDone` for the invocation's own agent payload (only when its logs are held for a `trace.id`). |
+| `NEW_RELIC_EXTENSION_APM_SHUTDOWN_WAIT_MS` | `2000` | Number (0–2000) | `high` tier only. How long `SHUTDOWN` waits for sends still in flight. |
+
+Lambda Managed Instances (LMI) have no breaker and no `high` tier.
+
 ### Serverless Mode Configuration
 
 Serverless mode (the default, `NEW_RELIC_APM_LAMBDA_MODE=false`) normally pairs each agent payload with its Lambda `platform.report` before sending, batching complete pairs until 3+ have accumulated. For low-invocation-frequency functions, that threshold can otherwise leave a payload sitting unsent until `SHUTDOWN`, several minutes later — this variable closes that gap.
@@ -324,6 +345,22 @@ cargo test -- --nocapture
 # Run specific test
 cargo test test_name
 ```
+
+### Lambda Runtime Interface Emulator (RIE) Tests
+
+`rie-tests/` runs the real extension binary, from init to `SHUTDOWN`, under the [Lambda Runtime Interface Emulator](https://github.com/aws/aws-lambda-runtime-interface-emulator) against a fake New Relic backend (`rie-tests/mock_nr.py`) that can be told to fail in many ways. It needs Docker (Rancher Desktop works) and `pytest`:
+
+```sh
+python3 -m pip install pytest
+python3 -m pytest rie-tests -q        # builds the images, then runs every scenario (about 5 minutes)
+```
+
+What it covers: the full extension lifecycle (register, subscribe, handshake, invokes, `SHUTDOWN` flush), the circuit breaker in both tiers (open, skip window, probe, close, reopen), failure handling and the retry buffers, the environment variables that steer the send path, serverless mode, a real Python agent running end to end, and a leak check that runs a recognizable license key at `trace` log level through every backend failure (the key, a URL query or proxy credentials must never appear in a log).
+
+Notes:
+- RIE does not implement the Telemetry API, so the tests play it (`platform.start`, `runtimeDone`, `platform.report`, function logs).
+- To reach the fake collector without TLS, `NEW_RELIC_HOST` accepts `http://` **only for a loopback address** (`127.0.0.1`, `localhost`, `[::1]`). Any other host is always sent over `https://`.
+- The suite runs in CI from `.github/workflows/rie-tests.yml`. `rie-tests/` is excluded from the published crate.
 
 ### Testing in AWS Lambda
 
