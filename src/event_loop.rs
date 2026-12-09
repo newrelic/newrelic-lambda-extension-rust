@@ -138,8 +138,11 @@ fn push_failed_payload_capped(buf: &mut Vec<FailedAgentPayload>, payload: Failed
             DROPPED_AGENT_PAYLOADS
                 .fetch_add((before - buf.len()) as u64, std::sync::atomic::Ordering::Relaxed);
             warn!(
-                "Failed agent payload buffer full ({} invocations) - evicted oldest invocation's data",
-                *MAX_FAILED_AGENT_PAYLOADS
+                "Failed agent payload buffer full ({} invocations) - dropping {} payload(s) of request {} (the oldest) to make room for request {}",
+                *MAX_FAILED_AGENT_PAYLOADS,
+                before - buf.len(),
+                oldest,
+                payload.request_id
             );
         }
     }
@@ -189,10 +192,10 @@ fn buffer_failed_platform_report(report_line: String, request_id: &str, invoked_
     match FAILED_PLATFORM_REPORTS.lock() {
         Ok(mut buf) => {
             if buf.len() >= MAX_FAILED_PLATFORM_REPORTS {
-                buf.remove(0);
+                let dropped = buf.remove(0);
                 warn!(
-                    "Failed platform-report buffer full ({}) - evicted oldest",
-                    MAX_FAILED_PLATFORM_REPORTS
+                    "Failed platform-report buffer full ({}) - dropping the report of request {} (the oldest) to make room for request {}",
+                    MAX_FAILED_PLATFORM_REPORTS, dropped.request_id, entry.request_id
                 );
             }
             debug!(
@@ -287,7 +290,11 @@ fn take_newest_platform_reports(buf: &mut Vec<FailedPlatformReport>) -> Vec<Fail
 /// ones. A full flush keeps the old behaviour (newest end, evicting the oldest when full).
 fn requeue_failed_platform_report(buf: &mut Vec<FailedPlatformReport>, entry: FailedPlatformReport, to_oldest_end: bool) {
     if buf.len() >= MAX_FAILED_PLATFORM_REPORTS {
-        buf.remove(0);
+        let dropped = buf.remove(0);
+        warn!(
+            "Failed platform-report buffer full ({}) - dropping the report of request {} (the oldest) to make room for request {}",
+            MAX_FAILED_PLATFORM_REPORTS, dropped.request_id, entry.request_id
+        );
     }
     if to_oldest_end {
         buf.insert(0, entry);
@@ -593,8 +600,11 @@ pub fn stash_platform_report(request_id: &str, report: String) {
         .unwrap_or_else(crate::get_global_fallback_arn);
     let mut stash = stash_lock();
     if stash.len() >= MAX_STASHED_REPORTS {
-        stash.remove(0);
-        warn!("Stashed platform-report buffer full ({}) - dropped the oldest", MAX_STASHED_REPORTS);
+        let dropped = stash.remove(0);
+        warn!(
+            "Stashed platform-report buffer full ({}) - dropping the report of request {} (the oldest) to make room for request {}",
+            MAX_STASHED_REPORTS, dropped.request_id, request_id
+        );
     }
     stash.push(StashedReport { request_id: request_id.to_string(), report, invoked_function_arn });
 }

@@ -376,10 +376,12 @@ impl FailedBuffer {
             LogType::Extension => &mut self.extension,
         };
         if queue.len() >= MAX_FAILED_BUFFER_PER_TYPE {
-            queue.pop_front();
+            let dropped = queue.pop_front();
             warn!(
-                "failed_buffer[{:?}] at capacity ({}) — evicting oldest (FIFO)",
-                log_type, MAX_FAILED_BUFFER_PER_TYPE
+                "failed_buffer[{:?}] at capacity ({}) — dropping the oldest log (request {})",
+                log_type,
+                MAX_FAILED_BUFFER_PER_TYPE,
+                dropped.map_or("?".to_string(), |d| d.original_request_id)
             );
         }
         queue.push_back(entry);

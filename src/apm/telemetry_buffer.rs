@@ -46,8 +46,12 @@ fn push_capped_at(buffer: &mut Vec<FailedTelemetry>, item: FailedTelemetry, cap:
     let ids: std::collections::HashSet<&str> = buffer.iter().map(|i| i.request_id.as_str()).collect();
     if ids.len() > cap {
         if let Some(oldest) = buffer.iter().min_by_key(|i| i.failed_at).map(|i| i.request_id.clone()) {
+            let types: Vec<String> = buffer.iter().filter(|i| i.request_id == oldest).map(|i| i.telemetry_type.clone()).collect();
             buffer.retain(|i| i.request_id != oldest);
-            warn!("Telemetry buffer full ({} invocations) - evicted oldest invocation's items", cap);
+            warn!(
+                "Telemetry buffer full ({} invocations) - dropping {} item(s) of request {} (the oldest): {}",
+                cap, types.len(), oldest, types.join(",")
+            );
         }
     }
 }

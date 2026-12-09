@@ -314,8 +314,12 @@ fn push_capped_at(buffer: &mut Vec<FailedMetricApi>, item: FailedMetricApi, cap:
     }
     if buffer.len() > cap {
         if let Some(i) = (0..buffer.len()).min_by_key(|&i| buffer[i].failed_at) {
-            buffer.remove(i);
-            warn!("Metric API buffer full ({}) - evicted oldest batch", cap);
+            let dropped = buffer.remove(i);
+            // A metric batch carries no request id (the Metric API is keyed by license key only).
+            warn!(
+                "Metric API buffer full ({}) - dropping the oldest batch ({} metric(s), failed at {}, {} retries)",
+                cap, dropped.metrics.len(), dropped.failed_at.to_rfc3339(), dropped.retry_count
+            );
         }
     }
 }
