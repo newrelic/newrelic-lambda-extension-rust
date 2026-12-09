@@ -1,0 +1,8 @@
+# The same image plus the real New Relic Python agent, wired up the way the Python layer does it
+# (scripts/newrelic_lambda_wrapper.py wraps the handler). Build after the base image:
+#   docker build -f rie-tests/Dockerfile -t nr-ext-rie-test . && docker build -f rie-tests/Dockerfile.agent -t nr-ext-rie-agent-test .
+FROM nr-ext-rie-test
+RUN pip install --no-cache-dir --target "${LAMBDA_TASK_ROOT}" newrelic newrelic-lambda
+COPY scripts/newrelic_lambda_wrapper.py ${LAMBDA_TASK_ROOT}/
+ENV HANDLER=newrelic_lambda_wrapper.handler \
+    NEW_RELIC_LAMBDA_HANDLER=handler.lambda_handler

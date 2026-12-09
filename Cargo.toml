@@ -15,6 +15,7 @@ exclude = [
 	".github/",                    # Excludes all GitHub Actions workflows
 	"scripts/",                    # Excludes all test and layer scripts
 	"examples/",                   # Excludes the examples folder (if you add one)
+	"rie-tests/",                  # Excludes the Lambda Runtime Interface Emulator tests
 	"src/**/*_test.rs",            # Excludes unit test files ending in _test.rs
 	"src/*_tests.rs",              # Exclude unit test files in src folder
 	"src/**/*_tests.rs",           # Excludes unit test files ending in _tests.rs
