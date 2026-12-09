@@ -194,11 +194,13 @@ async fn send_merged(
     client: &crate::newrelic::tls_fallback::DualTlsClient,
     license_key: &str,
     endpoint: String,
-    items: Vec<FailedMetricApi>,
+    mut items: Vec<FailedMetricApi>,
     to_oldest_end: bool,
 ) -> (usize, usize) {
     if items.len() == 1 {
-        return send_one(client, license_key, items.into_iter().next().unwrap_or_else(|| unreachable!()), to_oldest_end).await;
+        if let Some(only) = items.pop() {
+            return send_one(client, license_key, only, to_oldest_end).await;
+        }
     }
 
     let merged: Vec<Value> = items.iter().flat_map(|item| item.metrics.iter().cloned()).collect();

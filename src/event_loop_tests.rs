@@ -753,6 +753,162 @@ async fn process_request_concurrently_no_payload_no_report_is_a_no_op_sync_flush
     REQUEST_DATA.remove(request_id);
 }
 
+fn buffer_payload_for_previous_request(previous_id: &str, config: Arc<config::ExtensionConfig>) -> Arc<Mutex<Vec<Vec<u8>>>> {
+    register_request_for_serverless(previous_id, config);
+    REQUEST_PROCESSORS.remove(previous_id);
+    let buffer = request::get_agent_buffer(previous_id).expect("registered request has a buffer");
+    buffer.lock().expect("lock buffer").push(vec![1, 2, 3]);
+    buffer
+}
+
+async fn process_serverless_request(request_id: &str, config: Arc<config::ExtensionConfig>, deadline_ms: i64) {
+    process_request_concurrently(
+        request_id.to_string(),
+        "arn:aws:lambda:us-east-1:123:function:test".to_string(),
+        Arc::new(crate::newrelic::client::NewRelicClient::new_noop()),
+        config.clone(),
+        make_noop_log_processor_serverless(config),
+        deadline_ms,
+    )
+    .await;
+}
+
+async fn run_serverless_request(request_id: &str, config: Arc<config::ExtensionConfig>) {
+    register_request_for_serverless(request_id, config.clone());
+    process_serverless_request(request_id, config, deadline_ms_from_now(5_000)).await;
+}
+
+fn empty_apm_app() -> crate::apm::SharedApmApp {
+    Arc::new(tokio::sync::RwLock::new(None))
+}
+
+// No platform.report will pair with earlier payloads, so they are sent at the start of the next invocation.
+#[tokio::test]
+#[serial]
+async fn process_request_concurrently_sends_previous_payloads_when_telemetry_api_unavailable() {
+    let config = make_config_for_serverless(false);
+    let previous = buffer_payload_for_previous_request("prc-degraded-previous", config.clone());
+    let _degraded = request::TelemetryUnavailableGuard::new();
+
+    run_serverless_request("prc-degraded-current", config).await;
+
+    assert!(previous.lock().expect("lock buffer").is_empty(), "the previous invocation's payload must have been taken for sending");
+    REQUEST_DATA.remove("prc-degraded-previous");
+    REQUEST_DATA.remove("prc-degraded-current");
+}
+
+// The current request's own payload is handled first; the sweep only picks up what is left.
+#[tokio::test]
+#[serial]
+async fn process_request_concurrently_also_sends_the_current_requests_unpaired_payload_when_degraded() {
+    let config = make_config_for_serverless(false);
+    let _degraded = request::TelemetryUnavailableGuard::new();
+    register_request_for_serverless("prc-degraded-own", config.clone());
+    let own = request::get_agent_buffer("prc-degraded-own").expect("registered request has a buffer");
+    own.lock().expect("lock buffer").push(vec![4, 5, 6]);
+
+    process_serverless_request("prc-degraded-own", config, deadline_ms_from_now(5_000)).await;
+
+    assert!(own.lock().expect("lock buffer").is_empty());
+    REQUEST_DATA.remove("prc-degraded-own");
+}
+
+fn config_pointing_at(server: &wiremock::MockServer) -> Arc<config::ExtensionConfig> {
+    let mut cfg = config::ExtensionConfig::default();
+    cfg.new_relic.license_key = Some("test-key".to_string());
+    cfg.new_relic.telemetry_endpoint = server.uri();
+    Arc::new(cfg)
+}
+
+async fn process_with_real_client(request_id: &str, config: Arc<config::ExtensionConfig>, deadline_ms: i64) {
+    process_request_concurrently(
+        request_id.to_string(),
+        "arn:aws:lambda:us-east-1:123:function:test".to_string(),
+        Arc::new(crate::newrelic::client::NewRelicClient::new(&config)),
+        config.clone(),
+        make_noop_log_processor_serverless(config),
+        deadline_ms,
+    )
+    .await;
+}
+
+// The sweep must actually deliver the previous payload to New Relic, not just empty the buffer.
+#[tokio::test]
+#[serial]
+async fn process_request_concurrently_posts_the_previous_payload_when_degraded() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let config = config_pointing_at(&server);
+    let previous = buffer_payload_for_previous_request("prc-posts-previous", config.clone());
+    previous.lock().expect("lock buffer").push(b"previous-payload-marker".to_vec());
+    let _degraded = request::TelemetryUnavailableGuard::new();
+    register_request_for_serverless("prc-posts-current", config.clone());
+
+    process_with_real_client("prc-posts-current", config, deadline_ms_from_now(5_000)).await;
+
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(requests.len(), 1, "one sweep, one POST");
+    let body = String::from_utf8_lossy(&requests[0].body).into_owned();
+    assert!(body.contains("previous-payload-marker"), "the POST must carry the payload: {body}");
+    REQUEST_DATA.remove("prc-posts-previous");
+    REQUEST_DATA.remove("prc-posts-current");
+}
+
+// A slow endpoint must not hold /next past the deadline budget; the send keeps going in the background.
+#[tokio::test]
+#[serial]
+async fn process_request_concurrently_stops_waiting_for_a_slow_endpoint_when_degraded() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+        .mount(&server)
+        .await;
+    let config = config_pointing_at(&server);
+    let _previous = buffer_payload_for_previous_request("prc-slow-previous", config.clone());
+    let _degraded = request::TelemetryUnavailableGuard::new();
+    register_request_for_serverless("prc-slow-current", config.clone());
+
+    let start = std::time::Instant::now();
+    process_with_real_client("prc-slow-current", config, deadline_ms_from_now(1_300)).await;
+
+    assert!(start.elapsed() < Duration::from_secs(3), "waited {:?} for a 5 s endpoint", start.elapsed());
+    REQUEST_DATA.remove("prc-slow-previous");
+    REQUEST_DATA.remove("prc-slow-current");
+}
+
+// No time left before the deadline: sending now would be frozen mid-POST, so leave payloads buffered.
+#[tokio::test]
+#[serial]
+async fn process_request_concurrently_leaves_previous_payloads_buffered_when_no_deadline_budget_is_left() {
+    let config = make_config_for_serverless(false);
+    let previous = buffer_payload_for_previous_request("prc-nobudget-previous", config.clone());
+    let _degraded = request::TelemetryUnavailableGuard::new();
+    register_request_for_serverless("prc-nobudget-current", config.clone());
+
+    process_serverless_request("prc-nobudget-current", config, deadline_ms_from_now(0)).await;
+
+    assert_eq!(previous.lock().expect("lock buffer").len(), 1);
+    REQUEST_DATA.remove("prc-nobudget-previous");
+    REQUEST_DATA.remove("prc-nobudget-current");
+}
+
+#[tokio::test]
+#[serial]
+async fn process_request_concurrently_keeps_previous_payloads_for_pairing_when_telemetry_api_available() {
+    let config = make_config_for_serverless(false);
+    let previous = buffer_payload_for_previous_request("prc-normal-previous", config.clone());
+    request::set_telemetry_api_unavailable(false);
+
+    run_serverless_request("prc-normal-current", config).await;
+
+    assert_eq!(previous.lock().expect("lock buffer").len(), 1, "with a report to come, the payload waits to be paired");
+    REQUEST_DATA.remove("prc-normal-previous");
+    REQUEST_DATA.remove("prc-normal-current");
+}
+
 // Flag on, report pending, no payload: the report must be RESTORED to pending_report
 // (not lost) — there is no wait for a late payload anymore (removed: it's effectively
 // unreachable in production, since a fresh request's own platform.report can never be
@@ -1492,6 +1648,26 @@ async fn wait_for_runtime_done_returns_false_immediately_when_request_has_no_not
 
 #[tokio::test]
 #[serial]
+async fn wait_for_runtime_done_returns_false_immediately_when_telemetry_api_unavailable() {
+    // Without the Telemetry API, runtimeDone can never arrive.
+    let request_id = "wfrd-degraded";
+    let config = make_config_for_serverless(false);
+    register_request_for_serverless(request_id, config.clone());
+    let _degraded = request::TelemetryUnavailableGuard::new();
+
+    let start = std::time::Instant::now();
+    let signaled = wait_for_runtime_done(request_id, deadline_ms_from_now(5_000)).await;
+
+    assert!(!signaled);
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "must return immediately, not wait out the deadline"
+    );
+    REQUEST_DATA.remove(request_id);
+}
+
+#[tokio::test]
+#[serial]
 async fn wait_for_runtime_done_returns_true_when_pre_fired() {
     let request_id = "wfrd-core-signalled";
     let config = make_config_for_serverless(false);
@@ -1841,6 +2017,101 @@ async fn process_pending_agent_payloads_buffers_late_payload_when_apm_not_connec
         b.clear();
     }
     REQUEST_DATA.remove(prev_id);
+}
+
+// A late payload must still find its own entry (matched by embedded request id), not the current request's.
+#[tokio::test]
+#[serial]
+async fn process_pending_agent_payloads_keeps_empty_previous_entry_when_degraded() {
+    let prev_id = "ppap-degraded-prev-empty";
+    let config = make_config_for_serverless(false);
+    register_request_for_serverless(prev_id, config.clone());
+    let _degraded = request::TelemetryUnavailableGuard::new();
+    let log_processor = make_noop_log_processor_serverless(config.clone());
+    let apm_app = empty_apm_app();
+
+    process_pending_agent_payloads(&config, &log_processor, &apm_app, "ppap-degraded-current").await;
+
+    assert!(REQUEST_DATA.contains_key(prev_id), "an empty previous entry must be kept while degraded");
+    REQUEST_DATA.remove(prev_id);
+}
+
+// LMI never runs the invocation-count cleanup, so an empty entry kept there would never be removed.
+#[tokio::test]
+#[serial]
+async fn process_pending_agent_payloads_removes_empty_previous_entry_on_lmi_even_when_degraded() {
+    let prev_id = "ppap-lmi-degraded-prev-empty";
+    let config = Arc::new(config::ExtensionConfig {
+        deployment: crate::config::deployment::DeploymentContext::Lmi,
+        ..Default::default()
+    });
+    register_request_for_serverless(prev_id, config.clone());
+    let _degraded = request::TelemetryUnavailableGuard::new();
+    let log_processor = make_noop_log_processor_serverless(config.clone());
+    let apm_app = empty_apm_app();
+
+    process_pending_agent_payloads(&config, &log_processor, &apm_app, "").await;
+
+    assert!(!REQUEST_DATA.contains_key(prev_id));
+}
+
+// Only an EMPTY entry is kept while degraded; one whose payload was just handled is removed as usual.
+#[tokio::test]
+#[serial]
+async fn process_pending_agent_payloads_removes_previous_entry_that_had_payloads_even_when_degraded() {
+    let prev_id = "ppap-degraded-prev-with-payload";
+    let config = make_config_for_serverless(false);
+    register_request_for_serverless(prev_id, config.clone());
+    request::get_agent_buffer(prev_id).expect("registered request has a buffer").lock().expect("lock buffer").push(vec![7, 7, 7]);
+    let _degraded = request::TelemetryUnavailableGuard::new();
+    let log_processor = make_noop_log_processor_serverless(config.clone());
+
+    process_pending_agent_payloads(&config, &log_processor, &empty_apm_app(), "ppap-degraded-current").await;
+
+    assert!(!REQUEST_DATA.contains_key(prev_id));
+    if let Ok(mut failed) = FAILED_AGENT_PAYLOADS.lock() {
+        failed.clear();
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn process_pending_agent_payloads_removes_empty_previous_entry_when_telemetry_api_available() {
+    let prev_id = "ppap-normal-prev-empty";
+    let config = make_config_for_serverless(false);
+    register_request_for_serverless(prev_id, config.clone());
+    let log_processor = make_noop_log_processor_serverless(config.clone());
+    let apm_app = empty_apm_app();
+
+    process_pending_agent_payloads(&config, &log_processor, &apm_app, "ppap-normal-current").await;
+
+    assert!(!REQUEST_DATA.contains_key(prev_id));
+}
+
+#[tokio::test]
+#[serial]
+async fn process_apm_request_returns_without_waiting_for_runtime_done_when_degraded() {
+    let request_id = "apm-degraded-no-wait";
+    let config = make_config_for_serverless(false);
+    let factory = make_serverless_processor_factory(config.clone());
+    let state = create_request_processing_state(request_id, "arn:test", &factory);
+    REQUEST_PROCESSORS.insert(request_id.to_string(), state);
+    let _degraded = request::TelemetryUnavailableGuard::new();
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(Some(make_test_apm_app())));
+
+    let start = std::time::Instant::now();
+    process_apm_request(
+        request_id.to_string(),
+        "arn:test".to_string(),
+        config.clone(),
+        make_noop_log_processor_serverless(config),
+        apm_app,
+        deadline_ms_from_now(5_000),
+    )
+    .await;
+
+    assert!(start.elapsed() < Duration::from_millis(1_000), "waiting for runtimeDone would take ~4.5s");
+    REQUEST_DATA.remove(request_id);
 }
 
 // Note: the merge behavior itself (ApmApp::process_merged_agent_payloads correctly

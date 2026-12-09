@@ -119,31 +119,74 @@ pub(crate) fn retry_allowed(
     }
 }
 
-/// Mask credentials in a proxy URL for safe logging.
-/// `http://user:pass@proxy:8080` -> `http://***:***@proxy:8080`
-pub fn mask_proxy_url(url: &str) -> String {
-    // Use rfind to find the LAST `@` — the credential/host separator.
-    // Handles passwords containing `@` (e.g., `http://user:P@ss@proxy:8080`)
-    if let Some(at_pos) = url.rfind('@') {
-        if let Some(scheme_end) = url.find("://") {
-            let prefix = &url[..scheme_end + 3]; // "http://" or "https://"
-            let suffix = &url[at_pos..];          // "@proxy:8080/..."
-            return format!("{prefix}***:***{suffix}");
-        }
-    }
-    url.to_string()
+/// `host[:port]` of a URL string for logging — never the path or query.
+pub fn host_of(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| u.port().map_or_else(|| h.to_string(), |p| format!("{h}:{p}"))))
+        .unwrap_or_else(|| "unknown host".to_string())
 }
 
-/// Strip the query string and fragment from a URL for safe logging.
+/// `host[:port]` of the request behind a reqwest error, for logging. Call BEFORE
+/// `without_url()`; never log the error's own Display until the URL is stripped.
+pub fn error_host(e: &reqwest::Error) -> String {
+    e.url().map_or_else(|| "unknown host".to_string(), |u| host_of(u.as_str()))
+}
+
+/// `Display` of an error and every cause, joined with ": ". Pass an error whose URL was already stripped
+/// (`without_url()`): reqwest's own text is then only "error sending request", and the real reason
+/// (connection refused, DNS failure, TLS alert) lives in the causes.
+pub fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!(": {cause}"));
+        source = cause.source();
+    }
+    strip_urls(&out)
+}
+
+/// Replace any `scheme://...` token with `[url removed]`. A deeper cause (proxy/connector error) can
+/// embed a URL; this keeps one from ever reaching a log.
+pub(crate) fn strip_urls(text: &str) -> String {
+    static URL: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^\s)"']+"#).expect("static regex"));
+    URL.replace_all(text, "[url removed]").into_owned()
+}
+
+/// `host[:port]` of a proxy URL (scheme, credentials and path dropped) for logging.
+/// Anything that does not parse as a URL logs a constant, never a piece of the input: an unencoded
+/// `/`, `?` or `#` in a proxy password makes the URL invalid, and cutting it by hand would print `user:pa`.
+pub fn bare_host(url: &str) -> String {
+    let first_delim = url.find(['/', '?', '#']).unwrap_or(url.len());
+    let with_scheme = match url.find("://") {
+        Some(i) if i < first_delim => url.to_string(),
+        _ => format!("http://{url}"),
+    };
+    let host = host_of(&with_scheme);
+    if host == "unknown host" { "<unparseable URL>".to_string() } else { host }
+}
+
+/// Make server-supplied text safe to log: mask every secret (license key, run id, ...)
+/// and drop URL query strings (`?license_key=...&run_id=...`).
 ///
-/// APM connect/preconnect and collector URLs carry the license key as a
-/// `?...&license_key=<KEY>` query parameter, so this returns only the
-/// `scheme://host/path` prefix — never query parameters or credentials.
-/// `https://collector.newrelic.com/agent_listener/invoke_raw_method?license_key=KEY`
-/// -> `https://collector.newrelic.com/agent_listener/invoke_raw_method`
-pub fn redact_url(url: &str) -> String {
-    let end = url.find(['?', '#']).unwrap_or(url.len());
-    url[..end].to_string()
+/// A proxy or middlebox error page can echo the request URL and headers back in the body.
+pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
+    static QUERY: std::sync::LazyLock<regex::Regex> =
+        // infallible: constant pattern
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"\?[A-Za-z0-9_.-]+=[^\s"'<>]*"#).expect("static regex"));
+    // Also mask the percent-encoded form: a proxy can echo the key as it appeared in a URL.
+    let masked = secrets.iter().filter(|s| !s.is_empty()).fold(text.to_string(), |acc, s| {
+        let encode = |upper: bool| -> String {
+            s.bytes().map(|b| match (b.is_ascii_alphanumeric(), upper) {
+                (true, _) => (b as char).to_string(),
+                (false, true) => format!("%{b:02X}"),
+                (false, false) => format!("%{b:02x}"),
+            }).collect()
+        };
+        acc.replace(*s, "[REDACTED]").replace(&encode(true), "[REDACTED]").replace(&encode(false), "[REDACTED]")
+    });
+    QUERY.replace_all(&masked, "?[query removed]").into_owned()
 }
 
 /// Parse a proxy URL string into a `reqwest::Proxy` for all traffic.
@@ -156,7 +199,7 @@ pub fn build_proxy(proxy_url: &str) -> Option<Proxy> {
             Some(proxy.no_proxy(no_proxy))
         }
         Err(e) => {
-            warn!("Invalid proxy URL '{}', proceeding without proxy: {}", mask_proxy_url(proxy_url), e);
+            warn!("Invalid proxy URL (host {}), proceeding without proxy: {}", bare_host(proxy_url), e.without_url());
             None
         }
     }
@@ -211,17 +254,19 @@ impl NewRelicClient {
         let license_key = config.new_relic.license_key.as_deref().unwrap_or_default();
 
         let mut headers = header::HeaderMap::new();
-        headers.insert(
-            "Api-Key",
-            header::HeaderValue::from_str(license_key).unwrap(),
-        );
+        match header::HeaderValue::from_str(license_key) {
+            Ok(v) => { headers.insert("Api-Key", v); }
+            // Never panic at startup on a malformed key (stray control/non-ASCII char); never print the key.
+            Err(_) => warn!("License key contains characters not allowed in an HTTP header (control characters such as a newline) - Api-Key header omitted, so log sends will be rejected; check the key"),
+        }
         headers.insert(
             header::CONTENT_TYPE,
             header::HeaderValue::from_static("application/json"),
         );
         headers.insert(
             "User-Agent",
-            header::HeaderValue::from_str(&get_extension_name_with_version()).unwrap(),
+            header::HeaderValue::from_str(&get_extension_name_with_version())
+                .unwrap_or_else(|_| header::HeaderValue::from_static("newrelic-lambda-extension")),
         );
 
         let proxy_url = config.new_relic.proxy_url.clone();
@@ -348,6 +393,7 @@ impl NewRelicClient {
             Some(log_count),
             config.new_relic.data_collection_timeout,
             single_attempt,
+            config.new_relic.license_key.as_deref().unwrap_or_default(),
         )
         .await
     }
@@ -477,7 +523,10 @@ impl NewRelicClient {
                         debug!("Agent payload sent: {} bytes, duration: {:?}", uncompressed_size, duration);
                         return Ok(());
                     } else {
-                        let response_text = response.text().await.unwrap_or_else(|_| "Failed to read response".to_string());
+                        let response_text = redact_secrets(
+                            &response.text().await.unwrap_or_else(|_| "Failed to read response".to_string()),
+                            &[config.new_relic.license_key.as_deref().unwrap_or_default()],
+                        );
                         if retries == 0 {
                             warn!("[agentsend] Failed to send agent payload. Status: {}, Response: {}", status, summarize_response_body(&response_text));
                         }
@@ -503,15 +552,17 @@ impl NewRelicClient {
                 }
                 Err(e) => {
                     crate::newrelic::tls_fallback::classify_and_maybe_flip(&e);
+                    let host = error_host(&e);
+                    let e = e.without_url();
 
                     if retries == 0 {
-                        let error_msg = e.to_string();
-                        if error_msg.contains("BrokenPipe") || error_msg.contains("ConnectionReset") {
-                            warn!("[agentsend] Connection issue (will retry): {}", e);
+                        let chain = error_chain(&e);
+                        if chain.contains("BrokenPipe") || chain.contains("Broken pipe") || chain.contains("ConnectionReset") || chain.contains("Connection reset") {
+                            warn!("[agentsend] Connection issue with {} (will retry): {}", host, chain);
                         } else if e.is_timeout() {
-                            warn!("[agentsend] Request timeout after {:?} (will retry): {}", self.send_timeout, e);
+                            warn!("[agentsend] Request timeout after {:?} to {} (will retry): {}", self.send_timeout, host, chain);
                         } else {
-                            warn!("[agentsend] Network error: {}", e);
+                            warn!("[agentsend] Network error to {}: {}", host, chain);
                         }
                     }
 
@@ -524,7 +575,7 @@ impl NewRelicClient {
                         debug!("[agentsend] retry attempt {}, data_collection_timeout: {:?}, next delay: {:?}", retries, budget, delay);
                         tokio::time::sleep(delay).await;
                     } else {
-                        warn!("[agentsend] Exhausted {} retries over {:?} - unable to send data to endpoint: {}", retries, start_time.elapsed(), e);
+                        warn!("[agentsend] Exhausted {} retries over {:?} - unable to send data to {}: {}", retries, start_time.elapsed(), host, e);
                         return Err(e);
                     }
                 }
@@ -541,6 +592,7 @@ impl NewRelicClient {
         log_count: Option<usize>,
         budget: Option<std::time::Duration>,
         single_attempt: bool,
+        license_key: &str,
     ) -> Result<(), SendError> {
         let start_time = std::time::Instant::now();
         let uncompressed_size = body.len();
@@ -603,7 +655,7 @@ impl NewRelicClient {
                         }
                         return Ok(());
                     } else {
-                        let response_text = response.text().await.unwrap_or_default();
+                        let response_text = summarize_response_body(&redact_secrets(&response.text().await.unwrap_or_default(), &[license_key]));
                         if retries == 0 {
                             warn!("Failed to send data. Status: {}, Response: {}", status, response_text);
                         }
@@ -626,9 +678,11 @@ impl NewRelicClient {
                 }
                 Err(e) => {
                     crate::newrelic::tls_fallback::classify_and_maybe_flip(&e);
+                    let host = error_host(&e);
+                    let e = e.without_url();
 
                     if retries == 0 {
-                        warn!("Network error sending payload: {}", crate::newrelic::send_error::describe_reqwest_error(&e));
+                        warn!("Network error sending payload to {}: {}", host, crate::newrelic::send_error::describe_reqwest_error(&e));
                     }
                     if !single_attempt && retry_allowed(retries, start_time.elapsed(), budget, MAX_RETRIES) {
                         retries += 1;

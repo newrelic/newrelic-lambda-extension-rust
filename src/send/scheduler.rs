@@ -151,7 +151,7 @@ impl SendScheduler {
         }
 
         // Finished: take it out of the map and join it for real.
-        let PendingEntry { handle, cursor, permit } = guard.remove(&kind).expect("just checked present");
+        let PendingEntry { handle, cursor, permit } = guard.remove(&kind)?;
         drop(guard);
         Some(self.finish(kind, permit, handle.await, cursor.as_deref()))
     }

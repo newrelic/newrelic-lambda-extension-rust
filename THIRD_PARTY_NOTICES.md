@@ -104,7 +104,7 @@ The following third-party crates are bundled into the extension, each pinned to 
 - **regex 1.13.1** — `MIT OR Apache-2.0` — <https://github.com/rust-lang/regex>
 - **rustc_version 0.4.1** — `MIT OR Apache-2.0` — <https://github.com/djc/rustc-version-rs>
 - **rustls-native-certs 0.8.4** — `Apache-2.0 OR ISC OR MIT` — <https://github.com/rustls/rustls-native-certs>
-- **rustls 0.23.44** — `Apache-2.0 OR ISC OR MIT` — <https://github.com/rustls/rustls>
+- **rustls 0.23.46** — `Apache-2.0 OR ISC OR MIT` — <https://github.com/rustls/rustls>
 - **scopeguard 1.2.0** — `MIT OR Apache-2.0` — <https://github.com/bluss/scopeguard>
 - **smallvec 1.16.0** — `MIT OR Apache-2.0` — <https://github.com/servo/rust-smallvec>
 - **socket2 0.6.5** — `MIT OR Apache-2.0` — <https://github.com/rust-lang/socket2>

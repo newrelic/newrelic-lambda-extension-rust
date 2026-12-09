@@ -193,8 +193,14 @@ async fn send_platform_metrics_success_202() {
 
     let client = crate::newrelic::tls_fallback::test_client();
     let metrics = vec![serde_json::json!({"name": "apm.lambda.duration", "value": 1.0})];
+    let buf = crate::log_hygiene_local_tests::Buf::default();
+    let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_max_level(tracing::Level::TRACE).with_ansi(false).finish();
+    let _guard = tracing::subscriber::set_default(sub);
     let result = send_platform_metrics(&client, "test-key", &server.uri(), &metrics).await;
     assert!(result.is_ok());
+    let logged = String::from_utf8_lossy(&buf.0.lock().unwrap()).to_string();
+    assert!(logged.contains("Metric API host 127.0.0.1:"), "expected the host-only debug line: {logged}");
+    assert!(!logged.contains("/metric/v1") && !logged.contains("http://"), "URL leaked: {logged}");
 }
 
 #[tokio::test]

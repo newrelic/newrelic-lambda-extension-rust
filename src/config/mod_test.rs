@@ -2395,3 +2395,9 @@ fn test_parse_ms_falls_back_and_clamps() {
     assert_eq!(crate::config::parse_ms(Some("5"), 100, 1_000, 5_000), 1_000, "clamped to the min");
     assert_eq!(crate::config::parse_ms(Some("-3"), 100, 0, 1_000), 100, "negative is not a number here");
 }
+
+#[test]
+fn log_filter_falls_back_to_info_for_an_unparseable_level_and_honours_a_valid_one() {
+    assert_eq!(env_filter_for("notalevel").max_level_hint(), Some(tracing::level_filters::LevelFilter::INFO));
+    assert_eq!(env_filter_for("debug").max_level_hint(), Some(tracing::level_filters::LevelFilter::DEBUG));
+}

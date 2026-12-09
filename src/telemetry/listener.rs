@@ -153,15 +153,118 @@ fn busy_with_earlier_batches_ms(from: DateTime<Utc>, to: DateTime<Utc>) -> i64 {
     busy_ms_within(&recent, from, to)
 }
 
-/// Starts a simple HTTP listener to receive telemetry events.
-pub async fn setup_telemetry_listener(
+
+/// Fixed Telemetry API listener port. A stable destination makes Lambda report "Already
+/// subscribed" after a timeout-triggered extension restart in the same sandbox, instead of
+/// treating it as a new subscription and replaying earlier telemetry (duplicate logs).
+/// 9001 is reserved by Lambda.
+const DEFAULT_TELEMETRY_PORT: u16 = 4243;
+const LAMBDA_RESERVED_PORT: u16 = 9001;
+/// Lambda rejects telemetry destinations on ports up to 1024 ("URI cannot use privileged port").
+const MAX_PRIVILEGED_PORT: u16 = 1024;
+const PORT_SEARCH_LIMIT: u16 = 10;
+
+/// Port from `NEW_RELIC_EXTENSION_TELEMETRY_PORT`, falling back to the default if unset, invalid or reserved.
+pub(crate) fn telemetry_port() -> u16 {
+    match std::env::var("NEW_RELIC_EXTENSION_TELEMETRY_PORT") {
+        Ok(v) => match v.parse::<u16>() {
+            Ok(p) if p > MAX_PRIVILEGED_PORT && p != LAMBDA_RESERVED_PORT => p,
+            _ => {
+                error!("Invalid NEW_RELIC_EXTENSION_TELEMETRY_PORT '{:.16}' (must be a number above {} and not {}), using {}", v, MAX_PRIVILEGED_PORT, LAMBDA_RESERVED_PORT, DEFAULT_TELEMETRY_PORT);
+                DEFAULT_TELEMETRY_PORT
+            }
+        },
+        Err(_) => DEFAULT_TELEMETRY_PORT,
+    }
+}
+
+/// Starts the telemetry listener on an OS-assigned port (used by tests, which run in parallel).
+#[cfg(test)]
+pub(crate) async fn setup_telemetry_listener(
     log_processor: Arc<LogProcessor>,
     platform_processor: Arc<PlatformProcessor>,
     is_apm_mode: bool,
     is_lmi: bool,
 ) -> Result<SocketAddr> {
-    let addr = "0.0.0.0:0";
-    let listener = TcpListener::bind(addr).await.map_err(|e| Error::new(std::io::ErrorKind::AddrInUse, e))?;
+    setup_telemetry_listener_on_port(0, log_processor, platform_processor, is_apm_mode, is_lmi).await
+}
+
+/// Fixed order, so a restart picks the same port again and the subscription destination stays stable.
+pub(crate) fn candidate_ports(start: u16) -> Vec<u16> {
+    if start == 0 {
+        return vec![0];
+    }
+    (start..=start.saturating_add(PORT_SEARCH_LIMIT - 1))
+        .filter(|p| *p != LAMBDA_RESERVED_PORT)
+        .collect()
+}
+
+/// A fallback port may replay earlier telemetry once (duplicates); the extension keeps working.
+pub(crate) async fn bind_first_available(ports: &[u16]) -> Result<TcpListener> {
+    let mut last_err = None;
+    for (index, &port) in ports.iter().enumerate() {
+        match TcpListener::bind(("0.0.0.0", port)).await {
+            Ok(listener) => {
+                if index > 0 {
+                    let first = ports[0];
+                    warn!("Telemetry port {first} is unavailable; listening on {port} instead. Earlier telemetry may be re-sent once.");
+                }
+                return Ok(listener);
+            }
+            Err(e) => {
+                debug!("Cannot bind telemetry port {}: {}", port, e);
+                last_err = Some(e);
+            }
+        }
+    }
+    let e = last_err.unwrap_or_else(|| Error::new(std::io::ErrorKind::InvalidInput, "no telemetry ports to try"));
+    let tried = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+    Err(Error::new(e.kind(), format!("cannot bind any telemetry port (tried {tried}): {e}")))
+}
+
+/// Starts the listener on the configured port for this deployment; `None` means degraded mode.
+pub(crate) async fn start_listener_for_config(
+    config: &crate::config::ExtensionConfig,
+    log_processor: Arc<LogProcessor>,
+    platform_processor: Arc<PlatformProcessor>,
+) -> Option<SocketAddr> {
+    start_listener_or_degrade(
+        telemetry_port(),
+        log_processor,
+        platform_processor,
+        config.new_relic.apm_lambda_mode,
+        config.deployment.is_lmi(),
+    )
+    .await
+}
+
+/// Degraded mode (no port bound): no logs or platform data, agent payloads are still sent.
+pub(crate) async fn start_listener_or_degrade(
+    port: u16,
+    log_processor: Arc<LogProcessor>,
+    platform_processor: Arc<PlatformProcessor>,
+    is_apm_mode: bool,
+    is_lmi: bool,
+) -> Option<SocketAddr> {
+    match setup_telemetry_listener_on_port(port, log_processor, platform_processor, is_apm_mode, is_lmi).await {
+        Ok(addr) => Some(addr),
+        Err(e) => {
+            crate::request::degrade_telemetry_api(e);
+            None
+        }
+    }
+}
+
+/// Serves telemetry records on the first free port of `candidate_ports(port)`.
+/// tokio's `TcpListener::bind` sets `SO_REUSEADDR` on Unix, so a quick restart can rebind.
+pub(crate) async fn setup_telemetry_listener_on_port(
+    port: u16,
+    log_processor: Arc<LogProcessor>,
+    platform_processor: Arc<PlatformProcessor>,
+    is_apm_mode: bool,
+    is_lmi: bool,
+) -> Result<SocketAddr> {
+    let listener = bind_first_available(&candidate_ports(port)).await?;
     let local_addr = listener.local_addr()?;
 
     tokio::spawn(async move {
@@ -229,10 +332,7 @@ async fn handle_telemetry_batch(
     let body_bytes = match req.collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
-            return Ok(Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::from("Failed to read body")))
-                .unwrap())
+            return Ok(simple_response(StatusCode::BAD_REQUEST, "Failed to read body"))
         }
     };
     
@@ -547,10 +647,13 @@ async fn handle_telemetry_batch(
         }
     }
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .body(Full::new(Bytes::from("OK")))
-        .unwrap())
+    Ok(simple_response(StatusCode::OK, "OK"))
+}
+
+/// A plain-text response. `Response::builder()` only fails on an invalid status/header, which a
+/// constant never is; the fallback keeps even that case from panicking.
+fn simple_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
+    Response::builder().status(status).body(Full::new(Bytes::from(body))).unwrap_or_else(|_| Response::new(Full::new(Bytes::from(body))))
 }
 
 /// Drain all buffered agent payloads for `request_id` and retry any previously-failed

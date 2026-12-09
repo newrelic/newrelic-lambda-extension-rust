@@ -17,9 +17,10 @@ use crate::config::deployment::DeploymentContext;
 /// ORIGINAL pattern, used ONLY on the `Normal` path so Standard Lambda parsing is
 /// byte-identical to before.
 static REPORT_REGEX: Lazy<Regex> = Lazy::new(|| {
+    // infallible: constant pattern
     Regex::new(
         r"RequestId: (\S+)\s+Duration: ([\d.]+) ms\s+Billed Duration: (\d+) ms\s+Memory Size: (\d+) MB\s+Max Memory Used: (\d+) MB"
-    ).unwrap()
+    ).unwrap() // infallible: constant pattern
 });
 
 /// LMI-ONLY core REPORT fields: RequestId + Duration. AWS strips Billed Duration /
@@ -27,25 +28,31 @@ static REPORT_REGEX: Lazy<Regex> = Lazy::new(|| {
 /// survives), so on LMI the line is just `REPORT RequestId: X  Duration: N ms`. These
 /// regexes are consulted only on the `Lmi` path; Normal keeps the strict regex above.
 static REPORT_CORE_REGEX_LMI: Lazy<Regex> = Lazy::new(|| {
+    // infallible: constant pattern
     Regex::new(r"RequestId: (\S+)\s+Duration: ([\d.]+) ms").unwrap()
 });
 static BILLED_DURATION_REGEX: Lazy<Regex> = Lazy::new(|| {
+    // infallible: constant pattern
     Regex::new(r"Billed Duration: (\d+) ms").unwrap()
 });
 static MEMORY_SIZE_REGEX: Lazy<Regex> = Lazy::new(|| {
+    // infallible: constant pattern
     Regex::new(r"Memory Size: (\d+) MB").unwrap()
 });
 static MAX_MEMORY_USED_REGEX: Lazy<Regex> = Lazy::new(|| {
+    // infallible: constant pattern
     Regex::new(r"Max Memory Used: (\d+) MB").unwrap()
 });
 
 /// Regex for extracting optional Init Duration
 static INIT_DURATION_REGEX: Lazy<Regex> = Lazy::new(|| {
+    // infallible: constant pattern
     Regex::new(r"Init Duration: ([\d.]+) ms").unwrap()
 });
 
 /// Regex for parsing platform fault logs (Status: error, ErrorType: ...)
 static FAULT_LOG_REGEX: Lazy<Regex> = Lazy::new(|| {
+    // infallible: constant pattern
     Regex::new(r"RequestId: (\S+)\s+Status: (\S+)(?:\s+ErrorType: (\S+))?").unwrap()
 });
 

@@ -381,3 +381,29 @@ async fn a_send_with_the_high_tier_timeout_times_out_against_a_slow_server() {
     assert!(err.is_timeout(), "expected a timeout, got {err:?}");
     assert!(start.elapsed() < std::time::Duration::from_millis(800));
 }
+
+#[tokio::test]
+async fn decode_json_error_does_not_leak_license_key_in_url() {
+    use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>not json</html>"))
+        .mount(&server)
+        .await;
+    let url = format!("{}/agent_listener/invoke_raw_method?method=connect&license_key=SECRETKEY123", server.uri());
+    let response = reqwest::Client::new().post(&url).send().await.unwrap();
+
+    let err = decode_json::<PreconnectResponse>(response).await.unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(!msg.contains("SECRETKEY123"), "license key leaked: {msg}");
+    assert!(msg.contains("error decoding response body"), "unexpected error: {msg}");
+}
+
+#[test]
+#[serial]
+fn clear_failure_reason_forgets_the_previous_attempt() {
+    record_failure_reason("PreConnect connection error");
+    clear_failure_reason();
+    assert!(last_failure_reason().is_none());
+}

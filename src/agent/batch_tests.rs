@@ -518,7 +518,7 @@ mod tests {
     }
 
     // ========================================================================
-    // send_all_pending_payloads_on_shutdown tests
+    // send_all_pending_payloads tests
     // ========================================================================
 
     #[tokio::test]
@@ -531,7 +531,7 @@ mod tests {
         let newrelic_client = Arc::new(crate::newrelic::client::NewRelicClient::new(&config));
 
         // Nothing in batch buffer or request buffers
-        send_all_pending_payloads_on_shutdown(newrelic_client, config, None).await;
+        send_all_pending_payloads(newrelic_client, config, None).await;
 
         // Should complete without error
         assert_eq!(AGENT_BATCH_BUFFER.len(), 0);
@@ -551,10 +551,69 @@ mod tests {
         add_to_batch("req-1".into(), vec![1, 2, 3], Some("report".into()), "arn:test".into());
         add_to_batch("req-2".into(), vec![4, 5, 6], None, "arn:test".into());
 
-        send_all_pending_payloads_on_shutdown(newrelic_client, config, None).await;
+        send_all_pending_payloads(newrelic_client, config, None).await;
 
         // Batch buffer should be cleared by get_and_clear_batch
         assert_eq!(AGENT_BATCH_BUFFER.len(), 0);
+
+        clear_batch_state();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_pending_send_keeps_payloads_buffered_when_the_send_fails() {
+        clear_batch_state();
+        crate::request::REQUEST_DATA.clear();
+
+        let mut cfg = ExtensionConfig::default();
+        cfg.new_relic.license_key = Some("test-key".to_string());
+        cfg.new_relic.telemetry_endpoint = "http://127.0.0.1:1/lambda".to_string();
+        cfg.new_relic.data_collection_timeout = Some(std::time::Duration::from_millis(50));
+        let config = Arc::new(cfg);
+        let newrelic_client = Arc::new(crate::newrelic::client::NewRelicClient::new(&config));
+        add_to_batch("req-fail".into(), vec![1, 2, 3], Some("report".into()), "arn:test".into());
+        let original_timestamp = AGENT_BATCH_BUFFER.get("req-fail").expect("just added").timestamp;
+
+        send_all_pending_payloads(newrelic_client, config, None).await;
+
+        assert_eq!(AGENT_BATCH_BUFFER.len(), 1, "a failed send must leave the payload for the next sweep");
+        let kept = AGENT_BATCH_BUFFER.get("req-fail").expect("payload kept under its request id");
+        assert_eq!(kept.report_line.as_deref(), Some("report"));
+        assert_eq!(kept.timestamp, original_timestamp, "keeping the original age lets the 5-minute cleanup remove it");
+        drop(kept);
+
+        clear_batch_state();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_pending_send_requeues_every_payload_with_its_report_and_arn() {
+        clear_batch_state();
+        crate::request::REQUEST_DATA.clear();
+
+        let mut cfg = ExtensionConfig::default();
+        cfg.new_relic.license_key = Some("test-key".to_string());
+        cfg.new_relic.telemetry_endpoint = "http://127.0.0.1:1/lambda".to_string();
+        cfg.new_relic.data_collection_timeout = Some(std::time::Duration::from_millis(50));
+        let config = Arc::new(cfg);
+        let newrelic_client = Arc::new(crate::newrelic::client::NewRelicClient::new(&config));
+        add_to_batch("req-a".into(), vec![1], None, "arn:a".into());
+        add_to_batch("req-a".into(), vec![2], Some("report-a".into()), "arn:a".into());
+        add_to_batch("req-b".into(), vec![3], None, "arn:b".into());
+
+        send_all_pending_payloads(newrelic_client, config, None).await;
+
+        assert_eq!(AGENT_BATCH_BUFFER.len(), 2);
+        let a = AGENT_BATCH_BUFFER.get("req-a").expect("req-a kept");
+        let payloads: Vec<Vec<u8>> = a.agent_payload_bytes.iter().map(|bytes| bytes.as_ref().clone()).collect();
+        assert_eq!(payloads, vec![vec![1], vec![2]], "each payload exactly once, in order");
+        assert_eq!(a.report_line.as_deref(), Some("report-a"));
+        assert_eq!(a.invoked_function_arn, "arn:a");
+        drop(a);
+        let b = AGENT_BATCH_BUFFER.get("req-b").expect("req-b kept");
+        assert_eq!(b.agent_payload_bytes.len(), 1);
+        assert_eq!(b.invoked_function_arn, "arn:b");
+        drop(b);
 
         clear_batch_state();
     }
@@ -589,7 +648,7 @@ mod tests {
                 invoked_function_arn: String::new(),
         });
 
-        send_all_pending_payloads_on_shutdown(newrelic_client, config, None).await;
+        send_all_pending_payloads(newrelic_client, config, None).await;
 
         // Batch buffer should be empty
         assert_eq!(AGENT_BATCH_BUFFER.len(), 0);
