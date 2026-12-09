@@ -35,7 +35,7 @@ def test_breaker_threshold_value(rie: Rie, expected: int) -> None:
 
 
 @configured({THRESHOLD: "abc"})
-def test_invalid_threshold_is_warned_about_once_it_falls_back(rie: Rie) -> None:
+def test_invalid_threshold_is_warned_about_and_falls_back(rie: Rie) -> None:
     assert f"Invalid {THRESHOLD} value 'abc' - falling back to 10" in rie.logs()
 
 
@@ -124,6 +124,7 @@ def test_a_disabled_telemetry_type_is_neither_sent_nor_buffered(rie: Rie) -> Non
     mark = rie.mark()
     rie.invoke()
     settle()
+    assert "Received agent payload #" in rie.logs(), "the payload did arrive: the type is dropped on purpose, not missing"
     assert rie.sent_since(mark) == []
     rie.stop()  # nor does the shutdown flush resurrect it
     assert all(not r["tags"] for r in rie.persisted()[mark:] if r["kind"] == "collector")

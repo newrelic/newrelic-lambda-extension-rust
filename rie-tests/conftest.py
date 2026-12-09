@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterator
@@ -39,10 +40,10 @@ def _post_invoke(errors: list[Exception]) -> None:
         try:
             _post(INVOKE_URL)
             return
-        except TimeoutError as err:
+        except (urllib.error.HTTPError, TimeoutError) as err:  # the request was accepted: do not run it again
             errors.append(err)
             return
-        except OSError:
+        except (ConnectionError, urllib.error.URLError):
             time.sleep(0.5)
     errors.append(ConnectionError("RIE never accepted the invoke"))
 
@@ -81,7 +82,7 @@ class Rie:
         for the extension to receive it, as the real Telemetry API delivers runtimeDone after it."""
         payloads_before = self.logs().count(AGENT_PAYLOAD_RECEIVED)
         errors: list[Exception] = []
-        caller = threading.Thread(target=_post_invoke, args=(errors,))
+        caller = threading.Thread(target=_post_invoke, args=(errors,), daemon=True)
         caller.start()
         request_id = self._wait_for(r"Starting processing for request: ([0-9a-f-]{36})", self.seen)
         self.seen.add(request_id)
@@ -137,17 +138,17 @@ class Rie:
 
     def stop(self, seconds: int = 30) -> None:
         """SIGTERM the container: Lambda's shutdown path (the extension gets SHUTDOWN and flushes)."""
-        subprocess.run(["docker", "stop", "-t", str(seconds), self.name], capture_output=True, check=True)
+        subprocess.run(["docker", "stop", "-t", str(seconds), self.name], capture_output=True, check=True, timeout=seconds + 60)
 
     def persisted(self) -> list[dict]:
         """Everything the fake backend received, read from the stopped container's disk."""
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "requests.jsonl"
-            subprocess.run(["docker", "cp", f"{self.name}:/tmp/requests.jsonl", str(target)], capture_output=True, check=True)
+            subprocess.run(["docker", "cp", f"{self.name}:/tmp/requests.jsonl", str(target)], capture_output=True, check=True, timeout=60)
             return [json.loads(line) for line in target.read_text().splitlines() if line]
 
     def logs(self) -> str:
-        done = subprocess.run(["docker", "logs", self.name], capture_output=True, text=True, check=True)
+        done = subprocess.run(["docker", "logs", self.name], capture_output=True, text=True, check=True, timeout=60)
         return done.stdout + done.stderr
 
     def wait_for(self, predicate: Callable[[list[dict]], bool], seconds: int = 30) -> list[dict]:
@@ -162,7 +163,7 @@ class Rie:
 
 @pytest.fixture(scope="session")
 def image() -> str:
-    subprocess.run(["docker", "build", "-f", "rie-tests/Dockerfile", "-t", IMAGE, "."], cwd=ROOT, check=True)
+    subprocess.run(["docker", "build", "-f", "rie-tests/Dockerfile", "-t", IMAGE, "."], cwd=ROOT, check=True, timeout=3600)
     return IMAGE
 
 
@@ -175,20 +176,23 @@ def _start(image: str, env: dict[str, str] | None = None) -> Iterator[Rie]:
         ["docker", "run", "-d", "--name", name, *flags,
          "-p", "127.0.0.1:9000:8080", "-p", "127.0.0.1:9999:9999", image],
         check=True,
+        timeout=120,
     )
     box = Rie(name)
     try:
         deadline = time.time() + 30
-        while time.time() < deadline:
+        while True:
             try:
                 box.requests()
                 socket.create_connection(("127.0.0.1", 9000), timeout=1).close()  # RIE's port opens after the mock's
                 break
             except OSError:
+                if time.time() > deadline:
+                    pytest.fail("the RIE container never became ready")
                 time.sleep(0.5)
         yield box
     finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=120)
 
 
 def _warmed(image: str, options: dict) -> Iterator[Rie]:
@@ -207,7 +211,7 @@ def rie(image: str, request: pytest.FixtureRequest) -> Iterator[Rie]:
 
 @pytest.fixture(scope="session")
 def agent_image(image: str) -> str:
-    subprocess.run(["docker", "build", "-f", "rie-tests/Dockerfile.agent", "-t", AGENT_IMAGE, "."], cwd=ROOT, check=True)
+    subprocess.run(["docker", "build", "-f", "rie-tests/Dockerfile.agent", "-t", AGENT_IMAGE, "."], cwd=ROOT, check=True, timeout=1800)
     return AGENT_IMAGE
 
 

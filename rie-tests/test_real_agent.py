@@ -23,8 +23,9 @@ def _opened(rie: Rie) -> int:
 
 def test_all_successes_never_open_the_breaker(rie_agent: Rie) -> None:
     for _ in range(4):
-        rie_agent.invoke(real_agent=True)
-    seen = rie_agent.wait_for(lambda r: len(r) >= 6)
+        rie_agent.invoke(real_agent=True, report=True)
+    seen = rie_agent.wait_for(lambda r: {"handshake", "collector", "metric", "log"} <= {x["kind"] for x in r})
+    assert {"handshake", "collector", "metric", "log"} <= {x["kind"] for x in seen}, seen
     assert all(x["status"] < 300 for x in seen), seen
     assert _opened(rie_agent) == 0
 

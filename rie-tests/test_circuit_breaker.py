@@ -1,6 +1,5 @@
 """Circuit breaker, default tier, N=3: opens after 3 failures, skips 2N=6 invokes, then one probe."""
 import re
-import time
 
 from conftest import Rie
 from test_error_handling import retried_ids, settle

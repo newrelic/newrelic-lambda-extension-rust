@@ -76,7 +76,7 @@ def test_a_failed_payload_is_never_retried_in_the_invoke_that_failed(rie: Rie) -
     settle()
     # own payload + one retry of the *earlier* failure; the second invoke's own failure waits for the third
     assert len(rie.agent_posts()) - base == 3
-    assert f"Failed to retry agent payload for request {first}" in rie.logs() or first in rie.logs()
+    assert re.search(rf"Failed to retry \w+ for request {first}", rie.logs()), "the retry of the earlier failure ran"
 
 
 def test_a_full_buffer_names_the_request_it_drops(rie: Rie) -> None:
