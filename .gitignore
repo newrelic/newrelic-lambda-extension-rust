@@ -11,3 +11,4 @@ dist/
 build/
 venv/
 benchmark_nr609043.py
+.archify/
