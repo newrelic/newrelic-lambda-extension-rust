@@ -8,6 +8,7 @@
 
 pub mod app;
 pub mod collector;
+pub mod collector_url;
 pub mod connection;
 pub mod error_event;
 pub mod id_generator;

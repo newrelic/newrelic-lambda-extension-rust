@@ -333,8 +333,9 @@ pub async fn send_error_events(
         error_events
     ]);
 
+    let base = crate::apm::collector_url::collector_base(collector_host);
     let url = format!(
-        "https://{collector_host}/agent_listener/invoke_raw_method?marshal_format=json&protocol_version={PROTOCOL_VERSION}&method={CMD_ERROR_EVENTS}&license_key={license_key}&run_id={run_id}"
+        "{base}/agent_listener/invoke_raw_method?marshal_format=json&protocol_version={PROTOCOL_VERSION}&method={CMD_ERROR_EVENTS}&license_key={license_key}&run_id={run_id}"
     );
 
     let payload_json = serde_json::to_string(&wrapped_data)?;
@@ -434,8 +435,9 @@ pub async fn send_apm_telemetry(
         }
     }
 
+    let base = crate::apm::collector_url::collector_base(collector_host);
     let url = format!(
-        "https://{collector_host}/agent_listener/invoke_raw_method?marshal_format=json&protocol_version={PROTOCOL_VERSION}&method={command}&license_key={license_key}&run_id={run_id}"
+        "{base}/agent_listener/invoke_raw_method?marshal_format=json&protocol_version={PROTOCOL_VERSION}&method={command}&license_key={license_key}&run_id={run_id}"
     );
 
     let payload_json = serde_json::to_string(&processed_data)?;
