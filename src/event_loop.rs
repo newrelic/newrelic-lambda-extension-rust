@@ -2727,9 +2727,10 @@ fn handle_short_invoke(
 /// shorter in practice.
 const MAX_SEND_WAIT_MS: u64 = 15 * 60 * 1_000;
 
-/// `SendTier::High`. Nothing is sent until the invoke is known to be long (the agent's
-/// own duration, or `runtimeDone`, past `short_invoke_threshold_ms`). A short invoke
-/// sends nothing and is not held: its own data is dropped unless it recorded an error.
+/// `SendTier::High`. By default every invoke is sent (`short_invoke_threshold_ms` is 0). When a
+/// customer sets a threshold, nothing is sent until the invoke is known to be long (the agent's
+/// own duration, or `runtimeDone`, past it). A short invoke then sends nothing and is not held:
+/// its own data is dropped unless it recorded an error.
 /// A long invoke then sends everything earlier invokes left (agent payloads, platform
 /// reports, logs) in parallel with the handler, and `/next` waits until all of it is
 /// done, bounded only by the function's own deadline.

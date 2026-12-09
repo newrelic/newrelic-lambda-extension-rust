@@ -175,13 +175,14 @@ pub struct ExtensionSettings {
     /// single pipeline configured by tier. See `DUAL_PATH_PLAN.md`. Read once at
     /// startup.
     pub send_tier: crate::send::SendTier,
-    /// `NEW_RELIC_EXTENSION_APM_SHORT_INVOKE_THRESHOLD_MS` — `high` tier only. An invocation
-    /// shorter than this (judged from the agent's payload or `runtimeDone`, whichever comes
-    /// first) is a short invoke: nothing is sent or held for it. Unless it recorded an
+    /// `NEW_RELIC_EXTENSION_APM_SHORT_INVOKE_THRESHOLD_MS` — `high` tier only, opt-in. By
+    /// default (`0`) every invoke is sent. A customer who sets a duration makes any invocation
+    /// shorter than it (judged from the agent's payload or `runtimeDone`, whichever comes
+    /// first) a short invoke: nothing is sent or held for it. Unless it recorded an
     /// error, its own telemetry is dropped; with an error its agent payload, report and
     /// ERROR-level logs are kept for the next long invoke. Earlier invokes' data waits
-    /// untouched. Sending starts only once an invoke is known to be long. `0` disables the
-    /// short path. Default 10, clamped to `[0, 1000]`.
+    /// untouched. Sending starts only once an invoke is known to be long. Default 0
+    /// (off), clamped to `[0, 1000]`.
     pub short_invoke_threshold_ms: u64,
     /// `NEW_RELIC_EXTENSION_APM_PAYLOAD_WINDOW_MS` — `high` tier only. Longest we wait
     /// at `runtimeDone` for the request's own agent payload (only when its logs are held
@@ -341,7 +342,7 @@ impl Default for ExtensionSettings {
             ignore_errors: HashSet::new(),
             expected_errors: HashSet::new(),
             send_tier: crate::send::SendTier::Default,
-            short_invoke_threshold_ms: 10,
+            short_invoke_threshold_ms: 0,
             payload_window_ms: 25,
             batch_max_age_ms: 30_000,
             shutdown_batch_wait_ms: 2_000,
@@ -643,7 +644,7 @@ impl ExtensionConfig {
         // Default inside SendTier::from_env itself (warns, never panics).
         config.extension.send_tier = crate::send::SendTier::from_env();
 
-        config.extension.short_invoke_threshold_ms = env_ms("NEW_RELIC_EXTENSION_APM_SHORT_INVOKE_THRESHOLD_MS", 10, 0, 1000);
+        config.extension.short_invoke_threshold_ms = env_ms("NEW_RELIC_EXTENSION_APM_SHORT_INVOKE_THRESHOLD_MS", 0, 0, 1000);
         config.extension.payload_window_ms = env_ms("NEW_RELIC_EXTENSION_APM_PAYLOAD_WINDOW_MS", 25, 0, 250);
         config.extension.batch_max_age_ms = env_ms("NEW_RELIC_EXTENSION_APM_BATCH_MAX_AGE_MS", 30_000, 1_000, 300_000);
         config.extension.shutdown_batch_wait_ms = env_ms("NEW_RELIC_EXTENSION_APM_SHUTDOWN_WAIT_MS", 2_000, 0, 2_000);

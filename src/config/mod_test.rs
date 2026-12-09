@@ -2359,8 +2359,13 @@ fn test_from_env_http_timeout_invalid_value_falls_back_to_default() {
 
 
 #[test]
-fn test_short_invoke_threshold_defaults_to_10ms() {
-    assert_eq!(ExtensionSettings::default().short_invoke_threshold_ms, 10);
+#[serial]
+fn test_short_invoke_threshold_is_off_by_default() {
+    // 0 = every invoke is sent; a customer opts in to dropping short invokes by setting a duration.
+    assert_eq!(ExtensionSettings::default().short_invoke_threshold_ms, 0);
+    with_full_clean_env(|| {
+        assert_eq!(ExtensionConfig::from_env().extension.short_invoke_threshold_ms, 0);
+    });
 }
 
 #[test]
@@ -2373,7 +2378,7 @@ fn test_short_invoke_threshold_env_trims_and_bounds() {
         env::set_var(var, "5000");
         assert_eq!(ExtensionConfig::from_env().extension.short_invoke_threshold_ms, 1000);
         env::set_var(var, "junk");
-        assert_eq!(ExtensionConfig::from_env().extension.short_invoke_threshold_ms, 10);
+        assert_eq!(ExtensionConfig::from_env().extension.short_invoke_threshold_ms, 0, "an invalid value leaves it off");
     });
 }
 
