@@ -53,3 +53,18 @@ jobs:
           files: lcov.info
           fail_ci_if_error: true
           verbose: true
+
+  log-hygiene:
+    name: Log hygiene (no secrets in logs)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+
+      - name: Run local log matrix (fails on any leaked secret)
+        run: scripts/log-hygiene/run-local.sh

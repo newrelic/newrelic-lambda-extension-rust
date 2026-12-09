@@ -27,7 +27,7 @@ use crate::{
     agent::batch::{
         add_to_batch, should_send_batch_by_threshold, 
         send_batched_payloads_with_reports_only,
-        send_all_pending_payloads_on_shutdown,
+        send_all_pending_payloads,
     },
     error_synthesis,
     trace,
@@ -370,9 +370,11 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                     updated_config.aws.extract_and_update_account_id_from_arn(&invoked_function_arn);
                     components.config = Arc::new(updated_config);
 
+                    // Only present on the Java agent layer; absence is expected for every other runtime.
                     match std::fs::read_to_string("/opt/newrelic/java-agent-version.txt") {
                         Ok(version) => info!("Java agent version: {}", version.trim()),
-                        Err(e) => info!("Java agent version file not found at /opt/newrelic/java-agent-version.txt: {}", e),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => debug!("Java agent version file present but unreadable: {}", e),
                     }
                 }
 
@@ -1215,7 +1217,7 @@ pub async fn execute_standard_mode_event_loop(components: &mut ExtensionComponen
 
                 // CRITICAL: Send ALL remaining payloads at shutdown (with or without reports)
                 debug!("Standard mode shutdown: Sending ALL remaining payloads (including those without reports)");
-                send_all_pending_payloads_on_shutdown(
+                send_all_pending_payloads(
                     components.newrelic_client.clone(),
                     components.config.clone(),
                     Some(&components.global_log_processor),
@@ -1549,7 +1551,14 @@ pub async fn process_apm_request(
 /// Flow-1 check in `process_apm_request`) must always call it regardless of any
 /// unrelated logging config — `NEW_RELIC_EXTENSION_SEND_FUNCTION_LOGS=false` must not
 /// silently disable the agent-payload same-invoke-send fix.
+///
+/// The one exception is degraded mode (no Telemetry API subscription): `runtimeDone` can never
+/// arrive, so this returns `false` at once instead of waiting.
 async fn wait_for_runtime_done(request_id: &str, deadline_ms: i64) -> bool {
+    // No runtimeDone will come, so do not wait; the payload is picked up next invocation.
+    if !request::runtime_done_expected() {
+        return false;
+    }
     let Some(notify) = request::get_runtime_done_notify(request_id) else {
         return false;
     };
@@ -2012,6 +2021,21 @@ pub async fn process_request_concurrently(
         None
     };
 
+    // No platform.report will ever pair with unsent payloads, so send them now, before /next.
+    if !request::payloads_wait_for_reports() {
+        let sweep_budget_ms = bounded_wait_budget_ms(deadline_ms, u64::MAX);
+        if sweep_budget_ms > 0 {
+            // Spawned so the timeout only stops waiting: cancelling mid-chunk would lose payloads already taken from the buffers.
+            let (client, cfg, log_processor) = (newrelic_client.clone(), config.clone(), global_log_processor.clone());
+            let sweep = tokio::spawn(async move { send_all_pending_payloads(client, cfg, Some(&log_processor)).await });
+            match tokio::time::timeout(Duration::from_millis(sweep_budget_ms), sweep).await {
+                Ok(Err(e)) => error!("Pending payload sweep failed: {}", e),
+                Err(_) => warn!("Pending payload sweep still running after {sweep_budget_ms}ms; continuing in the background"),
+                Ok(Ok(())) => {}
+            }
+        }
+    }
+
     // This caller only ever needed the wait for log-flush purposes (unlike
     // process_apm_request, which now needs it unconditionally for agent-payload
     // correctness) — so preserve the original behavior of skipping the wait
@@ -2334,7 +2358,8 @@ pub(crate) async fn process_pending_agent_payloads(
             }
         };
 
-        if !payloads.is_empty() {
+        let had_payloads = !payloads.is_empty();
+        if had_payloads {
             let chunk_count = payloads.len();
             debug!(
                 "Found {} pending agent payload(s) for previous request: {}",
@@ -2422,7 +2447,9 @@ pub(crate) async fn process_pending_agent_payloads(
             remove_pending_report(&request_id);
         }
 
-        cleanup_request_processing_state_internal(&request_id, false);
+        if had_payloads || !request::late_payload_expected(config.deployment) {
+            cleanup_request_processing_state_internal(&request_id, false);
+        }
     }
 }
 

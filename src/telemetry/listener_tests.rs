@@ -212,7 +212,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use crate::config::ExtensionConfig;
     use crate::newrelic::client::NewRelicClient;
-    use crate::telemetry::listener::setup_telemetry_listener;
+    use crate::telemetry::listener::{
+        bind_first_available, candidate_ports, setup_telemetry_listener, setup_telemetry_listener_on_port,
+        start_listener_for_config, start_listener_or_degrade,
+    };
 
     /// Helper: create default processors for listener tests
     fn create_test_processors() -> (
@@ -258,6 +261,170 @@ mod tests {
 
         assert_ne!(addr.port(), 0, "Should bind to a real port");
 
+        clear_telemetry_state();
+    }
+
+    fn hold_port() -> std::net::TcpListener {
+        std::net::TcpListener::bind("0.0.0.0:0").expect("bind a local port")
+    }
+
+    /// A currently free port (tiny race window before it is bound again; fine for a test).
+    fn free_port() -> u16 {
+        hold_port().local_addr().expect("local address").port()
+    }
+
+    // The NR-643710 fix depends on the listener binding the exact port it is asked for,
+    // so the subscription destination is identical after a restart.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn test_setup_telemetry_listener_on_port_binds_requested_port() {
+        clear_telemetry_state();
+        let (log_processor, platform_processor) = create_test_processors();
+        let port = free_port();
+
+        let addr = setup_telemetry_listener_on_port(port, log_processor, platform_processor, false, false)
+            .await
+            .expect("listener should bind the requested port");
+
+        assert_eq!(addr.port(), port);
+        clear_telemetry_state();
+    }
+
+    #[test]
+    fn test_candidate_ports_default_range_is_ten_ports() {
+        assert_eq!(candidate_ports(4243), (4243..=4252).collect::<Vec<u16>>());
+    }
+
+    #[test]
+    fn test_candidate_ports_skips_lambda_reserved_port() {
+        let ports = candidate_ports(8995);
+        assert!(!ports.contains(&9001), "9001 is reserved by Lambda: {ports:?}");
+        assert_eq!(ports.first(), Some(&8995));
+        assert_eq!(ports.last(), Some(&9004));
+    }
+
+    #[test]
+    fn test_candidate_ports_zero_means_os_assigned_only() {
+        assert_eq!(candidate_ports(0), vec![0]);
+    }
+
+    #[test]
+    fn test_candidate_ports_stops_at_max_port() {
+        assert_eq!(candidate_ports(65534), vec![65534, 65535]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_bind_first_available_uses_next_port_when_first_is_taken() {
+        let taken = hold_port();
+        let taken_port = taken.local_addr().expect("local address").port();
+        let free = free_port();
+
+        let listener = bind_first_available(&[taken_port, free]).await.expect("should fall back");
+
+        assert_eq!(listener.local_addr().expect("local address").port(), free);
+        drop(taken);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_bind_first_available_prefers_first_port_when_free() {
+        let first = free_port();
+        let second = free_port();
+
+        let listener = bind_first_available(&[first, second]).await.expect("should bind");
+
+        assert_eq!(listener.local_addr().expect("local address").port(), first);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_bind_first_available_error_names_the_ports_when_all_taken() {
+        let a = hold_port();
+        let b = hold_port();
+        let (pa, pb) = (a.local_addr().expect("local address").port(), b.local_addr().expect("local address").port());
+
+        let err = bind_first_available(&[pa, pb]).await.expect_err("all ports are taken");
+
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        let msg = err.to_string();
+        assert!(msg.contains(&pa.to_string()) && msg.contains(&pb.to_string()), "error should name the ports: {msg}");
+        drop((a, b));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn test_setup_on_port_falls_back_to_next_port_when_requested_is_taken() {
+        clear_telemetry_state();
+        let (log_processor, platform_processor) = create_test_processors();
+        let taken = loop {
+            let candidate = hold_port();
+            if candidate.local_addr().expect("local address").port() < 65000 {
+                break candidate;
+            }
+        };
+        let taken_port = taken.local_addr().expect("local address").port();
+
+        let addr = setup_telemetry_listener_on_port(taken_port, log_processor, platform_processor, false, false)
+            .await
+            .expect("should fall back to a nearby port");
+
+        assert_ne!(addr.port(), taken_port);
+        assert!(addr.port() > taken_port && addr.port() < taken_port + 10);
+        drop(taken);
+        clear_telemetry_state();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_bind_first_available_with_no_ports_is_an_error() {
+        let err = bind_first_available(&[]).await.expect_err("nothing to try");
+
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn test_start_listener_for_config_binds_a_port_in_the_search_range() {
+        clear_telemetry_state();
+        crate::request::set_telemetry_api_unavailable(false);
+        let (log_processor, platform_processor) = create_test_processors();
+        let config = crate::config::ExtensionConfig::default();
+
+        let addr = start_listener_for_config(&config, log_processor, platform_processor)
+            .await
+            .expect("a port in 4243-4252 should be free in tests");
+
+        assert!((4243..=4252).contains(&addr.port()), "unexpected port {}", addr.port());
+        assert!(!crate::request::telemetry_api_unavailable());
+        clear_telemetry_state();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn test_start_listener_or_degrade_returns_address_when_port_binds() {
+        clear_telemetry_state();
+        crate::request::set_telemetry_api_unavailable(false);
+        let (log_processor, platform_processor) = create_test_processors();
+
+        let addr = start_listener_or_degrade(0, log_processor, platform_processor, false, false).await;
+
+        assert!(addr.is_some());
+        assert!(!crate::request::telemetry_api_unavailable());
+        clear_telemetry_state();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn test_start_listener_or_degrade_marks_telemetry_api_unavailable_when_no_port_binds() {
+        clear_telemetry_state();
+        crate::request::set_telemetry_api_unavailable(false);
+        let (log_processor, platform_processor) = create_test_processors();
+        // 65535 has no fallback candidate; the bind fails whether or not we manage to hold it.
+        let _held = std::net::TcpListener::bind("0.0.0.0:65535");
+
+        let addr = start_listener_or_degrade(65535, log_processor, platform_processor, false, false).await;
+
+        assert!(addr.is_none(), "no listener should be reported");
+        let degraded = crate::request::telemetry_api_unavailable();
+        crate::request::set_telemetry_api_unavailable(false);
+        assert!(degraded, "degraded mode must be switched on");
         clear_telemetry_state();
     }
 
@@ -1921,5 +2088,26 @@ mod tests {
 
         reset_lmi_cold_start_seen();
         clear_telemetry_state();
+    }
+}
+
+#[cfg(test)]
+mod telemetry_port_tests {
+    use crate::telemetry::listener::telemetry_port;
+    use serial_test::serial;
+
+    #[test]
+    #[serial]
+    fn telemetry_port_defaults_and_rejects_bad_values() {
+        // single test mutating the env var to avoid cross-test races
+        std::env::remove_var("NEW_RELIC_EXTENSION_TELEMETRY_PORT");
+        assert_eq!(telemetry_port(), 4243);
+        std::env::set_var("NEW_RELIC_EXTENSION_TELEMETRY_PORT", "5000");
+        assert_eq!(telemetry_port(), 5000);
+        for bad in ["9001", "0", "80", "1024", "abc", "70000"] {
+            std::env::set_var("NEW_RELIC_EXTENSION_TELEMETRY_PORT", bad);
+            assert_eq!(telemetry_port(), 4243, "{bad}");
+        }
+        std::env::remove_var("NEW_RELIC_EXTENSION_TELEMETRY_PORT");
     }
 }

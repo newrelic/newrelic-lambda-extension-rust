@@ -1,6 +1,7 @@
 // Copyright New Relic, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::sync_util::LockExt;
 use crate::{
     config::ExtensionConfig,
     config::deployment::DeploymentContext,
@@ -328,7 +329,7 @@ impl PlatformProcessor {
                     .map(|s| format!("init-{}", &s[..8.min(s.len())]))
                     .unwrap_or_else(|| {
                         // Last resort: use context or generate ID
-                        let context = self.invocation_context.lock().unwrap();
+                        let context = self.invocation_context.lock_safe();
                         if !context.request_id.is_empty() && context.request_id != "temp" {
                             context.request_id.clone()
                         } else {
@@ -343,7 +344,7 @@ impl PlatformProcessor {
                 .map(|s| format!("init-{}", &s[..8.min(s.len())]))
                 .unwrap_or_else(|| {
                     // Last resort: use context or generate ID
-                    let context = self.invocation_context.lock().unwrap();
+                    let context = self.invocation_context.lock_safe();
                     if !context.request_id.is_empty() && context.request_id != "temp" {
                         context.request_id.clone()
                     } else {
@@ -452,7 +453,7 @@ impl PlatformProcessor {
         
         // Get invoked function ARN from context, use global fallback if empty
         let invoked_function_arn = {
-            let context = self.invocation_context.lock().unwrap();
+            let context = self.invocation_context.lock_safe();
             if !context.invoked_function_arn.is_empty() {
                 context.invoked_function_arn.clone()
             } else {
@@ -549,7 +550,7 @@ impl PlatformProcessor {
 
    
     pub fn process_invoke_event(&self, request_id: &str, invoked_function_arn: &str) {
-        let mut context = self.invocation_context.lock().unwrap();
+        let mut context = self.invocation_context.lock_safe();
         context.request_id = request_id.to_string();
         context.invoked_function_arn = invoked_function_arn.to_string();
     }

@@ -23,7 +23,16 @@ mod event_loop;
 mod event_loop_lmi;
 mod error_synthesis;
 #[cfg(test)]
+mod log_hygiene_tests;
+#[cfg(test)]
+mod no_panic_tests;
+mod sync_util;
+#[cfg(test)]
+mod log_hygiene_local_tests;
+#[cfg(test)]
 mod error_synthesis_tests;
+#[cfg(test)]
+mod startup_tests;
 
 #[cfg(debug_assertions)]
 mod test_telemetry;
@@ -42,7 +51,7 @@ use reqwest::Client;
 
 use crate::{
     context::InvocationContext,
-    telemetry::listener::setup_telemetry_listener,
+    telemetry::listener::start_listener_for_config,
     newrelic::client::NewRelicClient,
     credentials::get_new_relic_license_key,
     request::ProcessorFactory,
@@ -148,6 +157,7 @@ async fn main() -> std::io::Result<()> {
                     e
                 );
                 eprintln!("[NR_EXT] WARN Lambda function will continue without New Relic monitoring");
+                stay_alive_until_shutdown().await;
                 return Ok(());
             }
         },
@@ -158,6 +168,7 @@ async fn main() -> std::io::Result<()> {
                 eprintln!("[NR_EXT] CRITICAL Panic detected: {:?}", join_error);
             }
             eprintln!("[NR_EXT] INFO Lambda function will continue without New Relic monitoring");
+            stay_alive_until_shutdown().await;
             return Ok(());
         }
     }
@@ -171,13 +182,9 @@ async fn run_noop_extension() -> Result<(), Box<dyn std::error::Error + Send + S
         "[NR_EXT] INFO Extension running in NO-OP mode - Lambda function will continue normally"
     );
 
-    let (client, extension_id, _registration) =
-        initialize_lambda_runtime_client_and_register().await?;
+    let (client, extension_id) = registered_client().await?;
 
-    debug!(
-        "Extension registered in no-op mode with ID: {}",
-        extension_id
-    );
+    debug!("Extension registered in no-op mode");
 
     loop {
         match runtime::fetch_next_event(&client, &extension_id).await {
@@ -203,6 +210,7 @@ async fn run_noop_extension() -> Result<(), Box<dyn std::error::Error + Send + S
                     "Error receiving next event in no-op mode: {:?}. Continuing.",
                     e
                 );
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
     }
@@ -222,7 +230,7 @@ async fn run_extension() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     let extension_components = match perform_one_time_initialization().await {
         Ok(components) => {
             info!("Extension initialization successful");
-            Some(components)
+            components
         }
         Err(e) => {
             error!(
@@ -238,9 +246,6 @@ async fn run_extension() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
             return Ok(());
         }
     };
-
-    let extension_components =
-        extension_components.expect("extension_components should exist after error handling");
 
     info!(
         "Cold start initialization complete (duration: {:?})",
@@ -439,14 +444,9 @@ async fn perform_one_time_initialization(
         async { Arc::new(NewRelicClient::new(&config)) },
     );
 
-    let agent_telemetry_rx = agent_telemetry_rx_result?;
+    debug!("Extension components initialized (license key pre-validated)");
 
-    debug!(
-        "Extension components initialized - ID: {} (license key pre-validated)",
-        extension_id
-    );
-
-    start_agent_payload_collector_background_task(agent_telemetry_rx, config.deployment);
+    start_agent_collector_if_pipe_ready(agent_telemetry_rx_result, config.deployment);
 
     cleanup_old_failed_payloads();
 
@@ -477,7 +477,7 @@ async fn perform_one_time_initialization(
                 .new_relic
                 .license_key
                 .clone()
-                .expect("License key must be available for APM mode");
+                .ok_or_else(|| "License key must be available for APM mode".to_string())?;
 
             let handshake_timeout = config.new_relic.apm_handshake_timeout_secs;
 
@@ -572,13 +572,8 @@ async fn perform_one_time_initialization(
                 temp_log_processor.set_fallback_arn(arn);
             }
 
-            let telemetry_listener_address = setup_telemetry_listener(
-                temp_log_processor.clone(),
-                temp_platform_processor,
-                config.new_relic.apm_lambda_mode,
-                config.deployment.is_lmi(),
-            )
-            .await?;
+            let telemetry_listener_address =
+                start_listener_for_config(&config, temp_log_processor.clone(), temp_platform_processor).await;
 
             (apm_app, processor_factory, temp_log_processor, telemetry_listener_address)
         } else {
@@ -603,13 +598,8 @@ async fn perform_one_time_initialization(
                 temp_log_processor.set_fallback_arn(arn);
             }
 
-            let telemetry_listener_address = setup_telemetry_listener(
-                temp_log_processor.clone(),
-                temp_platform_processor,
-                config.new_relic.apm_lambda_mode,
-                config.deployment.is_lmi(),
-            )
-            .await?;
+            let telemetry_listener_address =
+                start_listener_for_config(&config, temp_log_processor.clone(), temp_platform_processor).await;
 
             (apm_app, processor_factory, temp_log_processor, telemetry_listener_address)
         };
@@ -626,16 +616,7 @@ async fn perform_one_time_initialization(
         temp_log_processor.clone(),
     ));
 
-    let telemetry_schema = runtime::subscribe_to_telemetry(
-        &client,
-        &extension_id,
-        telemetry_listener_address.port(),
-    )
-    .await?;
-    debug!(
-        "Telemetry API subscription active using schema={}",
-        telemetry_schema.name()
-    );
+    runtime::subscribe_or_degrade(&client, &extension_id, telemetry_listener_address).await;
 
     // Log flushing is event-driven: size-based auto-flush inside LogProcessor, plus
     // end-of-execution flush in the event loop gated on platform.runtimeDone, plus
@@ -736,6 +717,27 @@ async fn resolve_license_key_with_aws_fallback(
 
 /// Initialize Lambda runtime client and register extension
 /// This ensures /next polling is never affected by other HTTP operations
+/// The one registration this process made. Lambda allows a single registration per extension process,
+/// so every fallback path (no-op mode, panic recovery) must reuse it instead of registering again.
+static REGISTRATION: std::sync::OnceLock<(Arc<Client>, String)> = std::sync::OnceLock::new();
+
+async fn registered_client() -> Result<(Arc<Client>, String), Box<dyn std::error::Error + Send + Sync>> {
+    if let Some((client, id)) = REGISTRATION.get() {
+        return Ok((Arc::clone(client), id.clone()));
+    }
+    let (client, id, _registration) = initialize_lambda_runtime_client_and_register().await?;
+    Ok((client, id))
+}
+
+/// Last line of defence: the extension task panicked or failed. Exiting the process would make Lambda
+/// fail the customer's invocation with `Extension.Crash`, so keep answering `/next` (no telemetry)
+/// until Lambda sends SHUTDOWN.
+async fn stay_alive_until_shutdown() {
+    if let Err(e) = run_noop_extension().await {
+        eprintln!("[NR_EXT] ERROR could not keep the extension alive: {e}");
+    }
+}
+
 async fn initialize_lambda_runtime_client_and_register(
 ) -> Result<
     (
@@ -770,6 +772,7 @@ async fn initialize_lambda_runtime_client_and_register(
         schema,
     )
     .await?;
+    let _ = REGISTRATION.set((Arc::clone(&lambda_runtime_client), extension_id.clone()));
     Ok((lambda_runtime_client, extension_id, registration))
 }
 
@@ -790,6 +793,23 @@ async fn initialize_agent_telemetry_ipc_channel(
                 e
             );
             Err(Box::new(e))
+        }
+    }
+}
+
+/// A failed pipe must not fail init: after registration that would hang Lambda's init, so run without agent data instead.
+fn start_agent_collector_if_pipe_ready(
+    pipe: Result<mpsc::Receiver<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>>,
+    deployment: config::deployment::DeploymentContext,
+) -> bool {
+    match pipe {
+        Ok(receiver) => {
+            start_agent_payload_collector_background_task(receiver, deployment);
+            true
+        }
+        Err(e) => {
+            error!("Agent payload pipe unavailable: {e}. No agent data will be sent; the function is not affected.");
+            false
         }
     }
 }

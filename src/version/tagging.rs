@@ -6,6 +6,7 @@
 //! This module handles tagging the Lambda function with New Relic version information.
 //! Tags are applied asynchronously in the background to avoid blocking cold start.
 
+use aws_sdk_lambda::error::ProvideErrorMetadata;
 use tracing::{debug, warn};
 use std::collections::HashMap;
 
@@ -77,12 +78,13 @@ async fn apply_tags_to_function(
             Ok(())
         }
         Err(e) => {
-            warn!("TagResource API call failed: {:?}", e);
+            // Only the AWS error code and message — not the raw SdkError Debug dump.
+            let code = e.code().unwrap_or("").to_string();
+            warn!("TagResource API call failed: {} ({}, {})", e, if code.is_empty() { "no error code" } else { &code }, e.message().unwrap_or("no message"));
 
-            let error_msg = format!("{:?}", e);
-            if error_msg.contains("AccessDenied") || error_msg.contains("Unauthorized") {
+            if code.contains("AccessDenied") || code.contains("Unauthorized") {
                 warn!("Access denied - check IAM permissions");
-            } else if error_msg.contains("ResourceNotFound") {
+            } else if code.contains("ResourceNotFound") {
                 warn!("Function ARN not found: {}", function_arn);
             }
 

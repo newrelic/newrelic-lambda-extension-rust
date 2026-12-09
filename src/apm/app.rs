@@ -11,7 +11,7 @@ use super::collector::{
     CMD_SPAN_EVENTS, CMD_TRANSACTION_SAMPLES,
 };
 use super::connection::{
-    connect, is_handshake_fatal, is_permanent_auth_error, last_failure_reason, preconnect,
+    clear_failure_reason, connect, is_handshake_fatal, is_permanent_auth_error, last_failure_reason, preconnect,
     record_connect_attempt, record_connect_cycle, reset_connect_stats, signal_handshake_fatal,
 };
 use super::metric_converter::{convert_to_apm_metrics, parse_lambda_report_log};
@@ -71,6 +71,7 @@ impl ApmApp {
 
         for (attempt, delay) in backoff_ms.iter().enumerate() {
             debug!("APM connection attempt {} of {}", attempt + 1, total_attempts);
+            clear_failure_reason();
 
             match Self::try_connect(
                 &license_key,
@@ -88,10 +89,7 @@ impl ApmApp {
             .await
             {
                 Ok(app) => {
-                    debug!(
-                        "APM connection successful: run_id={}, entity_guid={}",
-                        app.run_id, app.entity_guid
-                    );
+                    debug!("APM connection successful: entity_guid={}", app.entity_guid);
                     // Connected — clear the disconnected-streak diagnostics.
                     reset_connect_stats();
                     return Ok(app);
@@ -179,7 +177,7 @@ impl ApmApp {
             .await
             .context("PreConnect failed")?;
 
-        debug!("PreConnect returned collector host: {}", collector_host);
+        debug!("PreConnect returned collector host: {}", crate::newrelic::client::bare_host(&collector_host));
 
         // When the user explicitly set a non-default host (e.g. staging-collector.newrelic.com),
         // honor that override for connect instead of following the preconnect redirect.
@@ -187,7 +185,8 @@ impl ApmApp {
         let connect_host = if apm_host != "collector.newrelic.com" {
             debug!(
                 "Honoring explicit apm_host ({}) for connect, ignoring preconnect redirect to {}",
-                apm_host, collector_host
+                crate::newrelic::client::bare_host(apm_host),
+                crate::newrelic::client::bare_host(&collector_host)
             );
             apm_host.to_string()
         } else {

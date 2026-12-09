@@ -42,65 +42,6 @@ fn test_build_outbound_client_with_invalid_proxy_falls_back_to_no_proxy() {
 }
 
 #[test]
-fn test_mask_proxy_url_with_credentials() {
-    assert_eq!(
-        mask_proxy_url("http://user:pass@proxy.internal:8080"),
-        "http://***:***@proxy.internal:8080"
-    );
-}
-
-#[test]
-fn test_mask_proxy_url_without_credentials() {
-    assert_eq!(
-        mask_proxy_url("http://proxy.internal:8080"),
-        "http://proxy.internal:8080"
-    );
-}
-
-#[test]
-fn test_mask_proxy_url_https_with_credentials() {
-    assert_eq!(
-        mask_proxy_url("https://admin:secret123@proxy:3128"),
-        "https://***:***@proxy:3128"
-    );
-}
-
-#[test]
-fn test_mask_proxy_url_with_path() {
-    assert_eq!(
-        mask_proxy_url("http://u:p@proxy:8080/path"),
-        "http://***:***@proxy:8080/path"
-    );
-}
-
-#[test]
-fn redact_url_strips_license_key_query() {
-    let url = "https://collector.newrelic.com/agent_listener/invoke_raw_method?marshal_format=json&method=connect&license_key=NRAK-SECRET123&run_id=42";
-    let redacted = redact_url(url);
-    assert_eq!(
-        redacted,
-        "https://collector.newrelic.com/agent_listener/invoke_raw_method"
-    );
-    // The secret must not survive redaction.
-    assert!(!redacted.contains("license_key"));
-    assert!(!redacted.contains("NRAK-SECRET123"));
-}
-
-#[test]
-fn redact_url_keeps_url_without_query() {
-    let url = "https://collector.newrelic.com/agent_listener/invoke_raw_method";
-    assert_eq!(redact_url(url), url);
-}
-
-#[test]
-fn redact_url_strips_fragment_too() {
-    assert_eq!(
-        redact_url("https://host/path#section?license_key=KEY"),
-        "https://host/path"
-    );
-}
-
-#[test]
 fn test_build_proxy_valid_url() {
     let proxy = build_proxy("http://proxy:8080");
     assert!(proxy.is_some());
@@ -111,27 +52,6 @@ fn test_build_proxy_empty_url() {
     // Empty string is the one case reqwest::Proxy::all() rejects
     let proxy = build_proxy("");
     assert!(proxy.is_none());
-}
-
-#[test]
-fn test_mask_proxy_url_never_leaks_credentials() {
-    let test_cases = vec![
-        ("http://myuser:mypassword@proxy:8080", "myuser", "mypassword"),
-        ("https://admin:s3cret!@proxy.internal:3128", "admin", "s3cret!"),
-        ("http://deploy-bot:token%40abc@corp-proxy:80/path", "deploy-bot", "token%40abc"),
-        ("socks5://svc_account:P@$$w0rd@socks-proxy:1080", "svc_account", "P@$$w0rd"),
-    ];
-
-    for (url, username, password) in test_cases {
-        let masked = mask_proxy_url(url);
-        assert!(!masked.contains(username),
-            "Credential leak: masked URL '{}' still contains the original username", masked);
-        assert!(!masked.contains(password),
-            "Credential leak: masked URL '{}' still contains the original password", masked);
-        // Host must still be visible for debugging
-        assert!(masked.contains("@"), "Masked URL should preserve @ separator: {}", masked);
-        assert!(masked.contains("***:***"), "Masked URL should contain '***:***': {}", masked);
-    }
 }
 
 #[test]
@@ -732,4 +652,123 @@ fn test_get_or_build_common_json_with_version_tags() {
         "plugin attribute must be present; got: {}",
         json
     );
+}
+
+#[test]
+fn redact_secrets_masks_every_secret_and_drops_url_queries() {
+    let body = "echo POST /agent_listener/invoke_raw_method?license_key=NRAK-SECRET123&run_id=RUN42 Api-Key: NRAK-SECRET123 NR-Session: RUN42";
+    let out = redact_secrets(body, &["NRAK-SECRET123", "RUN42", ""]);
+    assert!(!out.contains("NRAK-SECRET123") && !out.contains("RUN42") && !out.contains("license_key"), "leaked: {out}");
+    assert_eq!(out, "echo POST /agent_listener/invoke_raw_method?[query removed] Api-Key: [REDACTED] NR-Session: [REDACTED]");
+    // An altered (e.g. percent-encoded) key is still dropped with the query string.
+    assert!(!redact_secrets("GET /x?license_key=NRAK%2DSECRET", &["NRAK-SECRET"]).contains("SECRET"));
+    // percent-encoded form outside a query is masked too
+    assert!(!redact_secrets("echo NRAK%2DSECRET%2Fx", &["NRAK-SECRET/x"]).contains("SECRET"));
+    assert_eq!(redact_secrets("plain body", &[""]), "plain body");
+}
+
+#[test]
+fn host_of_returns_host_and_port_only() {
+    assert_eq!(host_of("https://collector.newrelic.com/agent_listener/invoke_raw_method?license_key=KEY#f"), "collector.newrelic.com");
+    assert_eq!(host_of("http://127.0.0.1:9001/2020-01-01/extension/event/next"), "127.0.0.1:9001");
+    assert_eq!(host_of("not a url"), "unknown host");
+}
+
+#[test]
+fn bare_host_drops_scheme_credentials_and_path() {
+    for (url, host) in [
+        ("http://user:pass@proxy.internal:8080", "proxy.internal:8080"),
+        ("https://admin:s3cret!@proxy:3128/path?x=1", "proxy:3128"),
+        ("socks5://svc:P@$$w0rd@socks-proxy:1080", "socks-proxy:1080"),
+        ("user:pass@proxy:8080", "proxy:8080"),
+        ("user:pass@proxy:8080/x?u=http://y", "proxy:8080"),
+        ("http://proxy:8080", "proxy:8080"),
+        ("http://h:1/p?x=a@b", "h:1"),
+        ("https://u:p@h:1/a@b#f@g", "h:1"),
+    ] {
+        assert_eq!(bare_host(url), host, "input {url}");
+    }
+}
+
+#[test]
+fn bare_host_never_returns_part_of_a_password_with_reserved_characters() {
+    // An unencoded `/`, `?` or `#` in the password used to cut the authority early and log `user:pa`.
+    for url in ["http://user:pa/ss@proxy:8080", "http://user:p?w@proxy", "http://user:pa#ss@proxy", "user:p/w@host:80"] {
+        let out = bare_host(url);
+        assert_eq!(out, "<unparseable URL>", "input {url}");
+    }
+}
+
+#[tokio::test]
+async fn error_chain_keeps_the_real_cause_without_the_url() {
+    let err = reqwest::Client::new()
+        .post("http://127.0.0.1:1/agent_listener/invoke_raw_method?license_key=SECRETKEY123")
+        .send()
+        .await
+        .expect_err("closed port must fail");
+    let chain = error_chain(&err.without_url());
+    assert!(chain.to_lowercase().contains("refused"), "cause lost: {chain}");
+    assert!(!chain.contains("SECRETKEY123") && !chain.contains("/agent_listener"), "url leaked: {chain}");
+}
+
+#[test]
+fn error_chain_removes_urls_that_a_deeper_cause_embeds() {
+    #[derive(Debug)]
+    struct Inner;
+    impl std::fmt::Display for Inner {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "proxy https://u:p@proxy.example:3128/x?license_key=K refused")
+        }
+    }
+    impl std::error::Error for Inner {}
+    #[derive(Debug)]
+    struct Outer(Inner);
+    impl std::fmt::Display for Outer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "error sending request")
+        }
+    }
+    impl std::error::Error for Outer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.0) }
+    }
+    let chain = error_chain(&Outer(Inner));
+    assert!(chain.contains("refused") && !chain.contains("http") && !chain.contains("license_key"), "{chain}");
+}
+
+#[test]
+fn empty_license_key_env_is_treated_as_unset() {
+    assert_eq!(crate::config::clean_license_key(Some("  \n".to_string())), None);
+    assert_eq!(crate::config::clean_license_key(Some(" k ".to_string())), Some("k".to_string()));
+    assert_eq!(crate::config::clean_license_key(None), None);
+}
+
+#[test]
+fn redact_secrets_masks_a_key_containing_slash_plus_and_equals() {
+    // Base64-looking keys contain `/ + =`; a proxy may echo them raw, percent-encoded (upper or lower case),
+    // or inside a query string.
+    let key = "NRAK/ab+cd=ef==";
+    for echoed in [
+        "raw NRAK/ab+cd=ef== end",
+        "enc NRAK%2Fab%2Bcd%3Def%3D%3D end",
+        "enc NRAK%2fab%2bcd%3def%3d%3d end",
+        "GET /x?license_key=NRAK%2Fab%2Bcd%3Def%3D%3D&run=1 HTTP/1.1",
+    ] {
+        let out = redact_secrets(echoed, &[key]);
+        assert!(!out.contains("ab") && !out.contains("cd=") && !out.contains("%2B") && !out.contains("%2b"), "leaked: {echoed} -> {out}");
+    }
+}
+
+#[test]
+fn redact_secrets_masks_lowercase_percent_encoding() {
+    assert!(!redact_secrets("echo NRAK%2fSECRET%3a1", &["NRAK/SECRET:1"]).contains("SECRET"));
+}
+
+#[test]
+fn new_client_does_not_panic_on_a_license_key_with_invalid_header_characters() {
+    // A key with a control or non-ASCII character used to panic at startup (HeaderValue::from_str().unwrap()).
+    for bad in ["NRAK-abc\nxyz", "NRAK-\u{043a}\u{043b}\u{044e}\u{0447}"] {
+        let mut cfg = ExtensionConfig::default();
+        cfg.new_relic.license_key = Some(bad.to_string());
+        let _client = NewRelicClient::new(&cfg); // must not panic
+    }
 }
