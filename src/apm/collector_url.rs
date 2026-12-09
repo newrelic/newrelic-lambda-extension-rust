@@ -14,13 +14,16 @@ pub fn collector_base(host: &str) -> String {
     }
 }
 
-fn is_loopback(authority_and_path: &str) -> bool {
-    let authority = authority_and_path.split('/').next().unwrap_or("");
-    let name = match authority.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or(""),
-        None => authority.split(':').next().unwrap_or(""),
-    };
-    matches!(name, "127.0.0.1" | "localhost" | "::1")
+/// Parsed as a URL, so credentials (`localhost:80@evil.com`), a path, a query or a fragment cannot hide
+/// a remote host behind a loopback-looking prefix.
+fn is_loopback(authority: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(&format!("http://{authority}")) else { return false };
+    url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
 #[cfg(test)]
@@ -37,6 +40,22 @@ mod tests {
         assert_eq!(collector_base("http://127.0.0.1:9999"), "http://127.0.0.1:9999");
         assert_eq!(collector_base("http://localhost:80/"), "http://localhost:80");
         assert_eq!(collector_base("http://[::1]:8080"), "http://[::1]:8080");
+    }
+
+    #[test]
+    fn userinfo_cannot_smuggle_a_remote_host_past_the_loopback_check() {
+        // A URL parser reads `localhost:80` here as credentials and `evil.com` as the host.
+        for host in [
+            "http://localhost:80@evil.com",
+            "http://127.0.0.1:1@evil.com",
+            "http://[::1]:80@evil.com",
+            "http://127.0.0.1@evil.com",
+            "http://localhost:80/@evil.com",
+            "http://127.0.0.1:80?@evil.com",
+            "http://127.0.0.1:80#@evil.com",
+        ] {
+            assert!(collector_base(host).starts_with("https://"), "{host} must not stay plain http: {}", collector_base(host));
+        }
     }
 
     #[test]
