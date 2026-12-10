@@ -39,8 +39,6 @@ reqwest = { version = "0.13.1", features = ["json", "rustls"], default-features 
 # duplicates introduced).
 rustls = "0.23.36"
 rustls-platform-verifier = "0.7"
-# Enable FIPS-validated crypto for FedRAMP High / GovCloud compliance
-aws-lc-rs = { version = "1.18.1", features = ["fips"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tracing = "0.1"
