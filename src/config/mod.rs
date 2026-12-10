@@ -195,7 +195,9 @@ impl Default for ExtensionConfig {
             extension: ExtensionSettings::default(),
             // Default for tests / non-Lambda contexts. Production code paths
             // overwrite this in `from_env()` via `deployment::detect()`.
-            deployment: DeploymentContext::Normal { mode: TelemetryMode::Serverless },
+            deployment: DeploymentContext::Normal {
+                mode: TelemetryMode::Serverless,
+            },
         }
     }
 }
@@ -255,20 +257,30 @@ impl AwsConfig {
             .unwrap_or_else(|_| "us-east-1".to_string());
 
         // Get account ID, return None if not available (don't use placeholder)
-        let Some(account_id) = self.account_id.as_ref()
-            .and_then(|id| if id.is_empty() { None } else { Some(id.as_str()) })
-        else {
+        let Some(account_id) = self.account_id.as_ref().and_then(|id| {
+            if id.is_empty() {
+                None
+            } else {
+                Some(id.as_str())
+            }
+        }) else {
             warn!("Cannot construct ARN: account ID not available from registration yet");
             return None;
         };
 
-        Some(format!(
-            "arn:aws:lambda:{}:{}:function:{}",
-            region, account_id, self.function_name
+        Some(lambda_function_arn(
+            &region,
+            account_id,
+            &self.function_name,
         ))
     }
 
-    pub fn update_from_registration(&mut self, function_name: String, function_version: String, account_id: Option<String>) {
+    pub fn update_from_registration(
+        &mut self,
+        function_name: String,
+        function_version: String,
+        account_id: Option<String>,
+    ) {
         self.function_name = function_name;
         self.function_version = Some(function_version);
         self.account_id = account_id;
@@ -279,8 +291,15 @@ impl AwsConfig {
     }
 
     pub fn extract_and_update_account_id_from_arn(&mut self, invoked_function_arn: &str) {
-        if self.account_id.is_none() || self.account_id.as_ref().map_or(true, |id| id.is_empty() || id == "123456789012") {
-            if let Some(extracted_account_id) = Self::extract_account_id_from_arn(invoked_function_arn) {
+        if self.account_id.is_none()
+            || self
+                .account_id
+                .as_ref()
+                .map_or(true, |id| id.is_empty() || id == "123456789012")
+        {
+            if let Some(extracted_account_id) =
+                Self::extract_account_id_from_arn(invoked_function_arn)
+            {
                 debug!("Extracted account ID from ARN: {}", extracted_account_id);
                 self.account_id = Some(extracted_account_id);
             }
@@ -428,7 +447,7 @@ impl ExtensionConfig {
         }
         // Check for "all" first
         if parts.contains(&"all") {
-           if parts.len() > 1 {
+            if parts.len() > 1 {
                 eprintln!("[NR_EXT] INFO: 'all' specified in SEND_LOGS;defaulting to 'all'");
             }
             return (true, true, true, HashSet::new());
@@ -438,7 +457,8 @@ impl ExtensionConfig {
         let send_extension = parts.contains(&"extension");
         let bare_platform = parts.contains(&"platform");
 
-        let platform_event_tokens: HashSet<String> = parts.iter()
+        let platform_event_tokens: HashSet<String> = parts
+            .iter()
             .filter(|p| p.starts_with("platform.") && p.len() > "platform.".len())
             .map(|p| p.to_string())
             .collect();
@@ -452,13 +472,21 @@ impl ExtensionConfig {
             platform_event_tokens
         };
 
-        (send_function, send_extension, send_platform, platform_log_filter)
+        (
+            send_function,
+            send_extension,
+            send_platform,
+            platform_log_filter,
+        )
     }
 
     pub fn from_env() -> Self {
-        let send_function_logs_str = env::var("NEW_RELIC_EXTENSION_SEND_FUNCTION_LOGS").unwrap_or_default();
-        let send_extension_logs_str = env::var("NEW_RELIC_EXTENSION_SEND_EXTENSION_LOGS").unwrap_or_default();
-        let send_platform_logs_str = env::var("NEW_RELIC_EXTENSION_SEND_PLATFORM_LOGS").unwrap_or_default();
+        let send_function_logs_str =
+            env::var("NEW_RELIC_EXTENSION_SEND_FUNCTION_LOGS").unwrap_or_default();
+        let send_extension_logs_str =
+            env::var("NEW_RELIC_EXTENSION_SEND_EXTENSION_LOGS").unwrap_or_default();
+        let send_platform_logs_str =
+            env::var("NEW_RELIC_EXTENSION_SEND_PLATFORM_LOGS").unwrap_or_default();
         let send_logs_str = env::var("NEW_RELIC_EXTENSION_SEND_LOGS").unwrap_or_default();
 
         let mut config = Self::default();
@@ -470,10 +498,12 @@ impl ExtensionConfig {
             .unwrap_or(true);
 
         config.new_relic.license_key = clean_license_key(env::var("NEW_RELIC_LICENSE_KEY").ok());
-        config.new_relic.license_key_secret_id = env::var("NEW_RELIC_LICENSE_KEY_SECRET").unwrap_or_default();
-        config.new_relic.license_key_ssm_parameter_name = env::var("NEW_RELIC_LICENSE_KEY_SSM_PARAMETER_NAME").unwrap_or_default();
+        config.new_relic.license_key_secret_id =
+            env::var("NEW_RELIC_LICENSE_KEY_SECRET").unwrap_or_default();
+        config.new_relic.license_key_ssm_parameter_name =
+            env::var("NEW_RELIC_LICENSE_KEY_SSM_PARAMETER_NAME").unwrap_or_default();
         config.new_relic.lambda_handler = env::var("NEW_RELIC_LAMBDA_HANDLER").ok();
-        
+
         fn parse_bool(s: &str) -> bool {
             matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
         }
@@ -490,7 +520,8 @@ impl ExtensionConfig {
                 n.clamp(MIN_TRACE_ID_LOG_BUFFER_MAX, MAX_TRACE_ID_LOG_BUFFER_MAX)
             });
 
-        let add_version_detail_tags_str = env::var("NEW_RELIC_ADD_VERSION_DETAIL_TAGS").unwrap_or_default();
+        let add_version_detail_tags_str =
+            env::var("NEW_RELIC_ADD_VERSION_DETAIL_TAGS").unwrap_or_default();
         config.new_relic.add_version_detail_tags = parse_bool(&add_version_detail_tags_str);
 
         config.new_relic.layer_version = env::var("NEW_RELIC_LAYER_VERSION").ok();
@@ -507,18 +538,21 @@ impl ExtensionConfig {
             config.new_relic.apm_lambda_mode = true;
         }
 
-        let apm_blocking_handshake_str = env::var("NEW_RELIC_APM_BLOCKING_HANDSHAKE").unwrap_or_default();
+        let apm_blocking_handshake_str =
+            env::var("NEW_RELIC_APM_BLOCKING_HANDSHAKE").unwrap_or_default();
         config.new_relic.apm_blocking_handshake = parse_bool(&apm_blocking_handshake_str);
 
-        config.new_relic.apm_handshake_timeout_secs = env::var("NEW_RELIC_APM_HANDSHAKE_TIMEOUT_SECS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(5)
-            .max(1);
+        config.new_relic.apm_handshake_timeout_secs =
+            env::var("NEW_RELIC_APM_HANDSHAKE_TIMEOUT_SECS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(5)
+                .max(1);
 
         // Comma-separated telemetry types the customer wants dropped (APM mode).
-        config.new_relic.apm_disabled_telemetry =
-            parse_disabled_telemetry(&env::var("NEW_RELIC_APM_DISABLE_TELEMETRY").unwrap_or_default());
+        config.new_relic.apm_disabled_telemetry = parse_disabled_telemetry(
+            &env::var("NEW_RELIC_APM_DISABLE_TELEMETRY").unwrap_or_default(),
+        );
 
         config.new_relic.proxy_url = env::var("NEW_RELIC_LAMBDA_EXTENSION_PROXY")
             .ok()
@@ -540,17 +574,15 @@ impl ExtensionConfig {
             });
 
         // Opt-in, same pattern as data_collection_timeout.
-        config.new_relic.http_timeout = env::var("NEW_RELIC_HTTP_TIMEOUT")
-            .ok()
-            .map(|raw| {
-                parse_duration(&raw).unwrap_or_else(|| {
-                    warn!(
-                        "Invalid NEW_RELIC_HTTP_TIMEOUT value '{}', defaulting to 2400ms",
-                        raw
-                    );
-                    DEFAULT_HTTP_TIMEOUT
-                })
-            });
+        config.new_relic.http_timeout = env::var("NEW_RELIC_HTTP_TIMEOUT").ok().map(|raw| {
+            parse_duration(&raw).unwrap_or_else(|| {
+                warn!(
+                    "Invalid NEW_RELIC_HTTP_TIMEOUT value '{}', defaulting to 2400ms",
+                    raw
+                );
+                DEFAULT_HTTP_TIMEOUT
+            })
+        });
 
         if let Some(ref url) = config.new_relic.proxy_url {
             // Log proxy activation at startup (eprintln ensures visibility before tracing is initialized)
@@ -575,7 +607,8 @@ impl ExtensionConfig {
 
         // Parse NEW_RELIC_EXTENSION_SEND_LOGS (takes precedence over individual flags)
         if !send_logs_str.is_empty() {
-            let (function, extension, platform, platform_log_filter) = Self::parse_send_logs(&send_logs_str);
+            let (function, extension, platform, platform_log_filter) =
+                Self::parse_send_logs(&send_logs_str);
             config.extension.send_function_logs = function;
             config.extension.send_extension_logs = extension;
             config.extension.send_platform_logs = platform;
@@ -587,10 +620,12 @@ impl ExtensionConfig {
             config.extension.send_platform_logs = parse_bool(&send_platform_logs_str);
         }
 
-        let raw_log_level = env::var("NEW_RELIC_EXTENSION_LOG_LEVEL").unwrap_or_else(|_| "info".to_string());
+        let raw_log_level =
+            env::var("NEW_RELIC_EXTENSION_LOG_LEVEL").unwrap_or_else(|_| "info".to_string());
         config.extension.log_level = Self::validate_log_level(&raw_log_level);
 
-        let extension_logs_enabled_str = env::var("NEW_RELIC_EXTENSION_LOGS_ENABLED").unwrap_or_else(|_| "true".to_string());
+        let extension_logs_enabled_str =
+            env::var("NEW_RELIC_EXTENSION_LOGS_ENABLED").unwrap_or_else(|_| "true".to_string());
         config.extension.extension_logs_enabled = parse_bool(&extension_logs_enabled_str);
 
         // Parse NEW_RELIC_RUNTIME_DONE_GRACE_MS once at startup. Clamp to [0, 2000].
@@ -648,8 +683,6 @@ impl ExtensionConfig {
 
         config
     }
-
-
 }
 
 /// A custom log formatter that prepends `[NR_EXT]` and follows the desired format.
@@ -695,12 +728,16 @@ where
 }
 
 /// Identifies which New Relic datacenter a license key targets.
-/// EU keys start with "eu"; JP keys start with "jpx"; everything else is US.
+/// EU keys start with "eu"; JP keys start with "jpx";
+/// GovCloud us-fed-prod keys start with "usf";
+/// GovCloud us-mil-prod (IL4/MIL) keys start with "usm".
 #[derive(Debug, Clone, PartialEq)]
 pub enum Datacenter {
     Us,
     Eu,
     Jp,
+    Gov,
+    UsMil,
 }
 
 impl Datacenter {
@@ -709,6 +746,10 @@ impl Datacenter {
             Self::Eu
         } else if key.starts_with("jpx") {
             Self::Jp
+        } else if key.starts_with("usf") {
+            Self::Gov
+        } else if key.starts_with("usm") {
+            Self::UsMil
         } else {
             Self::Us
         }
@@ -719,6 +760,8 @@ impl Datacenter {
             Self::Us => "collector.newrelic.com",
             Self::Eu => "collector.eu01.nr-data.net",
             Self::Jp => "collector.jp.nr-data.net",
+            Self::Gov => "collector.usf.nr-data.net",
+            Self::UsMil => "collector.usm.nr-data.net",
         }
     }
 
@@ -727,6 +770,8 @@ impl Datacenter {
             Self::Us => "https://metric-api.newrelic.com/metric/v1",
             Self::Eu => "https://metric-api.eu.newrelic.com/metric/v1",
             Self::Jp => "https://metric-api.jp.newrelic.com/metric/v1",
+            Self::Gov => "https://metric-api.usf.nr-data.net/metric/v1",
+            Self::UsMil => "https://metric-api.usm.nr-data.net/metric/v1",
         }
     }
 
@@ -735,6 +780,8 @@ impl Datacenter {
             Self::Us => "https://cloud-collector.newrelic.com/aws/lambda/v1",
             Self::Eu => "https://cloud-collector.eu01.nr-data.net/aws/lambda/v1",
             Self::Jp => "https://cloud-collector.jp.nr-data.net/aws/lambda/v1",
+            Self::Gov => "https://cloud-collector.usf.nr-data.net/aws/lambda/v1",
+            Self::UsMil => "https://cloud-collector.usm.nr-data.net/aws/lambda/v1",
         }
     }
 
@@ -743,8 +790,31 @@ impl Datacenter {
             Self::Us => "https://log-api.newrelic.com/log/v1",
             Self::Eu => "https://log-api.eu.newrelic.com/log/v1",
             Self::Jp => "https://log-api.jp.newrelic.com/log/v1",
+            Self::Gov => "https://log-api.usf.nr-data.net/log/v1",
+            Self::UsMil => "https://log-api.usm.nr-data.net/log/v1",
         }
     }
+}
+
+/// Returns the AWS ARN partition for the given region.
+/// Returns "aws-us-gov" for GovCloud regions, "aws" for everything else.
+pub fn arn_partition(region: &str) -> &'static str {
+    if region.starts_with("us-gov-") {
+        "aws-us-gov"
+    } else {
+        "aws"
+    }
+}
+
+/// Builds a Lambda function ARN with the correct partition for the region.
+pub fn lambda_function_arn(region: &str, account_id: &str, function_name: &str) -> String {
+    format!(
+        "arn:{}:lambda:{}:{}:function:{}",
+        arn_partition(region),
+        region,
+        account_id,
+        function_name
+    )
 }
 
 /// Applies datacenter-specific endpoints to `config` based on the license key.
@@ -752,22 +822,21 @@ impl Datacenter {
 pub fn apply_datacenter_endpoints(license_key: &str, config: &mut NewRelicConfig) {
     let dc = Datacenter::from_license_key(license_key);
 
-    config.apm_host = env::var("NEW_RELIC_HOST")
-        .unwrap_or_else(|_| dc.apm_host().to_string());
+    config.apm_host = env::var("NEW_RELIC_HOST").unwrap_or_else(|_| dc.apm_host().to_string());
 
-    config.metric_endpoint = env::var("NEW_RELIC_METRIC_ENDPOINT")
-        .unwrap_or_else(|_| dc.metric_endpoint().to_string());
+    config.metric_endpoint =
+        env::var("NEW_RELIC_METRIC_ENDPOINT").unwrap_or_else(|_| dc.metric_endpoint().to_string());
 
     config.telemetry_endpoint = env::var("NEW_RELIC_TELEMETRY_ENDPOINT")
         .unwrap_or_else(|_| dc.telemetry_endpoint().to_string());
 
-    config.log_endpoint = env::var("NEW_RELIC_LOG_ENDPOINT")
-        .unwrap_or_else(|_| dc.log_endpoint().to_string());
+    config.log_endpoint =
+        env::var("NEW_RELIC_LOG_ENDPOINT").unwrap_or_else(|_| dc.log_endpoint().to_string());
 }
 
 /// Parse NR_TAGS environment variable into key-value pairs
 /// Format: "key1:value1;key2:value2" (delimiter can be customized via NR_ENV_DELIMITER)
-/// 
+///
 /// # Example
 /// ```
 /// std::env::set_var("NR_TAGS", "env:prod;team:backend");
@@ -958,10 +1027,15 @@ pub fn init_config() -> &'static ExtensionConfig {
                 .finish();
 
             if let Err(e) = tracing::subscriber::set_global_default(subscriber) {
-                eprintln!("[NR_EXT] WARN: could not install the log subscriber (logging disabled): {e}");
+                eprintln!(
+                    "[NR_EXT] WARN: could not install the log subscriber (logging disabled): {e}"
+                );
             }
 
-            debug!("New Relic Lambda Extension v{} started", env!("CARGO_PKG_VERSION"));
+            debug!(
+                "New Relic Lambda Extension v{} started",
+                env!("CARGO_PKG_VERSION")
+            );
 
             GLOBAL_CONFIG = Some(config);
         });

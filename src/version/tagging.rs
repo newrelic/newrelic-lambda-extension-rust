@@ -7,8 +7,8 @@
 //! Tags are applied asynchronously in the background to avoid blocking cold start.
 
 use aws_sdk_lambda::error::ProvideErrorMetadata;
-use tracing::{debug, warn};
 use std::collections::HashMap;
+use tracing::{debug, warn};
 
 /// Tags the Lambda function with New Relic version information
 ///
@@ -32,7 +32,6 @@ pub async fn tag_lambda_function_with_versions(
     if let Some(agent_ver) = agent_version {
         tags.insert("newrelic.agent.version".to_string(), agent_ver);
     }
-
 
     if let Some(layer_ver) = layer_version {
         tags.insert("newrelic.layer.version".to_string(), layer_ver);
@@ -80,7 +79,16 @@ async fn apply_tags_to_function(
         Err(e) => {
             // Only the AWS error code and message — not the raw SdkError Debug dump.
             let code = e.code().unwrap_or("").to_string();
-            warn!("TagResource API call failed: {} ({}, {})", e, if code.is_empty() { "no error code" } else { &code }, e.message().unwrap_or("no message"));
+            warn!(
+                "TagResource API call failed: {} ({}, {})",
+                e,
+                if code.is_empty() {
+                    "no error code"
+                } else {
+                    &code
+                },
+                e.message().unwrap_or("no message")
+            );
 
             if code.contains("AccessDenied") || code.contains("Unauthorized") {
                 warn!("Access denied - check IAM permissions");
@@ -113,7 +121,13 @@ pub fn tag_lambda_function_background(
         // This ensures layer tagging works when user has configured AWS permissions
         if final_layer_version.is_none() && add_version_detail_tags {
             debug!("Layer version not detected from env vars, attempting AWS API fallback...");
-            match crate::version::detect_layer_version_async(layer_version_from_config, add_version_detail_tags, function_name).await {
+            match crate::version::detect_layer_version_async(
+                layer_version_from_config,
+                add_version_detail_tags,
+                function_name,
+            )
+            .await
+            {
                 Some(layer_ver) => {
                     debug!("Layer version detected via AWS API fallback: {}", layer_ver);
                     final_layer_version = Some(layer_ver);

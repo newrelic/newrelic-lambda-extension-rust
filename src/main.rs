@@ -6,33 +6,33 @@
 #![deny(clippy::unwrap_used)]
 #![deny(missing_debug_implementations)]
 
-mod config;
-mod telemetry;
-mod logs;
-mod platform;
-mod newrelic;
-mod context;
 mod agent;
-mod credentials;
-mod trace;
-mod version;
 mod apm;
-mod runtime;
-mod request;
-mod event_loop;
-mod event_loop_lmi;
+mod config;
+mod context;
+mod credentials;
 mod error_synthesis;
 #[cfg(test)]
-mod log_hygiene_tests;
-#[cfg(test)]
-mod no_panic_tests;
-mod sync_util;
+mod error_synthesis_tests;
+mod event_loop;
+mod event_loop_lmi;
 #[cfg(test)]
 mod log_hygiene_local_tests;
 #[cfg(test)]
-mod error_synthesis_tests;
+mod log_hygiene_tests;
+mod logs;
+mod newrelic;
+#[cfg(test)]
+mod no_panic_tests;
+mod platform;
+mod request;
+mod runtime;
 #[cfg(test)]
 mod startup_tests;
+mod sync_util;
+mod telemetry;
+mod trace;
+mod version;
 
 #[cfg(debug_assertions)]
 mod test_telemetry;
@@ -43,22 +43,19 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::mpsc;
 use once_cell::sync::Lazy;
+use tokio::sync::mpsc;
 
-use tracing::{debug, error, info, warn};
 use reqwest::Client;
+use tracing::{debug, error, info, warn};
 
 use crate::{
     context::InvocationContext,
-    telemetry::listener::start_listener_for_config,
-    newrelic::client::NewRelicClient,
     credentials::get_new_relic_license_key,
+    event_loop::{cleanup_old_failed_payloads, run_infinite_event_loop, ExtensionComponents},
+    newrelic::client::NewRelicClient,
     request::ProcessorFactory,
-    event_loop::{
-        run_infinite_event_loop, ExtensionComponents,
-        cleanup_old_failed_payloads,
-    },
+    telemetry::listener::start_listener_for_config,
 };
 
 const EXTENSION_NAME: &str = env!("CARGO_PKG_NAME");
@@ -141,9 +138,7 @@ async fn main() -> std::io::Result<()> {
         eprintln!("[NR_EXT] ERROR Panic location: {}", location);
     }));
 
-    let extension_handle = tokio::spawn(async move {
-        run_extension().await
-    });
+    let extension_handle = tokio::spawn(async move { run_extension().await });
 
     match extension_handle.await {
         Ok(extension_result) => match extension_result {
@@ -156,7 +151,9 @@ async fn main() -> std::io::Result<()> {
                     "[NR_EXT] ERROR Extension failed but continuing gracefully: {}",
                     e
                 );
-                eprintln!("[NR_EXT] WARN Lambda function will continue without New Relic monitoring");
+                eprintln!(
+                    "[NR_EXT] WARN Lambda function will continue without New Relic monitoring"
+                );
                 stay_alive_until_shutdown().await;
                 return Ok(());
             }
@@ -199,10 +196,7 @@ async fn run_noop_extension() -> Result<(), Box<dyn std::error::Error + Send + S
                 );
             }
             Ok(runtime::LambdaRuntimeEvent::Shutdown { shutdown_reason }) => {
-                debug!(
-                    "No-op mode: Extension shutting down: {}",
-                    shutdown_reason
-                );
+                debug!("No-op mode: Extension shutting down: {}", shutdown_reason);
                 break;
             }
             Err(e) => {
@@ -326,8 +320,8 @@ async fn perform_one_time_initialization(
             trace_id: None,
         }));
         let noop_log_processor = noop_processor_factory.create_log_processor(dummy_context.clone());
-        let _noop_platform_processor =
-            noop_processor_factory.create_platform_processor(dummy_context, noop_log_processor.clone());
+        let _noop_platform_processor = noop_processor_factory
+            .create_platform_processor(dummy_context, noop_log_processor.clone());
 
         return Ok(ExtensionComponents {
             client,
@@ -365,25 +359,22 @@ async fn perform_one_time_initialization(
     let config = Arc::new(updated_config);
 
     info!("License key validated and extension registered - proceeding with full initialization");
-    
+
     // Construct registration fallback ARN once from registration response
     // This ARN is used for all telemetry before the first INVOKE event provides the actual invoked_function_arn
     // Also used as fallback when invoked_function_arn is not available
     let registration_fallback_arn = if let Some(ref account_id) = registration.account_id {
-        let arn = format!(
-            "arn:aws:lambda:{}:{}:function:{}",
-            std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string()),
-            account_id,
-            registration.function_name
-        );
+        let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
+        let arn =
+            crate::config::lambda_function_arn(&region, account_id, &registration.function_name);
         info!("Registration fallback ARN constructed: {}", arn);
-        
+
         // Initialize global invocation context with fallback ARN
         if let Ok(mut global_context) = CURRENT_INVOCATION_CONTEXT.write() {
             global_context.invoked_function_arn = arn.clone();
             debug!("Initialized global context with registration fallback ARN");
         }
-        
+
         Some(arn)
     } else {
         // On LMI, INVOKE never fires so the ARN would never be populated from an INVOKE event.
@@ -430,8 +421,6 @@ async fn perform_one_time_initialization(
         );
     }
 
-   
-
     let mut updated_config = (*config).clone();
     updated_config.aws.update_from_registration(
         registration.function_name,
@@ -440,10 +429,10 @@ async fn perform_one_time_initialization(
     );
     let config = Arc::new(updated_config);
 
-    let (agent_telemetry_rx_result, newrelic_client) = tokio::join!(
-        initialize_agent_telemetry_ipc_channel(),
-        async { Arc::new(NewRelicClient::new(&config)) },
-    );
+    let (agent_telemetry_rx_result, newrelic_client) =
+        tokio::join!(initialize_agent_telemetry_ipc_channel(), async {
+            Arc::new(NewRelicClient::new(&config))
+        },);
 
     debug!("Extension components initialized (license key pre-validated)");
 
@@ -451,11 +440,8 @@ async fn perform_one_time_initialization(
 
     cleanup_old_failed_payloads();
 
-
     // Build APM client once — stored in ExtensionComponents for reconnects on every invoke
-    let apm_client = newrelic::client::build_outbound_client(
-        config.new_relic.proxy_url.as_deref(),
-    );
+    let apm_client = newrelic::client::build_outbound_client(config.new_relic.proxy_url.as_deref());
     if config.new_relic.proxy_url.is_some() {
         info!("Proxy configured for APM client");
     }
@@ -467,143 +453,166 @@ async fn perform_one_time_initialization(
     // ExtensionConfig in scope (telemetry listener) can honor the customer's exclusions.
     apm::collector::set_disabled_telemetry(config.new_relic.apm_disabled_telemetry.clone());
 
-    let (apm_app, processor_factory, temp_log_processor, telemetry_listener_address) =
-        if config.new_relic.apm_lambda_mode {
-            // Reuse the global APM_APP Arc so the telemetry listener (which reads crate::APM_APP)
-            // and the event loop both observe the same RwLock. Previously these were two separate
-            // Arc instances — the listener's fast-path always saw None.
-            let apm_app = Arc::clone(&*APM_APP);
+    let (apm_app, processor_factory, temp_log_processor, telemetry_listener_address) = if config
+        .new_relic
+        .apm_lambda_mode
+    {
+        // Reuse the global APM_APP Arc so the telemetry listener (which reads crate::APM_APP)
+        // and the event loop both observe the same RwLock. Previously these were two separate
+        // Arc instances — the listener's fast-path always saw None.
+        let apm_app = Arc::clone(&*APM_APP);
 
-            let license_key = config
-                .new_relic
-                .license_key
-                .clone()
-                .ok_or_else(|| "License key must be available for APM mode".to_string())?;
+        let license_key = config
+            .new_relic
+            .license_key
+            .clone()
+            .ok_or_else(|| "License key must be available for APM mode".to_string())?;
 
-            let handshake_timeout = config.new_relic.apm_handshake_timeout_secs;
+        let handshake_timeout = config.new_relic.apm_handshake_timeout_secs;
 
-            let apm_host = config.new_relic.apm_host.clone();
-            let metric_endpoint = config.new_relic.metric_endpoint.clone();
-            let function_name = std::env::var("NEW_RELIC_APP_NAME")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| config.aws.function_name.clone());
-            let lambda_function_name = config.aws.function_name.clone();
-            let function_version = config.aws.function_version.clone().unwrap_or_else(|| "$LATEST".to_string());
-            let account_id = config.aws.account_id.clone();
-            let region = config.aws.region.clone();
+        let apm_host = config.new_relic.apm_host.clone();
+        let metric_endpoint = config.new_relic.metric_endpoint.clone();
+        let function_name = std::env::var("NEW_RELIC_APP_NAME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| config.aws.function_name.clone());
+        let lambda_function_name = config.aws.function_name.clone();
+        let function_version = config
+            .aws
+            .function_version
+            .clone()
+            .unwrap_or_else(|| "$LATEST".to_string());
+        let account_id = config.aws.account_id.clone();
+        let region = config.aws.region.clone();
 
-            // Background path: handshake starts immediately during INIT, runs in parallel with
-            // the first function invocation. If NEW_RELIC_APM_BLOCKING_HANDSHAKE=true, the
-            // event loop will delay calling /next after runtimeDone until run_id + entity_guid
-            // are obtained — sandbox stays warm throughout, no freeze risk.
-            if config.new_relic.apm_blocking_handshake {
-                debug!(
+        // Background path: handshake starts immediately during INIT, runs in parallel with
+        // the first function invocation. If NEW_RELIC_APM_BLOCKING_HANDSHAKE=true, the
+        // event loop will delay calling /next after runtimeDone until run_id + entity_guid
+        // are obtained — sandbox stays warm throughout, no freeze risk.
+        if config.new_relic.apm_blocking_handshake {
+            debug!(
                     "APM Lambda mode enabled - BLOCKING_HANDSHAKE active: will wait after runtimeDone for handshake to complete (timeout: {}s)",
                     handshake_timeout
                 );
-            } else {
-                debug!("APM Lambda mode enabled - background connection strategy (timeout: {}s)", handshake_timeout);
-            }
+        } else {
+            debug!(
+                "APM Lambda mode enabled - background connection strategy (timeout: {}s)",
+                handshake_timeout
+            );
+        }
 
-            // Set the flag BEFORE spawning so the first-invoke reconnect guard in the event loop
-            // sees it and does not launch a duplicate concurrent handshake.
-            // send_replace() always writes the value regardless of receiver count.
-            // send() silently fails (returns Err) when no receivers exist, so borrow() would
-            // still return false and the guard would fire a duplicate spawn.
-            reconnect_in_flight.send_replace(true);
-            let flag_clone = reconnect_in_flight.clone();
-            let apm_app_clone = Arc::clone(&apm_app);
-            let apm_client_clone = apm_client.clone();
-            // DeploymentContext is Copy — capture it before the move closure so we don't
-            // move/borrow `config` (still used after the spawn).
-            let deployment = config.deployment;
-            tokio::spawn(async move {
-                debug!("Background APM connection started...");
-                match apm::ApmApp::new(
-                    license_key,
-                    apm_host,
-                    metric_endpoint,
-                    apm_client_clone,
-                    function_name,
-                    lambda_function_name,
-                    function_version,
-                    account_id,
-                    region,
-                    handshake_timeout,
-                    deployment,
-                )
-                .await
-                {
-                    Ok(app) => {
-                        info!(
-                            "APM app initialized successfully - Entity GUID: {}",
-                            app.get_entity_guid()
-                        );
-                        let mut global_apm = apm_app_clone.write().await;
-                        *global_apm = Some(app);
-                        info!("APM connection complete - ready for agent payloads");
-                    }
-                    Err(e) => {
-                        // A permanent auth failure already logged an error and latched APM
-                        // off inside ApmApp::new — don't promise a retry that won't happen.
-                        if !crate::apm::connection::is_handshake_fatal() {
-                            warn!("APM handshake failed at startup: {} - will retry on each invoke until connected", e);
-                        }
+        // Set the flag BEFORE spawning so the first-invoke reconnect guard in the event loop
+        // sees it and does not launch a duplicate concurrent handshake.
+        // send_replace() always writes the value regardless of receiver count.
+        // send() silently fails (returns Err) when no receivers exist, so borrow() would
+        // still return false and the guard would fire a duplicate spawn.
+        reconnect_in_flight.send_replace(true);
+        let flag_clone = reconnect_in_flight.clone();
+        let apm_app_clone = Arc::clone(&apm_app);
+        let apm_client_clone = apm_client.clone();
+        // DeploymentContext is Copy — capture it before the move closure so we don't
+        // move/borrow `config` (still used after the spawn).
+        let deployment = config.deployment;
+        tokio::spawn(async move {
+            debug!("Background APM connection started...");
+            match apm::ApmApp::new(
+                license_key,
+                apm_host,
+                metric_endpoint,
+                apm_client_clone,
+                function_name,
+                lambda_function_name,
+                function_version,
+                account_id,
+                region,
+                handshake_timeout,
+                deployment,
+            )
+            .await
+            {
+                Ok(app) => {
+                    info!(
+                        "APM app initialized successfully - Entity GUID: {}",
+                        app.get_entity_guid()
+                    );
+                    let mut global_apm = apm_app_clone.write().await;
+                    *global_apm = Some(app);
+                    info!("APM connection complete - ready for agent payloads");
+                }
+                Err(e) => {
+                    // A permanent auth failure already logged an error and latched APM
+                    // off inside ApmApp::new — don't promise a retry that won't happen.
+                    if !crate::apm::connection::is_handshake_fatal() {
+                        warn!("APM handshake failed at startup: {} - will retry on each invoke until connected", e);
                     }
                 }
-                // Clear the flag whether the handshake succeeded or failed — the event loop
-                // reconnect guard will retry on the next invoke if needed.
-                flag_clone.send_replace(false);
-            });
-
-            let processor_factory = Arc::new(ProcessorFactory::new(
-                Arc::clone(&newrelic_client),
-                Arc::clone(&config),
-                Arc::clone(&apm_app),
-            ));
-
-            // Create a Mutex-wrapped context for processors (they expect Arc<Mutex<...>>)
-            let temp_context = Arc::new(Mutex::new(InvocationContext::default()));
-            let temp_log_processor = processor_factory.create_log_processor(temp_context.clone());
-            let temp_platform_processor = processor_factory.create_platform_processor(temp_context, temp_log_processor.clone());
-
-            // Set fallback ARN from registration for emergency shutdown before first INVOKE (if available)
-            if let Some(ref arn) = registration_fallback_arn {
-                temp_log_processor.set_fallback_arn(arn);
             }
+            // Clear the flag whether the handshake succeeded or failed — the event loop
+            // reconnect guard will retry on the next invoke if needed.
+            flag_clone.send_replace(false);
+        });
 
-            let telemetry_listener_address =
-                start_listener_for_config(&config, temp_log_processor.clone(), temp_platform_processor).await;
+        let processor_factory = Arc::new(ProcessorFactory::new(
+            Arc::clone(&newrelic_client),
+            Arc::clone(&config),
+            Arc::clone(&apm_app),
+        ));
 
-            (apm_app, processor_factory, temp_log_processor, telemetry_listener_address)
-        } else {
-            debug!("APM Lambda mode disabled - using sequential initialization");
+        // Create a Mutex-wrapped context for processors (they expect Arc<Mutex<...>>)
+        let temp_context = Arc::new(Mutex::new(InvocationContext::default()));
+        let temp_log_processor = processor_factory.create_log_processor(temp_context.clone());
+        let temp_platform_processor =
+            processor_factory.create_platform_processor(temp_context, temp_log_processor.clone());
 
-            // Sequential path: simple flow with no async overhead
-            let apm_app = Arc::new(tokio::sync::RwLock::new(None));
+        // Set fallback ARN from registration for emergency shutdown before first INVOKE (if available)
+        if let Some(ref arn) = registration_fallback_arn {
+            temp_log_processor.set_fallback_arn(arn);
+        }
 
-            let processor_factory = Arc::new(ProcessorFactory::new(
-                Arc::clone(&newrelic_client),
-                Arc::clone(&config),
-                Arc::clone(&apm_app),
-            ));
+        let telemetry_listener_address =
+            start_listener_for_config(&config, temp_log_processor.clone(), temp_platform_processor)
+                .await;
 
-            // Create a Mutex-wrapped context for processors (they expect Arc<Mutex<...>>)
-            let temp_context = Arc::new(Mutex::new(InvocationContext::default()));
-            let temp_log_processor = processor_factory.create_log_processor(temp_context.clone());
-            let temp_platform_processor = processor_factory.create_platform_processor(temp_context, temp_log_processor.clone());
+        (
+            apm_app,
+            processor_factory,
+            temp_log_processor,
+            telemetry_listener_address,
+        )
+    } else {
+        debug!("APM Lambda mode disabled - using sequential initialization");
 
-            // Set fallback ARN from registration for emergency shutdown before first INVOKE (if available)
-            if let Some(ref arn) = registration_fallback_arn {
-                temp_log_processor.set_fallback_arn(arn);
-            }
+        // Sequential path: simple flow with no async overhead
+        let apm_app = Arc::new(tokio::sync::RwLock::new(None));
 
-            let telemetry_listener_address =
-                start_listener_for_config(&config, temp_log_processor.clone(), temp_platform_processor).await;
+        let processor_factory = Arc::new(ProcessorFactory::new(
+            Arc::clone(&newrelic_client),
+            Arc::clone(&config),
+            Arc::clone(&apm_app),
+        ));
 
-            (apm_app, processor_factory, temp_log_processor, telemetry_listener_address)
-        };
+        // Create a Mutex-wrapped context for processors (they expect Arc<Mutex<...>>)
+        let temp_context = Arc::new(Mutex::new(InvocationContext::default()));
+        let temp_log_processor = processor_factory.create_log_processor(temp_context.clone());
+        let temp_platform_processor =
+            processor_factory.create_platform_processor(temp_context, temp_log_processor.clone());
+
+        // Set fallback ARN from registration for emergency shutdown before first INVOKE (if available)
+        if let Some(ref arn) = registration_fallback_arn {
+            temp_log_processor.set_fallback_arn(arn);
+        }
+
+        let telemetry_listener_address =
+            start_listener_for_config(&config, temp_log_processor.clone(), temp_platform_processor)
+                .await;
+
+        (
+            apm_app,
+            processor_factory,
+            temp_log_processor,
+            telemetry_listener_address,
+        )
+    };
 
     // Standing (client, config, log processor) handle for code that runs independently
     // of the event loop — the standard-mode telemetry listener's platform.report
@@ -670,7 +679,8 @@ async fn handle_no_license_key(
         trace_id: None,
     }));
     let noop_log_processor = noop_processor_factory.create_log_processor(dummy_context.clone());
-    let _noop_platform_processor = noop_processor_factory.create_platform_processor(dummy_context, noop_log_processor.clone());
+    let _noop_platform_processor =
+        noop_processor_factory.create_platform_processor(dummy_context, noop_log_processor.clone());
 
     Ok(ExtensionComponents {
         client,
@@ -686,7 +696,6 @@ async fn handle_no_license_key(
         deployment: config.deployment,
     })
 }
-
 
 async fn resolve_license_key_with_aws_fallback(
     config: &Arc<config::ExtensionConfig>,
@@ -722,7 +731,8 @@ async fn resolve_license_key_with_aws_fallback(
 /// so every fallback path (no-op mode, panic recovery) must reuse it instead of registering again.
 static REGISTRATION: std::sync::OnceLock<(Arc<Client>, String)> = std::sync::OnceLock::new();
 
-async fn registered_client() -> Result<(Arc<Client>, String), Box<dyn std::error::Error + Send + Sync>> {
+async fn registered_client(
+) -> Result<(Arc<Client>, String), Box<dyn std::error::Error + Send + Sync>> {
     if let Some((client, id)) = REGISTRATION.get() {
         return Ok((Arc::clone(client), id.clone()));
     }
@@ -739,26 +749,23 @@ async fn stay_alive_until_shutdown() {
     }
 }
 
-async fn initialize_lambda_runtime_client_and_register(
-) -> Result<
-    (
-        Arc<Client>,
-        String,
-        runtime::ExtensionRegistrationResponse,
-    ),
+async fn initialize_lambda_runtime_client_and_register() -> Result<
+    (Arc<Client>, String, runtime::ExtensionRegistrationResponse),
     Box<dyn std::error::Error + Send + Sync>,
 > {
     // Only connect_timeout for TCP setup, NO timeout() for HTTP requests
     // This allows /next to block indefinitely waiting for INVOKE/SHUTDOWN events
     // .no_proxy() disables system proxy env var auto-detection (HTTP_PROXY, HTTPS_PROXY)
     // This client only talks to localhost Lambda Extensions API — must never go through a proxy
-    let lambda_runtime_client = Arc::new(Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(10))
-        .tcp_keepalive(Duration::from_secs(60))
-        .pool_idle_timeout(Duration::from_secs(300))  // Keep connections alive 5 min
-        .pool_max_idle_per_host(10)
-        .build()?);
+    let lambda_runtime_client = Arc::new(
+        Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(60))
+            .pool_idle_timeout(Duration::from_secs(300)) // Keep connections alive 5 min
+            .pool_max_idle_per_host(10)
+            .build()?,
+    );
 
     // Detect deployment context once and dispatch the matching registration
     // schema. Standard Lambda subscribes to INVOKE+SHUTDOWN; Lambda Managed
@@ -767,12 +774,8 @@ async fn initialize_lambda_runtime_client_and_register(
     let deployment = config::deployment::detect();
     let schema = runtime::schema_for(deployment);
 
-    let (registration, extension_id) = runtime::register_extension(
-        &lambda_runtime_client,
-        EXTENSION_NAME,
-        schema,
-    )
-    .await?;
+    let (registration, extension_id) =
+        runtime::register_extension(&lambda_runtime_client, EXTENSION_NAME, schema).await?;
     let _ = REGISTRATION.set((Arc::clone(&lambda_runtime_client), extension_id.clone()));
     Ok((lambda_runtime_client, extension_id, registration))
 }

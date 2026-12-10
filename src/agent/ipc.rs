@@ -25,7 +25,7 @@ pub async fn init_telemetry_channel() -> Result<mpsc::Receiver<Vec<u8>>> {
     let path = Path::new(TELEMETRY_NAMED_PIPE_PATH);
 
     match fs::remove_file(path) {
-        Ok(_) => {},
+        Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => (),
         Err(e) => return Err(e),
     }
@@ -33,13 +33,18 @@ pub async fn init_telemetry_channel() -> Result<mpsc::Receiver<Vec<u8>>> {
     let mode = stat::Mode::from_bits_truncate(0o666);
     unistd::mkfifo(path, mode)
         .map_err(|e| Error::new(ErrorKind::Other, format!("Failed to create FIFO: {}", e)))?;
-    debug!("Created new telemetry pipe at {}", TELEMETRY_NAMED_PIPE_PATH);
-
+    debug!(
+        "Created new telemetry pipe at {}",
+        TELEMETRY_NAMED_PIPE_PATH
+    );
 
     let mut tries = 0;
     while !path.exists() {
         if tries >= TELEMETRY_NAMED_PIPE_RETRIES {
-            return Err(Error::new(ErrorKind::TimedOut, "Failed to confirm pipe creation"));
+            return Err(Error::new(
+                ErrorKind::TimedOut,
+                "Failed to confirm pipe creation",
+            ));
         }
         tries += 1;
         tokio::time::sleep(TELEMETRY_NAMED_PIPE_RETRY_DELAY).await;
@@ -51,23 +56,27 @@ pub async fn init_telemetry_channel() -> Result<mpsc::Receiver<Vec<u8>>> {
         debug!("Starting telemetry pipe listener loop.");
         let mut consecutive_errors = 0;
         let mut bytes_received_count = 0;
-        
+
         loop {
             let bytes_result = poll_for_telemetry().await;
 
             match bytes_result {
                 Ok(bytes) => {
                     consecutive_errors = 0;
-                    
+
                     if bytes.is_empty() {
                         continue;
                     }
-                    
+
                     bytes_received_count += 1;
                     if bytes_received_count % 10 == 1 {
-                        trace!("Received {} bytes from telemetry pipe (count: {})", bytes.len(), bytes_received_count);
+                        trace!(
+                            "Received {} bytes from telemetry pipe (count: {})",
+                            bytes.len(),
+                            bytes_received_count
+                        );
                     }
-                    
+
                     if tx.send(bytes).await.is_err() {
                         warn!("Telemetry channel closed by receiver. Shutting down listener.");
                         break;
@@ -76,7 +85,10 @@ pub async fn init_telemetry_channel() -> Result<mpsc::Receiver<Vec<u8>>> {
                 Err(e) => {
                     consecutive_errors += 1;
                     if consecutive_errors % 5 == 1 {
-                        warn!("Error polling for telemetry: {} (count: {}). Retrying in 1s.", e, consecutive_errors);
+                        warn!(
+                            "Error polling for telemetry: {} (count: {}). Retrying in 1s.",
+                            e, consecutive_errors
+                        );
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
@@ -97,7 +109,5 @@ async fn poll_for_telemetry() -> Result<Vec<u8>> {
         Ok(buffer)
     })
     .await
-    .unwrap_or_else(|join_error| {
-        Err(Error::new(ErrorKind::Other, join_error.to_string()))
-    })
+    .unwrap_or_else(|join_error| Err(Error::new(ErrorKind::Other, join_error.to_string())))
 }

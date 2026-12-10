@@ -6,17 +6,29 @@ use serial_test::serial;
 
 #[test]
 fn labels_include_islmi_true_on_lmi() {
-    let labels = get_labels("arn:aws:lambda:us-east-1:123456789012:function:test", "python", DeploymentContext::Lmi);
+    let labels = get_labels(
+        "arn:aws:lambda:us-east-1:123456789012:function:test",
+        "python",
+        DeploymentContext::Lmi,
+    );
     assert!(
-        labels.iter().any(|l| l.label_type == "isLMI" && l.label_value == "true"),
+        labels
+            .iter()
+            .any(|l| l.label_type == "isLMI" && l.label_value == "true"),
         "expected an isLMI:true label on LMI, got {labels:?}"
     );
 }
 
 #[test]
 fn labels_omit_islmi_on_normal_serverless() {
-    let deployment = DeploymentContext::Normal { mode: TelemetryMode::Serverless };
-    let labels = get_labels("arn:aws:lambda:us-east-1:123456789012:function:test", "python", deployment);
+    let deployment = DeploymentContext::Normal {
+        mode: TelemetryMode::Serverless,
+    };
+    let labels = get_labels(
+        "arn:aws:lambda:us-east-1:123456789012:function:test",
+        "python",
+        deployment,
+    );
     assert!(
         !labels.iter().any(|l| l.label_type == "isLMI"),
         "isLMI label must be absent on Normal Lambda, got {labels:?}"
@@ -25,8 +37,14 @@ fn labels_omit_islmi_on_normal_serverless() {
 
 #[test]
 fn labels_omit_islmi_on_normal_apm() {
-    let deployment = DeploymentContext::Normal { mode: TelemetryMode::Apm };
-    let labels = get_labels("arn:aws:lambda:us-east-1:123456789012:function:test", "python", deployment);
+    let deployment = DeploymentContext::Normal {
+        mode: TelemetryMode::Apm,
+    };
+    let labels = get_labels(
+        "arn:aws:lambda:us-east-1:123456789012:function:test",
+        "python",
+        deployment,
+    );
     assert!(
         !labels.iter().any(|l| l.label_type == "isLMI"),
         "isLMI label must be absent on Normal Lambda regardless of telemetry mode, got {labels:?}"
@@ -39,13 +57,24 @@ fn labels_on_lmi_have_exactly_one_more_than_normal() {
     // (aws.arn, isLambdaFunction, newrelic.extension.version, ...) still
     // goes out on LMI, plus exactly one new label.
     let arn = "arn:aws:lambda:us-east-1:123456789012:function:test";
-    let normal = get_labels(arn, "python", DeploymentContext::Normal { mode: TelemetryMode::Apm });
+    let normal = get_labels(
+        arn,
+        "python",
+        DeploymentContext::Normal {
+            mode: TelemetryMode::Apm,
+        },
+    );
     let lmi = get_labels(arn, "python", DeploymentContext::Lmi);
 
-    assert_eq!(lmi.len(), normal.len() + 1, "LMI: {lmi:?}, Normal: {normal:?}");
+    assert_eq!(
+        lmi.len(),
+        normal.len() + 1,
+        "LMI: {lmi:?}, Normal: {normal:?}"
+    );
     for label in &normal {
         assert!(
-            lmi.iter().any(|l| l.label_type == label.label_type && l.label_value == label.label_value),
+            lmi.iter()
+                .any(|l| l.label_type == label.label_type && l.label_value == label.label_value),
             "LMI labels are missing a label Normal Lambda sends: {} = {}",
             label.label_type,
             label.label_value
@@ -61,12 +90,16 @@ fn labels_on_lmi_include_new_relic_labels_alongside_islmi() {
     let labels = get_labels(arn, "python", DeploymentContext::Lmi);
 
     assert!(
-        labels.iter().any(|l| l.label_type == "isLMI" && l.label_value == "true"),
+        labels
+            .iter()
+            .any(|l| l.label_type == "isLMI" && l.label_value == "true"),
         "expected isLMI:true under LMI, got {labels:?}"
     );
     for (key, value) in crate::config::get_new_relic_labels() {
         assert!(
-            labels.iter().any(|l| &l.label_type == key && &l.label_value == value),
+            labels
+                .iter()
+                .any(|l| &l.label_type == key && &l.label_value == value),
             "expected NEW_RELIC_LABELS entry {key}={value} to survive under LMI, got {labels:?}"
         );
     }
@@ -75,8 +108,7 @@ fn labels_on_lmi_include_new_relic_labels_alongside_islmi() {
 #[test]
 fn permanent_auth_error_detected_through_context_chain() {
     // Mirrors how try_connect wraps the error: `.context("PreConnect failed")`.
-    let err = anyhow::Error::new(PermanentAuthError { status: 401 })
-        .context("PreConnect failed");
+    let err = anyhow::Error::new(PermanentAuthError { status: 401 }).context("PreConnect failed");
     assert_eq!(is_permanent_auth_error(&err), Some(401));
 }
 
@@ -147,7 +179,9 @@ fn compress_inline_roundtrips_via_gzip_decoder() {
 
     let mut decoder = flate2::read::GzDecoder::new(&compressed[..]);
     let mut decompressed = Vec::new();
-    decoder.read_to_end(&mut decompressed).expect("decompression should succeed");
+    decoder
+        .read_to_end(&mut decompressed)
+        .expect("decompression should succeed");
 
     assert_eq!(decompressed, original);
 }
@@ -162,7 +196,10 @@ fn compress_inline_shrinks_repetitive_data() {
 #[test]
 fn compress_inline_handles_empty_input() {
     let compressed = compress_inline(&[]).expect("compression of empty input should succeed");
-    assert!(!compressed.is_empty(), "gzip stream still has header/footer bytes");
+    assert!(
+        !compressed.is_empty(),
+        "gzip stream still has header/footer bytes"
+    );
 }
 
 // ── get_labels: lambda.runtime.version branch ────────────────────────────────
@@ -175,7 +212,13 @@ fn labels_include_runtime_version_when_execution_env_provides_detail() {
     let prev = std::env::var("AWS_EXECUTION_ENV").ok();
     std::env::set_var("AWS_EXECUTION_ENV", "AWS_Lambda_python3.11");
 
-    let labels = get_labels("arn:aws:lambda:us-east-1:123:function:fn", "python", DeploymentContext::Normal { mode: TelemetryMode::Apm });
+    let labels = get_labels(
+        "arn:aws:lambda:us-east-1:123:function:fn",
+        "python",
+        DeploymentContext::Normal {
+            mode: TelemetryMode::Apm,
+        },
+    );
 
     match prev {
         Some(v) => std::env::set_var("AWS_EXECUTION_ENV", v),
@@ -183,7 +226,9 @@ fn labels_include_runtime_version_when_execution_env_provides_detail() {
     }
 
     assert!(
-        labels.iter().any(|l| l.label_type == "lambda.runtime.version" && l.label_value == "python3.11"),
+        labels
+            .iter()
+            .any(|l| l.label_type == "lambda.runtime.version" && l.label_value == "python3.11"),
         "expected lambda.runtime.version=python3.11, got {labels:?}"
     );
 }
@@ -194,7 +239,13 @@ fn labels_omit_runtime_version_when_execution_env_is_absent() {
     let prev = std::env::var("AWS_EXECUTION_ENV").ok();
     std::env::remove_var("AWS_EXECUTION_ENV");
 
-    let labels = get_labels("arn:aws:lambda:us-east-1:123:function:fn", "unknown", DeploymentContext::Normal { mode: TelemetryMode::Apm });
+    let labels = get_labels(
+        "arn:aws:lambda:us-east-1:123:function:fn",
+        "unknown",
+        DeploymentContext::Normal {
+            mode: TelemetryMode::Apm,
+        },
+    );
 
     match prev {
         Some(v) => std::env::set_var("AWS_EXECUTION_ENV", v),
@@ -202,7 +253,9 @@ fn labels_omit_runtime_version_when_execution_env_is_absent() {
     }
 
     assert!(
-        !labels.iter().any(|l| l.label_type == "lambda.runtime.version"),
+        !labels
+            .iter()
+            .any(|l| l.label_type == "lambda.runtime.version"),
         "lambda.runtime.version must be absent when runtime is 'unknown', got {labels:?}"
     );
 }
@@ -215,7 +268,9 @@ fn labels_omit_runtime_version_when_execution_env_is_absent() {
 // handling is fully exercisable here without touching production code.
 
 fn normal_apm() -> DeploymentContext {
-    DeploymentContext::Normal { mode: TelemetryMode::Apm }
+    DeploymentContext::Normal {
+        mode: TelemetryMode::Apm,
+    }
 }
 
 #[tokio::test]
@@ -223,10 +278,13 @@ fn normal_apm() -> DeploymentContext {
 async fn preconnect_connection_refused_records_failure_reason() {
     reset_connect_stats();
     let client = crate::newrelic::tls_fallback::test_client();
-    let err = preconnect(&client, "test-key", "127.0.0.1:1", 5).await.unwrap_err();
+    let err = preconnect(&client, "test-key", "127.0.0.1:1", 5)
+        .await
+        .unwrap_err();
 
     assert!(is_permanent_auth_error(&err).is_none());
-    let reason = last_failure_reason().expect("failure reason must be recorded on connection error");
+    let reason =
+        last_failure_reason().expect("failure reason must be recorded on connection error");
     assert!(
         reason.contains("connection error") || reason.contains("PreConnect"),
         "unexpected reason: {reason}"
@@ -239,12 +297,26 @@ async fn connect_connection_refused_records_failure_reason() {
     reset_connect_stats();
     let client = crate::newrelic::tls_fallback::test_client();
     let err = connect(
-        &client, "test-key", "127.0.0.1:1",
-        "fn", "arn:test", "123", "us-east-1", "1", "python", "1.0.0", 5, None, normal_apm(),
-    ).await.unwrap_err();
+        &client,
+        "test-key",
+        "127.0.0.1:1",
+        "fn",
+        "arn:test",
+        "123",
+        "us-east-1",
+        "1",
+        "python",
+        "1.0.0",
+        5,
+        None,
+        normal_apm(),
+    )
+    .await
+    .unwrap_err();
 
     assert!(is_permanent_auth_error(&err).is_none());
-    let reason = last_failure_reason().expect("failure reason must be recorded on connection error");
+    let reason =
+        last_failure_reason().expect("failure reason must be recorded on connection error");
     assert!(
         reason.contains("connection error") || reason.contains("Connect"),
         "unexpected reason: {reason}"
@@ -264,10 +336,21 @@ async fn connect_with_lmi_metadata_covers_some_branch() {
         instance_max_memory: Some(2_147_483_648),
     };
     let result = connect(
-        &client, "test-key", "127.0.0.1:1",
-        "fn", "arn:test", "123", "us-east-1", "1", "python", "1.0.0", 5,
-        Some(meta), normal_apm(),
-    ).await;
+        &client,
+        "test-key",
+        "127.0.0.1:1",
+        "fn",
+        "arn:test",
+        "123",
+        "us-east-1",
+        "1",
+        "python",
+        "1.0.0",
+        5,
+        Some(meta),
+        normal_apm(),
+    )
+    .await;
     assert!(result.is_err());
 }
 
@@ -316,16 +399,24 @@ async fn connect_timeout_covers_is_timeout_branch() {
     });
     let client = crate::newrelic::tls_fallback::test_client();
     let result = connect(
-        &client, "test-key", &format!("127.0.0.1:{port}"),
-        "fn", "arn:test", "123", "us-east-1", "1", "python", "1.0.0", 1,
-        None, normal_apm(),
-    ).await;
+        &client,
+        "test-key",
+        &format!("127.0.0.1:{port}"),
+        "fn",
+        "arn:test",
+        "123",
+        "us-east-1",
+        "1",
+        "python",
+        "1.0.0",
+        1,
+        None,
+        normal_apm(),
+    )
+    .await;
     assert!(result.is_err());
     let reason = last_failure_reason().expect("failure reason must be recorded");
-    assert!(
-        reason.starts_with("Connect"),
-        "unexpected reason: {reason}"
-    );
+    assert!(reason.starts_with("Connect"), "unexpected reason: {reason}");
 }
 
 #[tokio::test]
@@ -336,14 +427,22 @@ async fn decode_json_error_does_not_leak_license_key_in_url() {
         .respond_with(ResponseTemplate::new(200).set_body_string("<html>not json</html>"))
         .mount(&server)
         .await;
-    let url = format!("{}/agent_listener/invoke_raw_method?method=connect&license_key=SECRETKEY123", server.uri());
+    let url = format!(
+        "{}/agent_listener/invoke_raw_method?method=connect&license_key=SECRETKEY123",
+        server.uri()
+    );
     let response = reqwest::Client::new().post(&url).send().await.unwrap();
 
-    let err = decode_json::<PreconnectResponse>(response).await.unwrap_err();
+    let err = decode_json::<PreconnectResponse>(response)
+        .await
+        .unwrap_err();
 
     let msg = format!("{err:#}");
     assert!(!msg.contains("SECRETKEY123"), "license key leaked: {msg}");
-    assert!(msg.contains("error decoding response body"), "unexpected error: {msg}");
+    assert!(
+        msg.contains("error decoding response body"),
+        "unexpected error: {msg}"
+    );
 }
 
 #[test]

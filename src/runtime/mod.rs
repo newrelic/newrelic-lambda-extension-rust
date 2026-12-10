@@ -8,8 +8,8 @@
 //! schemas). Telemetry subscription and event polling stay in this file.
 
 pub mod registration;
-pub mod telemetry_schema;
 mod retry;
+pub mod telemetry_schema;
 
 // Re-export the call-site API. The trait and concrete schemas stay scoped to
 // `registration::` — callers should reach into the submodule explicitly when
@@ -17,9 +17,9 @@ mod retry;
 pub use registration::{register_extension, schema_for, ExtensionRegistrationResponse};
 pub use telemetry_schema::{TelemetrySchema, TelemetrySubscriptionError};
 
-use std::{env, time::Duration};
 use reqwest::Client;
 use serde::Deserialize;
+use std::{env, time::Duration};
 use tracing::{debug, error, info, warn};
 
 /// Header used by registration, telemetry subscription, and event polling.
@@ -40,11 +40,11 @@ pub const TELEMETRY_API_VERSION: &str = "2022-07-01";
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ShutdownReason {
-    Spindown,  // Normal shutdown
-    Timeout,   // Lambda timeout
-    Failure,   // Lambda failure/fault
+    Spindown, // Normal shutdown
+    Timeout,  // Lambda timeout
+    Failure,  // Lambda failure/fault
     #[serde(other)]
-    Unknown,   // Any other reason
+    Unknown, // Any other reason
 }
 
 impl ShutdownReason {
@@ -89,12 +89,19 @@ pub enum LambdaRuntimeEvent {
 
 /// Subscribes the listener to the Telemetry API. A failure switches to degraded mode instead of failing init;
 /// `None` means no listener was started, so there is nothing to subscribe.
-pub(crate) async fn subscribe_or_degrade(client: &Client, ext_id: &str, listener: Option<std::net::SocketAddr>) {
+pub(crate) async fn subscribe_or_degrade(
+    client: &Client,
+    ext_id: &str,
+    listener: Option<std::net::SocketAddr>,
+) {
     let Some(addr) = listener else {
         return;
     };
     match subscribe_to_telemetry(client, ext_id, addr.port()).await {
-        Ok(schema) => debug!("Telemetry API subscription active using schema={}", schema.name()),
+        Ok(schema) => debug!(
+            "Telemetry API subscription active using schema={}",
+            schema.name()
+        ),
         Err(e) => crate::request::degrade_telemetry_api(format!("could not subscribe ({e})")),
     }
 }
@@ -196,8 +203,8 @@ async fn subscribe_once(
     port: u16,
     schema: TelemetrySchema,
 ) -> Result<(), TelemetrySubscriptionError> {
-    let runtime_api =
-        env::var("AWS_LAMBDA_RUNTIME_API").map_err(|_| TelemetrySubscriptionError::MissingRuntimeApi)?;
+    let runtime_api = env::var("AWS_LAMBDA_RUNTIME_API")
+        .map_err(|_| TelemetrySubscriptionError::MissingRuntimeApi)?;
 
     // The URL path version is the fixed Telemetry API endpoint version — never
     // the event schema. The schema is carried only in the body `schemaVersion`.
@@ -257,8 +264,8 @@ pub async fn fetch_next_event(
     client: &Client,
     ext_id: &str,
 ) -> Result<LambdaRuntimeEvent, Box<dyn std::error::Error + Send + Sync>> {
-    let runtime_api = env::var("AWS_LAMBDA_RUNTIME_API")
-        .map_err(|_| "AWS_LAMBDA_RUNTIME_API not set")?;
+    let runtime_api =
+        env::var("AWS_LAMBDA_RUNTIME_API").map_err(|_| "AWS_LAMBDA_RUNTIME_API not set")?;
 
     let url = format!("http://{}/2020-01-01/extension/event/next", runtime_api);
 
@@ -266,7 +273,11 @@ pub async fn fetch_next_event(
     let mut retry_count = 0;
 
     loop {
-        debug!("About to call /next API (attempt {}/{})", retry_count + 1, MAX_RETRIES);
+        debug!(
+            "About to call /next API (attempt {}/{})",
+            retry_count + 1,
+            MAX_RETRIES
+        );
         let call_start = std::time::Instant::now();
 
         let response = client
@@ -283,8 +294,14 @@ pub async fn fetch_next_event(
 
                 if !resp.status().is_success() {
                     let status = resp.status();
-                    let body = resp.text().await.unwrap_or_else(|_| "Failed to read response body".to_string());
-                    error!("/next request failed with status: {}, body: {}", status, body);
+                    let body = resp
+                        .text()
+                        .await
+                        .unwrap_or_else(|_| "Failed to read response body".to_string());
+                    error!(
+                        "/next request failed with status: {}, body: {}",
+                        status, body
+                    );
                     return Err(format!("Next event request failed with status: {}", status).into());
                 }
 
@@ -294,20 +311,38 @@ pub async fn fetch_next_event(
                     LambdaRuntimeEvent::Invoke { .. } => "INVOKE",
                     LambdaRuntimeEvent::Shutdown { .. } => "SHUTDOWN",
                 };
-                debug!("/next event parsed successfully: eventType={}", event_type_str);
+                debug!(
+                    "/next event parsed successfully: eventType={}",
+                    event_type_str
+                );
                 return Ok(event);
-            },
+            }
             Err(e) => {
                 let e = e.without_url();
-                error!("/next call failed after {:?}: {}", call_duration, crate::newrelic::client::error_chain(&e));
+                error!(
+                    "/next call failed after {:?}: {}",
+                    call_duration,
+                    crate::newrelic::client::error_chain(&e)
+                );
                 retry_count += 1;
 
                 if e.is_timeout() {
-                    warn!("Event polling timeout (attempt {}/{})", retry_count, MAX_RETRIES);
+                    warn!(
+                        "Event polling timeout (attempt {}/{})",
+                        retry_count, MAX_RETRIES
+                    );
                 } else if e.is_connect() {
-                    warn!("Event polling connection error (attempt {}/{})", retry_count, MAX_RETRIES);
+                    warn!(
+                        "Event polling connection error (attempt {}/{})",
+                        retry_count, MAX_RETRIES
+                    );
                 } else {
-                    warn!("Event polling error (attempt {}/{}): {}", retry_count, MAX_RETRIES, crate::newrelic::client::error_chain(&e));
+                    warn!(
+                        "Event polling error (attempt {}/{}): {}",
+                        retry_count,
+                        MAX_RETRIES,
+                        crate::newrelic::client::error_chain(&e)
+                    );
                 }
 
                 if retry_count >= MAX_RETRIES {

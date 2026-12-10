@@ -67,7 +67,11 @@ async fn mock_server(codes: Vec<u16>) -> String {
                 429 => "Too Many Requests",
                 _ => "Service Unavailable",
             };
-            let extra = if code == 429 { "Retry-After: 30\r\n" } else { "" };
+            let extra = if code == 429 {
+                "Retry-After: 30\r\n"
+            } else {
+                ""
+            };
             let body = "x";
             let resp = format!(
                 "HTTP/1.1 {code} {reason}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -289,11 +293,18 @@ async fn transient_429_on_retry_rebuffers_with_next_retry_at() {
     retry_buffered_metric_api(&client, "lk").await;
 
     // Item must be re-buffered (retry_count=1 < MAX_RETRY_ATTEMPTS).
-    assert_eq!(get_metric_api_buffer_count(), 1, "429 must re-buffer the item");
+    assert_eq!(
+        get_metric_api_buffer_count(),
+        1,
+        "429 must re-buffer the item"
+    );
     if let Ok(buf) = FAILED_METRIC_API_BUFFER.lock() {
         let item = &buf[0];
         assert_eq!(item.retry_count, 1);
-        assert!(item.next_retry_at.is_some(), "Retry-After: 30 must set next_retry_at");
+        assert!(
+            item.next_retry_at.is_some(),
+            "Retry-After: 30 must set next_retry_at"
+        );
     }
     clear();
 }

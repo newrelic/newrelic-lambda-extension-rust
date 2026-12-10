@@ -81,7 +81,10 @@ fn dispatcher_lmi_picks_managed() {
 #[test]
 fn registration_error_display_is_actionable() {
     let cases = [
-        (RegistrationError::MissingRuntimeApi, "AWS_LAMBDA_RUNTIME_API"),
+        (
+            RegistrationError::MissingRuntimeApi,
+            "AWS_LAMBDA_RUNTIME_API",
+        ),
         (
             RegistrationError::MissingExtensionId,
             "Lambda-Extension-Identifier",
@@ -124,10 +127,7 @@ fn payload_serializes_events_array_correctly() {
     );
 
     let managed_payload = serde_json::json!({ "events": ManagedSchema.events() });
-    assert_eq!(
-        managed_payload.to_string(),
-        r#"{"events":["SHUTDOWN"]}"#
-    );
+    assert_eq!(managed_payload.to_string(), r#"{"events":["SHUTDOWN"]}"#);
 }
 
 // ---------------------------------------------------------------------------
@@ -175,7 +175,10 @@ async fn registration_error_from_reqwest_drops_the_request_url() {
         .expect_err("closed port must fail");
     let converted = RegistrationError::from(err);
     let shown = format!("{converted} {converted:?}");
-    assert!(!shown.contains("SECRETKEY123") && !shown.contains("/2020-01-01"), "URL leaked: {shown}");
+    assert!(
+        !shown.contains("SECRETKEY123") && !shown.contains("/2020-01-01"),
+        "URL leaked: {shown}"
+    );
     assert!(matches!(converted, RegistrationError::Transport(_)));
 }
 
@@ -242,9 +245,10 @@ async fn registration_returns_typed_error_on_4xx() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/2020-01-01/extension/register"))
-        .respond_with(ResponseTemplate::new(400).set_body_string(
-            "Invalid event INVOKE for Lambda Managed Instances",
-        ))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_string("Invalid event INVOKE for Lambda Managed Instances"),
+        )
         .mount(&server)
         .await;
 
@@ -378,7 +382,8 @@ async fn registration_does_not_retry_on_4xx() {
     Mock::given(method("POST"))
         .and(path("/2020-01-01/extension/register"))
         .respond_with(
-            ResponseTemplate::new(400).set_body_string("Invalid event INVOKE for Managed Instances"),
+            ResponseTemplate::new(400)
+                .set_body_string("Invalid event INVOKE for Managed Instances"),
         )
         .expect(1)
         .mount(&server)

@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use serial_test::serial;
 use std::env;
 use std::time::Duration;
-use serial_test::serial;
 
 // Test helper to clean up environment before and after tests
 fn with_clean_env<F>(test: F)
@@ -85,21 +85,21 @@ where
         "NEW_RELIC_TELEMETRY_ENDPOINT",
         "NEW_RELIC_LOG_ENDPOINT",
     ];
-    
+
     // Save original values
     let original_values: Vec<(String, Option<String>)> = env_vars
         .iter()
         .map(|&var| (var.to_string(), env::var(var).ok()))
         .collect();
-    
+
     // Clean environment
     for var in &env_vars {
         env::remove_var(var);
     }
-    
+
     // Run test
     test();
-    
+
     // Restore environment
     for (var, value) in original_values {
         if let Some(val) = value {
@@ -115,9 +115,9 @@ where
 fn test_parse_nr_tags_with_default_delimiter() {
     with_clean_env(|| {
         env::set_var("NR_TAGS", "env:prod;team:backend;region:us-east-1");
-        
+
         let tags = parse_nr_tags();
-        
+
         assert_eq!(tags.len(), 3);
         assert!(tags.contains(&("env".to_string(), "prod".to_string())));
         assert!(tags.contains(&("team".to_string(), "backend".to_string())));
@@ -131,9 +131,9 @@ fn test_parse_nr_tags_with_custom_delimiter() {
     with_clean_env(|| {
         env::set_var("NR_TAGS", "env:prod|team:backend");
         env::set_var("NR_ENV_DELIMITER", "|");
-        
+
         let tags = parse_nr_tags();
-        
+
         assert_eq!(tags.len(), 2);
         assert!(tags.contains(&("env".to_string(), "prod".to_string())));
         assert!(tags.contains(&("team".to_string(), "backend".to_string())));
@@ -145,9 +145,9 @@ fn test_parse_nr_tags_with_custom_delimiter() {
 fn test_parse_nr_tags_with_whitespace() {
     with_clean_env(|| {
         env::set_var("NR_TAGS", " env : prod ; team : backend ");
-        
+
         let tags = parse_nr_tags();
-        
+
         assert_eq!(tags.len(), 2);
         assert!(tags.contains(&("env".to_string(), "prod".to_string())));
         assert!(tags.contains(&("team".to_string(), "backend".to_string())));
@@ -160,9 +160,9 @@ fn test_parse_nr_tags_invalid_format() {
     with_clean_env(|| {
         // Test invalid formats - should be skipped
         env::set_var("NR_TAGS", "invalid;env:prod;also-invalid;team:backend");
-        
+
         let tags = parse_nr_tags();
-        
+
         assert_eq!(tags.len(), 2);
         assert!(tags.contains(&("env".to_string(), "prod".to_string())));
         assert!(tags.contains(&("team".to_string(), "backend".to_string())));
@@ -175,9 +175,9 @@ fn test_parse_nr_tags_empty_values() {
     with_clean_env(|| {
         // Test empty keys/values - should be skipped
         env::set_var("NR_TAGS", ":value;key:;env:prod");
-        
+
         let tags = parse_nr_tags();
-        
+
         assert_eq!(tags.len(), 1);
         assert!(tags.contains(&("env".to_string(), "prod".to_string())));
     });
@@ -292,7 +292,10 @@ fn test_parse_new_relic_labels_middle_empty_pair_is_malformed() {
 
         let labels = parse_new_relic_labels();
 
-        assert!(labels.is_empty(), "a malformed string must hard-fail to an empty list");
+        assert!(
+            labels.is_empty(),
+            "a malformed string must hard-fail to an empty list"
+        );
     });
 }
 
@@ -314,7 +317,10 @@ fn test_parse_new_relic_labels_malformed_missing_colon_hard_fails_whole_list() {
 #[serial]
 fn test_parse_new_relic_labels_malformed_multiple_colons_hard_fails_whole_list() {
     with_clean_env(|| {
-        env::set_var("NEW_RELIC_LABELS", "valid:value;invalid:has:colons;another:good");
+        env::set_var(
+            "NEW_RELIC_LABELS",
+            "valid:value;invalid:has:colons;another:good",
+        );
 
         let labels = parse_new_relic_labels();
 
@@ -435,7 +441,10 @@ fn test_parse_new_relic_labels_independent_of_nr_tags() {
         env::set_var("NR_TAGS", "env:prod");
         env::set_var("NEW_RELIC_LABELS", "invalid");
 
-        assert_eq!(parse_nr_tags(), vec![("env".to_string(), "prod".to_string())]);
+        assert_eq!(
+            parse_nr_tags(),
+            vec![("env".to_string(), "prod".to_string())]
+        );
         assert!(parse_new_relic_labels().is_empty());
     });
 }
@@ -447,7 +456,7 @@ fn test_parse_new_relic_labels_independent_of_nr_tags() {
 #[test]
 fn test_extension_config_default() {
     let config = ExtensionConfig::default();
-    
+
     assert!(config.new_relic.extension_enabled);
     assert_eq!(config.new_relic.license_key, None);
     assert_eq!(config.aws.runtime_api, "127.0.0.1:9001");
@@ -459,13 +468,16 @@ fn test_extension_config_default() {
 #[test]
 fn test_new_relic_config_default() {
     let config = NewRelicConfig::default();
-    
+
     assert!(config.extension_enabled);
     assert_eq!(config.license_key, None);
     assert_eq!(config.license_key_secret_id, "");
     assert_eq!(config.license_key_ssm_parameter_name, "");
     assert_eq!(config.lambda_handler, None);
-    assert_eq!(config.telemetry_endpoint, "https://cloud-collector.newrelic.com/aws/lambda/v1");
+    assert_eq!(
+        config.telemetry_endpoint,
+        "https://cloud-collector.newrelic.com/aws/lambda/v1"
+    );
     assert_eq!(config.log_endpoint, "https://log-api.newrelic.com/log/v1");
     assert_eq!(config.harvest_interval, Duration::from_secs(2));
     assert!(!config.collect_trace_id);
@@ -473,7 +485,10 @@ fn test_new_relic_config_default() {
     assert_eq!(config.layer_version, None);
     assert!(!config.apm_lambda_mode);
     assert_eq!(config.apm_host, "collector.newrelic.com");
-    assert_eq!(config.metric_endpoint, "https://metric-api.newrelic.com/metric/v1");
+    assert_eq!(
+        config.metric_endpoint,
+        "https://metric-api.newrelic.com/metric/v1"
+    );
     assert_eq!(config.proxy_url, None);
     assert_eq!(config.data_collection_timeout, None);
     assert_eq!(config.http_timeout, None);
@@ -482,7 +497,7 @@ fn test_new_relic_config_default() {
 #[test]
 fn test_aws_config_default() {
     let config = AwsConfig::default();
-    
+
     assert_eq!(config.runtime_api, "127.0.0.1:9001");
     assert_eq!(config.function_name, "unknown");
     assert_eq!(config.function_version, None);
@@ -493,7 +508,7 @@ fn test_aws_config_default() {
 #[test]
 fn test_extension_settings_default() {
     let settings = ExtensionSettings::default();
-    
+
     assert!(!settings.send_function_logs);
     assert!(!settings.send_extension_logs);
     assert!(!settings.send_platform_logs);
@@ -549,7 +564,10 @@ fn test_ignore_and_expected_errors_env_vars_populate_config() {
         env::set_var("NEW_RELIC_EXTENSION_EXPECTED_ERRORS", "LambdaPlatformFault");
         let config = ExtensionConfig::from_env();
         assert!(config.extension.ignore_errors.contains("lambdatimeout"));
-        assert!(config.extension.expected_errors.contains("lambdaplatformfault"));
+        assert!(config
+            .extension
+            .expected_errors
+            .contains("lambdaplatformfault"));
     });
 }
 
@@ -591,9 +609,9 @@ fn test_configuration_from_extension_config() {
     ext_config.new_relic.license_key = Some("test_key_123".to_string());
     ext_config.new_relic.license_key_secret_id = "secret_id_456".to_string();
     ext_config.new_relic.license_key_ssm_parameter_name = "ssm_param_789".to_string();
-    
+
     let config = Configuration::from(&ext_config);
-    
+
     assert_eq!(config.license_key, "test_key_123");
     assert_eq!(config.license_key_secret_id, "secret_id_456");
     assert_eq!(config.license_key_ssm_parameter_name, "ssm_param_789");
@@ -602,9 +620,9 @@ fn test_configuration_from_extension_config() {
 #[test]
 fn test_configuration_from_extension_config_no_license_key() {
     let ext_config = ExtensionConfig::default();
-    
+
     let config = Configuration::from(&ext_config);
-    
+
     assert_eq!(config.license_key, "");
     assert_eq!(config.license_key_secret_id, "");
     assert_eq!(config.license_key_ssm_parameter_name, "");
@@ -621,19 +639,19 @@ fn test_parse_bool_true_values() {
         env::set_var("NEW_RELIC_COLLECT_TRACE_ID", "true");
         let config = ExtensionConfig::from_env();
         assert!(config.new_relic.collect_trace_id);
-        
+
         env::set_var("NEW_RELIC_COLLECT_TRACE_ID", "1");
         let config = ExtensionConfig::from_env();
         assert!(config.new_relic.collect_trace_id);
-        
+
         env::set_var("NEW_RELIC_COLLECT_TRACE_ID", "yes");
         let config = ExtensionConfig::from_env();
         assert!(config.new_relic.collect_trace_id);
-        
+
         env::set_var("NEW_RELIC_COLLECT_TRACE_ID", "on");
         let config = ExtensionConfig::from_env();
         assert!(config.new_relic.collect_trace_id);
-        
+
         env::set_var("NEW_RELIC_COLLECT_TRACE_ID", "TRUE");
         let config = ExtensionConfig::from_env();
         assert!(config.new_relic.collect_trace_id);
@@ -647,15 +665,15 @@ fn test_parse_bool_false_values() {
         env::set_var("NEW_RELIC_COLLECT_TRACE_ID", "false");
         let config = ExtensionConfig::from_env();
         assert!(!config.new_relic.collect_trace_id);
-        
+
         env::set_var("NEW_RELIC_COLLECT_TRACE_ID", "0");
         let config = ExtensionConfig::from_env();
         assert!(!config.new_relic.collect_trace_id);
-        
+
         env::set_var("NEW_RELIC_COLLECT_TRACE_ID", "no");
         let config = ExtensionConfig::from_env();
         assert!(!config.new_relic.collect_trace_id);
-        
+
         env::set_var("NEW_RELIC_COLLECT_TRACE_ID", "");
         let config = ExtensionConfig::from_env();
         assert!(!config.new_relic.collect_trace_id);
@@ -731,19 +749,28 @@ fn test_parse_disabled_telemetry_unit() {
 #[serial]
 fn test_validate_log_level_valid_levels() {
     let valid_levels = vec!["trace", "debug", "info", "warn", "error", "all"];
-    
+
     for level in valid_levels {
         with_full_clean_env(|| {
             env::set_var("NEW_RELIC_EXTENSION_LOG_LEVEL", level);
             let config = ExtensionConfig::from_env();
-            assert_eq!(config.extension.log_level, level, "Failed for level: {}", level);
+            assert_eq!(
+                config.extension.log_level, level,
+                "Failed for level: {}",
+                level
+            );
         });
-        
+
         // Test uppercase in separate clean environment
         with_full_clean_env(|| {
             env::set_var("NEW_RELIC_EXTENSION_LOG_LEVEL", level.to_uppercase());
             let config = ExtensionConfig::from_env();
-            assert_eq!(config.extension.log_level, level, "Failed for uppercase level: {}", level.to_uppercase());
+            assert_eq!(
+                config.extension.log_level,
+                level,
+                "Failed for uppercase level: {}",
+                level.to_uppercase()
+            );
         });
     }
 }
@@ -755,11 +782,11 @@ fn test_validate_log_level_invalid_defaults_to_info() {
         env::set_var("NEW_RELIC_EXTENSION_LOG_LEVEL", "invalid");
         let config = ExtensionConfig::from_env();
         assert_eq!(config.extension.log_level, "info");
-        
+
         env::set_var("NEW_RELIC_EXTENSION_LOG_LEVEL", "verbose");
         let config = ExtensionConfig::from_env();
         assert_eq!(config.extension.log_level, "info");
-        
+
         env::set_var("NEW_RELIC_EXTENSION_LOG_LEVEL", "123");
         let config = ExtensionConfig::from_env();
         assert_eq!(config.extension.log_level, "info");
@@ -776,7 +803,7 @@ fn test_parse_send_logs_all_option() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_EXTENSION_SEND_LOGS", "all");
         let config = ExtensionConfig::from_env();
-        
+
         assert!(config.extension.send_function_logs);
         assert!(config.extension.send_extension_logs);
         assert!(config.extension.send_platform_logs);
@@ -789,7 +816,7 @@ fn test_parse_send_logs_comma_separated() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_EXTENSION_SEND_LOGS", "function,platform");
         let config = ExtensionConfig::from_env();
-        
+
         assert!(config.extension.send_function_logs);
         assert!(!config.extension.send_extension_logs);
         assert!(config.extension.send_platform_logs);
@@ -802,7 +829,7 @@ fn test_parse_send_logs_single_value() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_EXTENSION_SEND_LOGS", "extension");
         let config = ExtensionConfig::from_env();
-        
+
         assert!(!config.extension.send_function_logs);
         assert!(config.extension.send_extension_logs);
         assert!(!config.extension.send_platform_logs);
@@ -815,7 +842,7 @@ fn test_parse_send_logs_empty_string() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_EXTENSION_SEND_LOGS", "");
         let config = ExtensionConfig::from_env();
-        
+
         assert!(!config.extension.send_function_logs);
         assert!(!config.extension.send_extension_logs);
         assert!(!config.extension.send_platform_logs);
@@ -828,7 +855,7 @@ fn test_parse_send_logs_with_spaces() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_EXTENSION_SEND_LOGS", " function , platform ");
         let config = ExtensionConfig::from_env();
-        
+
         assert!(config.extension.send_function_logs);
         assert!(!config.extension.send_extension_logs);
         assert!(config.extension.send_platform_logs);
@@ -842,9 +869,9 @@ fn test_parse_send_logs_individual_flags_backward_compatibility() {
         // When SEND_LOGS is not set, should fall back to individual flags
         env::set_var("NEW_RELIC_EXTENSION_SEND_FUNCTION_LOGS", "true");
         env::set_var("NEW_RELIC_EXTENSION_SEND_PLATFORM_LOGS", "1");
-        
+
         let config = ExtensionConfig::from_env();
-        
+
         assert!(config.extension.send_function_logs);
         assert!(!config.extension.send_extension_logs);
         assert!(config.extension.send_platform_logs);
@@ -859,9 +886,9 @@ fn test_parse_send_logs_precedence_over_individual_flags() {
         env::set_var("NEW_RELIC_EXTENSION_SEND_LOGS", "extension");
         env::set_var("NEW_RELIC_EXTENSION_SEND_FUNCTION_LOGS", "true");
         env::set_var("NEW_RELIC_EXTENSION_SEND_PLATFORM_LOGS", "true");
-        
+
         let config = ExtensionConfig::from_env();
-        
+
         assert!(!config.extension.send_function_logs);
         assert!(config.extension.send_extension_logs);
         assert!(!config.extension.send_platform_logs);
@@ -877,13 +904,13 @@ fn test_parse_send_logs_precedence_over_individual_flags() {
 fn test_construct_function_arn_valid() {
     with_full_clean_env(|| {
         env::set_var("AWS_REGION", "us-west-2");
-        
+
         let mut aws_config = AwsConfig::default();
         aws_config.function_name = "my-test-function".to_string();
         aws_config.account_id = Some("123456789012".to_string());
-        
+
         let arn = aws_config.construct_function_arn();
-        
+
         assert_eq!(
             arn,
             Some("arn:aws:lambda:us-west-2:123456789012:function:my-test-function".to_string())
@@ -896,9 +923,9 @@ fn test_construct_function_arn_empty_function_name() {
     let mut aws_config = AwsConfig::default();
     aws_config.function_name = "".to_string();
     aws_config.account_id = Some("123456789012".to_string());
-    
+
     let arn = aws_config.construct_function_arn();
-    
+
     assert_eq!(arn, None);
 }
 
@@ -907,9 +934,9 @@ fn test_construct_function_arn_missing_account_id() {
     let mut aws_config = AwsConfig::default();
     aws_config.function_name = "my-test-function".to_string();
     aws_config.account_id = None;
-    
+
     let arn = aws_config.construct_function_arn();
-    
+
     assert_eq!(arn, None);
 }
 
@@ -918,9 +945,9 @@ fn test_construct_function_arn_empty_account_id() {
     let mut aws_config = AwsConfig::default();
     aws_config.function_name = "my-test-function".to_string();
     aws_config.account_id = Some("".to_string());
-    
+
     let arn = aws_config.construct_function_arn();
-    
+
     assert_eq!(arn, None);
 }
 
@@ -930,13 +957,13 @@ fn test_construct_function_arn_uses_aws_default_region() {
     with_full_clean_env(|| {
         env::remove_var("AWS_REGION");
         env::set_var("AWS_DEFAULT_REGION", "eu-west-1");
-        
+
         let mut aws_config = AwsConfig::default();
         aws_config.function_name = "my-function".to_string();
         aws_config.account_id = Some("987654321098".to_string());
-        
+
         let arn = aws_config.construct_function_arn();
-        
+
         assert_eq!(
             arn,
             Some("arn:aws:lambda:eu-west-1:987654321098:function:my-function".to_string())
@@ -951,9 +978,9 @@ fn test_construct_function_arn_defaults_to_us_east_1() {
         let mut aws_config = AwsConfig::default();
         aws_config.function_name = "my-function".to_string();
         aws_config.account_id = Some("111222333444".to_string());
-        
+
         let arn = aws_config.construct_function_arn();
-        
+
         assert_eq!(
             arn,
             Some("arn:aws:lambda:us-east-1:111222333444:function:my-function".to_string())
@@ -962,10 +989,93 @@ fn test_construct_function_arn_defaults_to_us_east_1() {
 }
 
 #[test]
+fn test_arn_partition() {
+    assert_eq!(arn_partition("us-gov-west-1"), "aws-us-gov");
+    assert_eq!(arn_partition("us-gov-east-1"), "aws-us-gov");
+    assert_eq!(arn_partition("us-east-1"), "aws");
+    assert_eq!(arn_partition("eu-west-1"), "aws");
+    assert_eq!(arn_partition(""), "aws");
+}
+
+#[test]
+fn test_lambda_function_arn() {
+    assert_eq!(
+        lambda_function_arn("us-east-1", "123456789012", "my-fn"),
+        "arn:aws:lambda:us-east-1:123456789012:function:my-fn"
+    );
+    assert_eq!(
+        lambda_function_arn("us-gov-west-1", "123456789012", "my-fn"),
+        "arn:aws-us-gov:lambda:us-gov-west-1:123456789012:function:my-fn"
+    );
+}
+
+#[test]
+fn test_datacenter_from_license_key_gov() {
+    assert_eq!(Datacenter::from_license_key("usf01xxxx"), Datacenter::Gov);
+    assert_eq!(Datacenter::from_license_key("usfxxxxxxx"), Datacenter::Gov);
+    assert_eq!(Datacenter::from_license_key("usm01xxxx"), Datacenter::UsMil);
+    assert_eq!(
+        Datacenter::from_license_key("usmxxxxxxx"),
+        Datacenter::UsMil
+    );
+}
+
+#[test]
+fn test_datacenter_gov_endpoints() {
+    let dc = Datacenter::Gov;
+    assert_eq!(dc.apm_host(), "collector.usf.nr-data.net");
+    assert_eq!(
+        dc.telemetry_endpoint(),
+        "https://cloud-collector.usf.nr-data.net/aws/lambda/v1"
+    );
+    assert_eq!(dc.log_endpoint(), "https://log-api.usf.nr-data.net/log/v1");
+    assert_eq!(
+        dc.metric_endpoint(),
+        "https://metric-api.usf.nr-data.net/metric/v1"
+    );
+}
+
+#[test]
+fn test_datacenter_usmil_endpoints() {
+    let dc = Datacenter::UsMil;
+    assert_eq!(dc.apm_host(), "collector.usm.nr-data.net");
+    assert_eq!(
+        dc.telemetry_endpoint(),
+        "https://cloud-collector.usm.nr-data.net/aws/lambda/v1"
+    );
+    assert_eq!(dc.log_endpoint(), "https://log-api.usm.nr-data.net/log/v1");
+    assert_eq!(
+        dc.metric_endpoint(),
+        "https://metric-api.usm.nr-data.net/metric/v1"
+    );
+}
+
+#[test]
+#[serial]
+fn test_construct_function_arn_govcloud() {
+    with_full_clean_env(|| {
+        env::set_var("AWS_REGION", "us-gov-west-1");
+
+        let mut aws_config = AwsConfig::default();
+        aws_config.function_name = "my-function".to_string();
+        aws_config.account_id = Some("123456789012".to_string());
+
+        let arn = aws_config.construct_function_arn();
+
+        assert_eq!(
+            arn,
+            Some(
+                "arn:aws-us-gov:lambda:us-gov-west-1:123456789012:function:my-function".to_string()
+            )
+        );
+    });
+}
+
+#[test]
 fn test_extract_account_id_from_arn_valid() {
     let arn = "arn:aws:lambda:us-east-1:123456789012:function:my-function";
     let account_id = AwsConfig::extract_account_id_from_arn(arn);
-    
+
     assert_eq!(account_id, Some("123456789012".to_string()));
 }
 
@@ -973,7 +1083,7 @@ fn test_extract_account_id_from_arn_valid() {
 fn test_extract_account_id_from_arn_with_qualifier() {
     let arn = "arn:aws:lambda:us-east-1:123456789012:function:my-function:prod";
     let account_id = AwsConfig::extract_account_id_from_arn(arn);
-    
+
     assert_eq!(account_id, Some("123456789012".to_string()));
 }
 
@@ -981,7 +1091,7 @@ fn test_extract_account_id_from_arn_with_qualifier() {
 fn test_extract_account_id_from_arn_invalid_format() {
     let arn = "invalid-arn-format";
     let account_id = AwsConfig::extract_account_id_from_arn(arn);
-    
+
     assert_eq!(account_id, None);
 }
 
@@ -989,7 +1099,7 @@ fn test_extract_account_id_from_arn_invalid_format() {
 fn test_extract_account_id_from_arn_wrong_service() {
     let arn = "arn:aws:s3:us-east-1:123456789012:bucket/my-bucket";
     let account_id = AwsConfig::extract_account_id_from_arn(arn);
-    
+
     assert_eq!(account_id, None);
 }
 
@@ -997,7 +1107,7 @@ fn test_extract_account_id_from_arn_wrong_service() {
 fn test_extract_account_id_from_arn_incomplete() {
     let arn = "arn:aws:lambda:us-east-1";
     let account_id = AwsConfig::extract_account_id_from_arn(arn);
-    
+
     assert_eq!(account_id, None);
 }
 
@@ -1005,9 +1115,9 @@ fn test_extract_account_id_from_arn_incomplete() {
 fn test_extract_and_update_account_id_from_arn() {
     let mut aws_config = AwsConfig::default();
     let arn = "arn:aws:lambda:us-west-2:555666777888:function:test-func";
-    
+
     aws_config.extract_and_update_account_id_from_arn(arn);
-    
+
     assert_eq!(aws_config.account_id, Some("555666777888".to_string()));
 }
 
@@ -1015,11 +1125,11 @@ fn test_extract_and_update_account_id_from_arn() {
 fn test_extract_and_update_account_id_preserves_existing() {
     let mut aws_config = AwsConfig::default();
     aws_config.account_id = Some("111111111111".to_string());
-    
+
     let arn = "arn:aws:lambda:us-west-2:999999999999:function:test-func";
-    
+
     aws_config.extract_and_update_account_id_from_arn(arn);
-    
+
     // Should keep existing account ID
     assert_eq!(aws_config.account_id, Some("111111111111".to_string()));
 }
@@ -1028,11 +1138,11 @@ fn test_extract_and_update_account_id_preserves_existing() {
 fn test_extract_and_update_account_id_updates_placeholder() {
     let mut aws_config = AwsConfig::default();
     aws_config.account_id = Some("123456789012".to_string());
-    
+
     let arn = "arn:aws:lambda:us-west-2:888888888888:function:test-func";
-    
+
     aws_config.extract_and_update_account_id_from_arn(arn);
-    
+
     // Should update placeholder account ID
     assert_eq!(aws_config.account_id, Some("888888888888".to_string()));
 }
@@ -1042,15 +1152,15 @@ fn test_extract_and_update_account_id_updates_placeholder() {
 fn test_update_from_registration() {
     with_full_clean_env(|| {
         env::set_var("AWS_REGION", "ap-southeast-1");
-        
+
         let mut aws_config = AwsConfig::default();
-        
+
         aws_config.update_from_registration(
             "registered-function".to_string(),
             "v1.0".to_string(),
             Some("444455556666".to_string()),
         );
-        
+
         assert_eq!(aws_config.function_name, "registered-function");
         assert_eq!(aws_config.function_version, Some("v1.0".to_string()));
         assert_eq!(aws_config.account_id, Some("444455556666".to_string()));
@@ -1064,13 +1174,13 @@ fn test_update_from_registration_preserves_existing_region() {
     with_full_clean_env(|| {
         let mut aws_config = AwsConfig::default();
         aws_config.region = Some("eu-central-1".to_string());
-        
+
         aws_config.update_from_registration(
             "func".to_string(),
             "v2".to_string(),
             Some("123".to_string()),
         );
-        
+
         assert_eq!(aws_config.region, Some("eu-central-1".to_string()));
     });
 }
@@ -1088,7 +1198,7 @@ fn test_from_env_extension_enabled() {
         let config = ExtensionConfig::from_env();
         assert!(!config.new_relic.extension_enabled);
     });
-    
+
     // Test true
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_LAMBDA_EXTENSION_ENABLED", "true");
@@ -1103,8 +1213,11 @@ fn test_from_env_license_key() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_LICENSE_KEY", "test_license_key_abc123");
         let config = ExtensionConfig::from_env();
-        
-        assert_eq!(config.new_relic.license_key, Some("test_license_key_abc123".to_string()));
+
+        assert_eq!(
+            config.new_relic.license_key,
+            Some("test_license_key_abc123".to_string())
+        );
     });
 }
 
@@ -1114,7 +1227,7 @@ fn test_from_env_license_key_secret() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_LICENSE_KEY_SECRET", "my-secret-arn");
         let config = ExtensionConfig::from_env();
-        
+
         assert_eq!(config.new_relic.license_key_secret_id, "my-secret-arn");
     });
 }
@@ -1123,10 +1236,16 @@ fn test_from_env_license_key_secret() {
 #[serial]
 fn test_from_env_license_key_ssm() {
     with_full_clean_env(|| {
-        env::set_var("NEW_RELIC_LICENSE_KEY_SSM_PARAMETER_NAME", "/newrelic/license");
+        env::set_var(
+            "NEW_RELIC_LICENSE_KEY_SSM_PARAMETER_NAME",
+            "/newrelic/license",
+        );
         let config = ExtensionConfig::from_env();
-        
-        assert_eq!(config.new_relic.license_key_ssm_parameter_name, "/newrelic/license");
+
+        assert_eq!(
+            config.new_relic.license_key_ssm_parameter_name,
+            "/newrelic/license"
+        );
     });
 }
 
@@ -1136,8 +1255,11 @@ fn test_from_env_lambda_handler() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_LAMBDA_HANDLER", "index.handler");
         let config = ExtensionConfig::from_env();
-        
-        assert_eq!(config.new_relic.lambda_handler, Some("index.handler".to_string()));
+
+        assert_eq!(
+            config.new_relic.lambda_handler,
+            Some("index.handler".to_string())
+        );
     });
 }
 
@@ -1157,8 +1279,10 @@ fn test_from_env_collect_trace_id() {
 fn test_from_env_trace_id_log_buffer_max_default() {
     with_full_clean_env(|| {
         let config = ExtensionConfig::from_env();
-        assert_eq!(config.new_relic.trace_id_log_buffer_max, 2000,
-            "default buffer cap must be 2000 when env unset");
+        assert_eq!(
+            config.new_relic.trace_id_log_buffer_max, 2000,
+            "default buffer cap must be 2000 when env unset"
+        );
     });
 }
 
@@ -1178,15 +1302,30 @@ fn test_from_env_trace_id_log_buffer_max_clamped_and_invalid() {
     with_full_clean_env(|| {
         // 0 clamps up to the minimum (never drop everything).
         env::set_var("NEW_RELIC_TRACE_ID_LOG_BUFFER_MAX", "0");
-        assert_eq!(ExtensionConfig::from_env().new_relic.trace_id_log_buffer_max, 1);
+        assert_eq!(
+            ExtensionConfig::from_env()
+                .new_relic
+                .trace_id_log_buffer_max,
+            1
+        );
 
         // Above the ceiling clamps down.
         env::set_var("NEW_RELIC_TRACE_ID_LOG_BUFFER_MAX", "99999999");
-        assert_eq!(ExtensionConfig::from_env().new_relic.trace_id_log_buffer_max, 100_000);
+        assert_eq!(
+            ExtensionConfig::from_env()
+                .new_relic
+                .trace_id_log_buffer_max,
+            100_000
+        );
 
         // Non-numeric falls back to the default.
         env::set_var("NEW_RELIC_TRACE_ID_LOG_BUFFER_MAX", "not-a-number");
-        assert_eq!(ExtensionConfig::from_env().new_relic.trace_id_log_buffer_max, 2000);
+        assert_eq!(
+            ExtensionConfig::from_env()
+                .new_relic
+                .trace_id_log_buffer_max,
+            2000
+        );
     });
 }
 
@@ -1196,7 +1335,7 @@ fn test_from_env_add_version_detail_tags() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_ADD_VERSION_DETAIL_TAGS", "yes");
         let config = ExtensionConfig::from_env();
-        
+
         assert!(config.new_relic.add_version_detail_tags);
     });
 }
@@ -1207,7 +1346,7 @@ fn test_from_env_layer_version() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_LAYER_VERSION", "2.4.5");
         let config = ExtensionConfig::from_env();
-        
+
         assert_eq!(config.new_relic.layer_version, Some("2.4.5".to_string()));
     });
 }
@@ -1218,7 +1357,7 @@ fn test_from_env_apm_lambda_mode() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_APM_LAMBDA_MODE", "1");
         let config = ExtensionConfig::from_env();
-        
+
         assert!(config.new_relic.apm_lambda_mode);
     });
 }
@@ -1240,7 +1379,7 @@ fn test_from_env_log_level() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_EXTENSION_LOG_LEVEL", "debug");
         let config = ExtensionConfig::from_env();
-        
+
         assert_eq!(config.extension.log_level, "debug");
     });
 }
@@ -1254,7 +1393,7 @@ fn test_from_env_extension_logs_enabled() {
         let config = ExtensionConfig::from_env();
         assert!(!config.extension.extension_logs_enabled);
     });
-    
+
     // Test true
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_EXTENSION_LOGS_ENABLED", "true");
@@ -1268,7 +1407,7 @@ fn test_from_env_extension_logs_enabled() {
 fn test_from_env_defaults_when_not_set() {
     with_full_clean_env(|| {
         let config = ExtensionConfig::from_env();
-        
+
         // Check defaults are applied
         assert!(config.new_relic.extension_enabled);
         assert_eq!(config.new_relic.license_key, None);
@@ -1298,14 +1437,20 @@ fn test_from_env_comprehensive() {
         env::set_var("NEW_RELIC_EXTENSION_LOG_LEVEL", "trace");
         env::set_var("NEW_RELIC_EXTENSION_LOGS_ENABLED", "true");
         env::set_var("AWS_LAMBDA_RUNTIME_API", "10.0.0.1:9001");
-        
+
         let config = ExtensionConfig::from_env();
-        
+
         assert!(config.new_relic.extension_enabled);
-        assert_eq!(config.new_relic.license_key, Some("full_test_key".to_string()));
+        assert_eq!(
+            config.new_relic.license_key,
+            Some("full_test_key".to_string())
+        );
         assert_eq!(config.new_relic.license_key_secret_id, "secret_arn");
         assert_eq!(config.new_relic.license_key_ssm_parameter_name, "ssm_param");
-        assert_eq!(config.new_relic.lambda_handler, Some("app.handler".to_string()));
+        assert_eq!(
+            config.new_relic.lambda_handler,
+            Some("app.handler".to_string())
+        );
         assert!(config.new_relic.collect_trace_id);
         assert!(config.new_relic.add_version_detail_tags);
         assert_eq!(config.new_relic.layer_version, Some("3.0.0".to_string()));
@@ -1329,7 +1474,7 @@ fn test_parse_send_logs_all_with_multiple_values() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_EXTENSION_SEND_LOGS", "all,function,extension");
         let config = ExtensionConfig::from_env();
-        
+
         // When "all" is specified with others, should default to all
         assert!(config.extension.send_function_logs);
         assert!(config.extension.send_extension_logs);
@@ -1341,9 +1486,12 @@ fn test_parse_send_logs_all_with_multiple_values() {
 #[serial]
 fn test_parse_send_logs_invalid_values_ignored() {
     with_full_clean_env(|| {
-        env::set_var("NEW_RELIC_EXTENSION_SEND_LOGS", "function,invalid,platform,garbage");
+        env::set_var(
+            "NEW_RELIC_EXTENSION_SEND_LOGS",
+            "function,invalid,platform,garbage",
+        );
         let config = ExtensionConfig::from_env();
-        
+
         // Invalid values should be ignored, valid ones processed
         assert!(config.extension.send_function_logs);
         assert!(!config.extension.send_extension_logs);
@@ -1357,7 +1505,7 @@ fn test_from_env_extension_enabled_invalid_value() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_LAMBDA_EXTENSION_ENABLED", "invalid");
         let config = ExtensionConfig::from_env();
-        
+
         // Should default to true when parse fails
         assert!(config.new_relic.extension_enabled);
     });
@@ -1369,7 +1517,7 @@ fn test_from_env_extension_enabled_numeric_zero() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_LAMBDA_EXTENSION_ENABLED", "0");
         let config = ExtensionConfig::from_env();
-        
+
         // "0" doesn't parse as bool, so it defaults to true
         // (extension_enabled uses .parse() not parse_bool())
         assert!(config.new_relic.extension_enabled);
@@ -1383,13 +1531,13 @@ fn test_construct_function_arn_with_both_region_vars() {
         // AWS_REGION takes precedence over AWS_DEFAULT_REGION
         env::set_var("AWS_REGION", "us-west-1");
         env::set_var("AWS_DEFAULT_REGION", "eu-west-1");
-        
+
         let mut aws_config = AwsConfig::default();
         aws_config.function_name = "my-function".to_string();
         aws_config.account_id = Some("123456789012".to_string());
-        
+
         let arn = aws_config.construct_function_arn();
-        
+
         assert_eq!(
             arn,
             Some("arn:aws:lambda:us-west-1:123456789012:function:my-function".to_string())
@@ -1402,13 +1550,13 @@ fn test_construct_function_arn_with_both_region_vars() {
 fn test_update_from_registration_with_no_env_region() {
     with_full_clean_env(|| {
         let mut aws_config = AwsConfig::default();
-        
+
         aws_config.update_from_registration(
             "func".to_string(),
             "v1".to_string(),
             Some("123".to_string()),
         );
-        
+
         // Region should remain None if not in environment
         assert_eq!(aws_config.region, None);
     });
@@ -1418,11 +1566,11 @@ fn test_update_from_registration_with_no_env_region() {
 fn test_extract_and_update_account_id_empty_string() {
     let mut aws_config = AwsConfig::default();
     aws_config.account_id = Some("".to_string());
-    
+
     let arn = "arn:aws:lambda:us-west-2:999999999999:function:test-func";
-    
+
     aws_config.extract_and_update_account_id_from_arn(arn);
-    
+
     // Empty string should be updated
     assert_eq!(aws_config.account_id, Some("999999999999".to_string()));
 }
@@ -1430,11 +1578,11 @@ fn test_extract_and_update_account_id_empty_string() {
 #[test]
 fn test_extract_and_update_account_id_invalid_arn() {
     let mut aws_config = AwsConfig::default();
-    
+
     let arn = "invalid-arn-format";
-    
+
     aws_config.extract_and_update_account_id_from_arn(arn);
-    
+
     // Should remain None for invalid ARN
     assert_eq!(aws_config.account_id, None);
 }
@@ -1455,9 +1603,9 @@ fn test_from_env_with_empty_string_values() {
         env::set_var("NEW_RELIC_COLLECT_TRACE_ID", "");
         env::set_var("NEW_RELIC_ADD_VERSION_DETAIL_TAGS", "");
         env::set_var("NEW_RELIC_APM_LAMBDA_MODE", "");
-        
+
         let config = ExtensionConfig::from_env();
-        
+
         // Empty strings should result in default/false values
         assert_eq!(config.new_relic.license_key_secret_id, "");
         assert_eq!(config.new_relic.license_key_ssm_parameter_name, "");
@@ -1474,7 +1622,7 @@ fn test_configuration_struct_fields() {
         license_key_secret_id: "secret".to_string(),
         license_key_ssm_parameter_name: "param".to_string(),
     };
-    
+
     assert_eq!(config.license_key, "test_key");
     assert_eq!(config.license_key_secret_id, "secret");
     assert_eq!(config.license_key_ssm_parameter_name, "param");
@@ -1547,7 +1695,7 @@ fn test_extension_settings_all_fields() {
         ignore_errors: std::collections::HashSet::new(),
         expected_errors: std::collections::HashSet::new(),
     };
-    
+
     assert!(settings.send_function_logs);
     assert!(settings.send_extension_logs);
     assert!(settings.send_platform_logs);
@@ -1559,7 +1707,7 @@ fn test_extension_settings_all_fields() {
 fn test_extension_config_clone() {
     let config1 = ExtensionConfig::default();
     let config2 = config1.clone();
-    
+
     assert_eq!(config1.aws.runtime_api, config2.aws.runtime_api);
     assert_eq!(config1.extension.log_level, config2.extension.log_level);
 }
@@ -1568,7 +1716,7 @@ fn test_extension_config_clone() {
 fn test_extension_config_debug_format() {
     let config = ExtensionConfig::default();
     let debug_output = format!("{:?}", config);
-    
+
     assert!(debug_output.contains("ExtensionConfig"));
     assert!(debug_output.contains("NewRelicConfig"));
     assert!(debug_output.contains("AwsConfig"));
@@ -1582,13 +1730,13 @@ fn test_parse_bool_case_insensitivity() {
         let config = ExtensionConfig::from_env();
         assert!(config.new_relic.collect_trace_id);
     });
-    
+
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_COLLECT_TRACE_ID", "YES");
         let config = ExtensionConfig::from_env();
         assert!(config.new_relic.collect_trace_id);
     });
-    
+
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_COLLECT_TRACE_ID", "On");
         let config = ExtensionConfig::from_env();
@@ -1607,7 +1755,7 @@ fn test_validate_log_level_mixed_case() {
         ("ErRoR", "error"),
         ("AlL", "all"),
     ];
-    
+
     for (input, expected) in levels {
         with_full_clean_env(|| {
             env::set_var("NEW_RELIC_EXTENSION_LOG_LEVEL", input);
@@ -1623,9 +1771,9 @@ fn test_parse_nr_tags_multiple_colons() {
     with_clean_env(|| {
         // Tags with multiple colons should be skipped (only 2 parts allowed)
         env::set_var("NR_TAGS", "valid:value;invalid:has:colons;another:good");
-        
+
         let tags = parse_nr_tags();
-        
+
         assert_eq!(tags.len(), 2);
         assert!(tags.contains(&("valid".to_string(), "value".to_string())));
         assert!(tags.contains(&("another".to_string(), "good".to_string())));
@@ -1637,9 +1785,9 @@ fn test_parse_nr_tags_multiple_colons() {
 fn test_parse_nr_tags_only_delimiter() {
     with_clean_env(|| {
         env::set_var("NR_TAGS", ";;;");
-        
+
         let tags = parse_nr_tags();
-        
+
         assert!(tags.is_empty());
     });
 }
@@ -1649,9 +1797,9 @@ fn test_parse_nr_tags_only_delimiter() {
 fn test_parse_nr_tags_single_tag() {
     with_clean_env(|| {
         env::set_var("NR_TAGS", "environment:production");
-        
+
         let tags = parse_nr_tags();
-        
+
         assert_eq!(tags.len(), 1);
         assert!(tags.contains(&("environment".to_string(), "production".to_string())));
     });
@@ -1667,9 +1815,9 @@ fn test_from_env_all_boolean_fields_mixed() {
         env::set_var("NEW_RELIC_APM_LAMBDA_MODE", "on");
         env::set_var("NEW_RELIC_EXTENSION_LOGS_ENABLED", "true");
         env::set_var("NEW_RELIC_EXTENSION_SEND_FUNCTION_LOGS", "1");
-        
+
         let config = ExtensionConfig::from_env();
-        
+
         assert!(config.new_relic.extension_enabled);
         assert!(config.new_relic.collect_trace_id);
         assert!(config.new_relic.add_version_detail_tags);
@@ -1684,16 +1832,18 @@ fn test_from_env_all_boolean_fields_mixed() {
 fn test_construct_function_arn_special_characters_in_function_name() {
     with_full_clean_env(|| {
         env::set_var("AWS_REGION", "us-east-1");
-        
+
         let mut aws_config = AwsConfig::default();
         aws_config.function_name = "my-test_function.prod".to_string();
         aws_config.account_id = Some("123456789012".to_string());
-        
+
         let arn = aws_config.construct_function_arn();
-        
+
         assert_eq!(
             arn,
-            Some("arn:aws:lambda:us-east-1:123456789012:function:my-test_function.prod".to_string())
+            Some(
+                "arn:aws:lambda:us-east-1:123456789012:function:my-test_function.prod".to_string()
+            )
         );
     });
 }
@@ -1702,9 +1852,9 @@ fn test_construct_function_arn_special_characters_in_function_name() {
 fn test_configuration_from_conversion() {
     let mut ext_config = ExtensionConfig::default();
     ext_config.new_relic.license_key = None;
-    
+
     let config: Configuration = (&ext_config).into();
-    
+
     // None license_key should convert to empty string
     assert_eq!(config.license_key, "");
 }
@@ -1715,7 +1865,7 @@ fn test_parse_send_logs_case_insensitivity() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_EXTENSION_SEND_LOGS", "FUNCTION,PLATFORM");
         let config = ExtensionConfig::from_env();
-        
+
         assert!(config.extension.send_function_logs);
         assert!(!config.extension.send_extension_logs);
         assert!(config.extension.send_platform_logs);
@@ -1726,7 +1876,10 @@ fn test_parse_send_logs_case_insensitivity() {
 #[serial]
 fn test_parse_send_logs_extra_spaces() {
     with_full_clean_env(|| {
-        env::set_var("NEW_RELIC_EXTENSION_SEND_LOGS", "  function  ,  extension  ");
+        env::set_var(
+            "NEW_RELIC_EXTENSION_SEND_LOGS",
+            "  function  ,  extension  ",
+        );
         let config = ExtensionConfig::from_env();
 
         assert!(config.extension.send_function_logs);
@@ -1744,7 +1897,10 @@ fn test_parse_send_logs_specific_platform_event() {
 
         assert!(config.extension.send_platform_logs);
         assert_eq!(config.extension.platform_log_filter.len(), 1);
-        assert!(config.extension.platform_log_filter.contains("platform.report"));
+        assert!(config
+            .extension
+            .platform_log_filter
+            .contains("platform.report"));
     });
 }
 
@@ -1752,13 +1908,22 @@ fn test_parse_send_logs_specific_platform_event() {
 #[serial]
 fn test_parse_send_logs_multiple_specific_platform_events() {
     with_full_clean_env(|| {
-        env::set_var("NEW_RELIC_EXTENSION_SEND_LOGS", "platform.start,platform.report");
+        env::set_var(
+            "NEW_RELIC_EXTENSION_SEND_LOGS",
+            "platform.start,platform.report",
+        );
         let config = ExtensionConfig::from_env();
 
         assert!(config.extension.send_platform_logs);
         assert_eq!(config.extension.platform_log_filter.len(), 2);
-        assert!(config.extension.platform_log_filter.contains("platform.start"));
-        assert!(config.extension.platform_log_filter.contains("platform.report"));
+        assert!(config
+            .extension
+            .platform_log_filter
+            .contains("platform.start"));
+        assert!(config
+            .extension
+            .platform_log_filter
+            .contains("platform.report"));
     });
 }
 
@@ -1782,7 +1947,10 @@ fn test_parse_send_logs_specific_platform_event_case_insensitive() {
         let config = ExtensionConfig::from_env();
 
         assert!(config.extension.send_platform_logs);
-        assert!(config.extension.platform_log_filter.contains("platform.start"));
+        assert!(config
+            .extension
+            .platform_log_filter
+            .contains("platform.start"));
     });
 }
 
@@ -1818,10 +1986,16 @@ fn test_parse_send_logs_no_filter_when_only_individual_flag_set() {
 #[serial]
 fn test_from_env_proxy_url_set() {
     with_full_clean_env(|| {
-        env::set_var("NEW_RELIC_LAMBDA_EXTENSION_PROXY", "http://proxy.internal:8080");
+        env::set_var(
+            "NEW_RELIC_LAMBDA_EXTENSION_PROXY",
+            "http://proxy.internal:8080",
+        );
         let config = ExtensionConfig::from_env();
 
-        assert_eq!(config.new_relic.proxy_url, Some("http://proxy.internal:8080".to_string()));
+        assert_eq!(
+            config.new_relic.proxy_url,
+            Some("http://proxy.internal:8080".to_string())
+        );
     });
 }
 
@@ -1850,10 +2024,16 @@ fn test_from_env_proxy_url_empty_string() {
 #[serial]
 fn test_from_env_proxy_url_with_auth() {
     with_full_clean_env(|| {
-        env::set_var("NEW_RELIC_LAMBDA_EXTENSION_PROXY", "http://user:pass@proxy.internal:3128");
+        env::set_var(
+            "NEW_RELIC_LAMBDA_EXTENSION_PROXY",
+            "http://user:pass@proxy.internal:3128",
+        );
         let config = ExtensionConfig::from_env();
 
-        assert_eq!(config.new_relic.proxy_url, Some("http://user:pass@proxy.internal:3128".to_string()));
+        assert_eq!(
+            config.new_relic.proxy_url,
+            Some("http://user:pass@proxy.internal:3128".to_string())
+        );
     });
 }
 
@@ -1861,10 +2041,16 @@ fn test_from_env_proxy_url_with_auth() {
 #[serial]
 fn test_from_env_proxy_url_https() {
     with_full_clean_env(|| {
-        env::set_var("NEW_RELIC_LAMBDA_EXTENSION_PROXY", "https://secure-proxy:443");
+        env::set_var(
+            "NEW_RELIC_LAMBDA_EXTENSION_PROXY",
+            "https://secure-proxy:443",
+        );
         let config = ExtensionConfig::from_env();
 
-        assert_eq!(config.new_relic.proxy_url, Some("https://secure-proxy:443".to_string()));
+        assert_eq!(
+            config.new_relic.proxy_url,
+            Some("https://secure-proxy:443".to_string())
+        );
     });
 }
 
@@ -1883,12 +2069,21 @@ fn test_from_env_proxy_startup_log_never_leaks_credentials() {
             url.to_string()
         };
 
-        assert!(!masked.contains("secretuser"),
-            "Startup log would leak username: {}", masked);
-        assert!(!masked.contains("secretpass"),
-            "Startup log would leak password: {}", masked);
-        assert!(masked.contains("***:***@proxy.internal:8080"),
-            "Masked output should preserve host: {}", masked);
+        assert!(
+            !masked.contains("secretuser"),
+            "Startup log would leak username: {}",
+            masked
+        );
+        assert!(
+            !masked.contains("secretpass"),
+            "Startup log would leak password: {}",
+            masked
+        );
+        assert!(
+            masked.contains("***:***@proxy.internal:8080"),
+            "Masked output should preserve host: {}",
+            masked
+        );
     });
 }
 
@@ -1927,8 +2122,14 @@ fn test_datacenter_from_license_key_jpx_not_matched_as_eu() {
 fn test_datacenter_us_endpoints() {
     let dc = Datacenter::Us;
     assert_eq!(dc.apm_host(), "collector.newrelic.com");
-    assert_eq!(dc.metric_endpoint(), "https://metric-api.newrelic.com/metric/v1");
-    assert_eq!(dc.telemetry_endpoint(), "https://cloud-collector.newrelic.com/aws/lambda/v1");
+    assert_eq!(
+        dc.metric_endpoint(),
+        "https://metric-api.newrelic.com/metric/v1"
+    );
+    assert_eq!(
+        dc.telemetry_endpoint(),
+        "https://cloud-collector.newrelic.com/aws/lambda/v1"
+    );
     assert_eq!(dc.log_endpoint(), "https://log-api.newrelic.com/log/v1");
 }
 
@@ -1936,8 +2137,14 @@ fn test_datacenter_us_endpoints() {
 fn test_datacenter_eu_endpoints() {
     let dc = Datacenter::Eu;
     assert_eq!(dc.apm_host(), "collector.eu01.nr-data.net");
-    assert_eq!(dc.metric_endpoint(), "https://metric-api.eu.newrelic.com/metric/v1");
-    assert_eq!(dc.telemetry_endpoint(), "https://cloud-collector.eu01.nr-data.net/aws/lambda/v1");
+    assert_eq!(
+        dc.metric_endpoint(),
+        "https://metric-api.eu.newrelic.com/metric/v1"
+    );
+    assert_eq!(
+        dc.telemetry_endpoint(),
+        "https://cloud-collector.eu01.nr-data.net/aws/lambda/v1"
+    );
     assert_eq!(dc.log_endpoint(), "https://log-api.eu.newrelic.com/log/v1");
 }
 
@@ -1945,8 +2152,14 @@ fn test_datacenter_eu_endpoints() {
 fn test_datacenter_jp_endpoints() {
     let dc = Datacenter::Jp;
     assert_eq!(dc.apm_host(), "collector.jp.nr-data.net");
-    assert_eq!(dc.metric_endpoint(), "https://metric-api.jp.newrelic.com/metric/v1");
-    assert_eq!(dc.telemetry_endpoint(), "https://cloud-collector.jp.nr-data.net/aws/lambda/v1");
+    assert_eq!(
+        dc.metric_endpoint(),
+        "https://metric-api.jp.newrelic.com/metric/v1"
+    );
+    assert_eq!(
+        dc.telemetry_endpoint(),
+        "https://cloud-collector.jp.nr-data.net/aws/lambda/v1"
+    );
     assert_eq!(dc.log_endpoint(), "https://log-api.jp.newrelic.com/log/v1");
 }
 
@@ -2028,7 +2241,8 @@ fn test_apm_blocking_handshake_truthy_variants() {
             let config = ExtensionConfig::from_env();
             assert!(
                 config.new_relic.apm_blocking_handshake,
-                "Expected true for value '{}'", value
+                "Expected true for value '{}'",
+                value
             );
         });
     }
@@ -2074,7 +2288,8 @@ fn test_synchronous_flush_truthy_variants() {
             let config = ExtensionConfig::from_env();
             assert!(
                 config.new_relic.synchronous_flush,
-                "Expected true for value '{}'", value
+                "Expected true for value '{}'",
+                value
             );
         });
     }
@@ -2144,8 +2359,14 @@ fn test_apply_datacenter_endpoints_us_key() {
         apply_datacenter_endpoints("us_abc123", &mut config);
 
         assert_eq!(config.apm_host, "collector.newrelic.com");
-        assert_eq!(config.metric_endpoint, "https://metric-api.newrelic.com/metric/v1");
-        assert_eq!(config.telemetry_endpoint, "https://cloud-collector.newrelic.com/aws/lambda/v1");
+        assert_eq!(
+            config.metric_endpoint,
+            "https://metric-api.newrelic.com/metric/v1"
+        );
+        assert_eq!(
+            config.telemetry_endpoint,
+            "https://cloud-collector.newrelic.com/aws/lambda/v1"
+        );
         assert_eq!(config.log_endpoint, "https://log-api.newrelic.com/log/v1");
     });
 }
@@ -2167,9 +2388,18 @@ fn test_apply_datacenter_endpoints_eu_key() {
         apply_datacenter_endpoints("eu01abc123", &mut config);
 
         assert_eq!(config.apm_host, "collector.eu01.nr-data.net");
-        assert_eq!(config.metric_endpoint, "https://metric-api.eu.newrelic.com/metric/v1");
-        assert_eq!(config.telemetry_endpoint, "https://cloud-collector.eu01.nr-data.net/aws/lambda/v1");
-        assert_eq!(config.log_endpoint, "https://log-api.eu.newrelic.com/log/v1");
+        assert_eq!(
+            config.metric_endpoint,
+            "https://metric-api.eu.newrelic.com/metric/v1"
+        );
+        assert_eq!(
+            config.telemetry_endpoint,
+            "https://cloud-collector.eu01.nr-data.net/aws/lambda/v1"
+        );
+        assert_eq!(
+            config.log_endpoint,
+            "https://log-api.eu.newrelic.com/log/v1"
+        );
     });
 }
 
@@ -2179,7 +2409,10 @@ fn test_from_env_data_collection_timeout_valid_value() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_DATA_COLLECTION_TIMEOUT", "20s");
         let config = ExtensionConfig::from_env();
-        assert_eq!(config.new_relic.data_collection_timeout, Some(Duration::from_secs(20)));
+        assert_eq!(
+            config.new_relic.data_collection_timeout,
+            Some(Duration::from_secs(20))
+        );
     });
 }
 
@@ -2191,9 +2424,18 @@ fn test_apply_datacenter_endpoints_jp_key() {
         apply_datacenter_endpoints("jpx01abc123", &mut config);
 
         assert_eq!(config.apm_host, "collector.jp.nr-data.net");
-        assert_eq!(config.metric_endpoint, "https://metric-api.jp.newrelic.com/metric/v1");
-        assert_eq!(config.telemetry_endpoint, "https://cloud-collector.jp.nr-data.net/aws/lambda/v1");
-        assert_eq!(config.log_endpoint, "https://log-api.jp.newrelic.com/log/v1");
+        assert_eq!(
+            config.metric_endpoint,
+            "https://metric-api.jp.newrelic.com/metric/v1"
+        );
+        assert_eq!(
+            config.telemetry_endpoint,
+            "https://cloud-collector.jp.nr-data.net/aws/lambda/v1"
+        );
+        assert_eq!(
+            config.log_endpoint,
+            "https://log-api.jp.newrelic.com/log/v1"
+        );
     });
 }
 
@@ -2204,7 +2446,10 @@ fn test_from_env_data_collection_timeout_invalid_value_falls_back_to_default() {
         // Bare number, no unit -> falls back to the 10s default, matching the Go extension.
         env::set_var("NEW_RELIC_DATA_COLLECTION_TIMEOUT", "15");
         let config = ExtensionConfig::from_env();
-        assert_eq!(config.new_relic.data_collection_timeout, Some(Duration::from_secs(10)));
+        assert_eq!(
+            config.new_relic.data_collection_timeout,
+            Some(Duration::from_secs(10))
+        );
     });
 }
 
@@ -2213,17 +2458,32 @@ fn test_from_env_data_collection_timeout_invalid_value_falls_back_to_default() {
 fn test_apply_datacenter_endpoints_env_override_wins() {
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_HOST", "custom.host.example.com");
-        env::set_var("NEW_RELIC_METRIC_ENDPOINT", "https://custom-metric.example.com/v1");
-        env::set_var("NEW_RELIC_TELEMETRY_ENDPOINT", "https://custom-telemetry.example.com/v1");
-        env::set_var("NEW_RELIC_LOG_ENDPOINT", "https://custom-log.example.com/v1");
+        env::set_var(
+            "NEW_RELIC_METRIC_ENDPOINT",
+            "https://custom-metric.example.com/v1",
+        );
+        env::set_var(
+            "NEW_RELIC_TELEMETRY_ENDPOINT",
+            "https://custom-telemetry.example.com/v1",
+        );
+        env::set_var(
+            "NEW_RELIC_LOG_ENDPOINT",
+            "https://custom-log.example.com/v1",
+        );
 
         // Even with a JP key, env vars win
         let mut config = NewRelicConfig::default();
         apply_datacenter_endpoints("jpx01abc123", &mut config);
 
         assert_eq!(config.apm_host, "custom.host.example.com");
-        assert_eq!(config.metric_endpoint, "https://custom-metric.example.com/v1");
-        assert_eq!(config.telemetry_endpoint, "https://custom-telemetry.example.com/v1");
+        assert_eq!(
+            config.metric_endpoint,
+            "https://custom-metric.example.com/v1"
+        );
+        assert_eq!(
+            config.telemetry_endpoint,
+            "https://custom-telemetry.example.com/v1"
+        );
         assert_eq!(config.log_endpoint, "https://custom-log.example.com/v1");
     });
 }
@@ -2248,9 +2508,18 @@ fn test_apply_datacenter_endpoints_partial_env_override() {
         apply_datacenter_endpoints("eu01abc123", &mut config);
 
         assert_eq!(config.apm_host, "custom.host.example.com");
-        assert_eq!(config.metric_endpoint, "https://metric-api.eu.newrelic.com/metric/v1");
-        assert_eq!(config.telemetry_endpoint, "https://cloud-collector.eu01.nr-data.net/aws/lambda/v1");
-        assert_eq!(config.log_endpoint, "https://log-api.eu.newrelic.com/log/v1");
+        assert_eq!(
+            config.metric_endpoint,
+            "https://metric-api.eu.newrelic.com/metric/v1"
+        );
+        assert_eq!(
+            config.telemetry_endpoint,
+            "https://cloud-collector.eu01.nr-data.net/aws/lambda/v1"
+        );
+        assert_eq!(
+            config.log_endpoint,
+            "https://log-api.eu.newrelic.com/log/v1"
+        );
     });
 }
 
@@ -2271,13 +2540,21 @@ fn test_from_env_http_timeout_invalid_value_falls_back_to_default() {
         // Bare number, no unit -> falls back to the 2400ms default.
         env::set_var("NEW_RELIC_HTTP_TIMEOUT", "3");
         let config = ExtensionConfig::from_env();
-        assert_eq!(config.new_relic.http_timeout, Some(Duration::from_millis(2400)));
+        assert_eq!(
+            config.new_relic.http_timeout,
+            Some(Duration::from_millis(2400))
+        );
     });
 }
 
-
 #[test]
 fn log_filter_falls_back_to_info_for_an_unparseable_level_and_honours_a_valid_one() {
-    assert_eq!(env_filter_for("notalevel").max_level_hint(), Some(tracing::level_filters::LevelFilter::INFO));
-    assert_eq!(env_filter_for("debug").max_level_hint(), Some(tracing::level_filters::LevelFilter::DEBUG));
+    assert_eq!(
+        env_filter_for("notalevel").max_level_hint(),
+        Some(tracing::level_filters::LevelFilter::INFO)
+    );
+    assert_eq!(
+        env_filter_for("debug").max_level_hint(),
+        Some(tracing::level_filters::LevelFilter::DEBUG)
+    );
 }

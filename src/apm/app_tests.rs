@@ -77,7 +77,9 @@ fn test_apm_app_creation() {
     assert_eq!(app.get_app_name(), "test_app");
     assert!(matches!(
         app.deployment,
-        DeploymentContext::Normal { mode: crate::config::deployment::TelemetryMode::Apm }
+        DeploymentContext::Normal {
+            mode: crate::config::deployment::TelemetryMode::Apm
+        }
     ));
 }
 
@@ -97,7 +99,11 @@ fn span_event(user_attrs: &Value) -> Value {
 }
 
 fn payload_with_events(events: Vec<Value>) -> Vec<Value> {
-    vec![serde_json::json!("run_id"), serde_json::json!({}), Value::Array(events)]
+    vec![
+        serde_json::json!("run_id"),
+        serde_json::json!({}),
+        Value::Array(events),
+    ]
 }
 
 fn tags_map(pairs: &[(&str, &str)]) -> serde_json::Map<String, Value> {
@@ -122,8 +128,13 @@ fn inject_custom_tag_attributes_basic_transaction() {
 
     inject_custom_tag_attributes(&mut data, "Transaction", &tags);
 
-    let user_attrs = data[2][0][1].as_object().expect("user_attrs should be an object");
-    assert_eq!(user_attrs.get("team"), Some(&Value::String("dev".to_string())));
+    let user_attrs = data[2][0][1]
+        .as_object()
+        .expect("user_attrs should be an object");
+    assert_eq!(
+        user_attrs.get("team"),
+        Some(&Value::String("dev".to_string()))
+    );
 }
 
 #[test]
@@ -133,18 +144,27 @@ fn inject_custom_tag_attributes_basic_span() {
 
     inject_custom_tag_attributes(&mut data, "Span", &tags);
 
-    let user_attrs = data[2][0][1].as_object().expect("user_attrs should be an object");
-    assert_eq!(user_attrs.get("team"), Some(&Value::String("dev".to_string())));
+    let user_attrs = data[2][0][1]
+        .as_object()
+        .expect("user_attrs should be an object");
+    assert_eq!(
+        user_attrs.get("team"),
+        Some(&Value::String("dev".to_string()))
+    );
 }
 
 #[test]
 fn inject_custom_tag_attributes_agent_attribute_wins_on_collision() {
-    let mut data = payload_with_events(vec![transaction_event(&serde_json::json!({"team": "agent-set"}))]);
+    let mut data = payload_with_events(vec![transaction_event(
+        &serde_json::json!({"team": "agent-set"}),
+    )]);
     let tags = tags_map(&[("team", "dev")]);
 
     inject_custom_tag_attributes(&mut data, "Transaction", &tags);
 
-    let user_attrs = data[2][0][1].as_object().expect("user_attrs should be an object");
+    let user_attrs = data[2][0][1]
+        .as_object()
+        .expect("user_attrs should be an object");
     assert_eq!(
         user_attrs.get("team"),
         Some(&Value::String("agent-set".to_string())),
@@ -160,8 +180,13 @@ fn inject_custom_tag_attributes_creates_missing_user_attrs_object() {
 
     inject_custom_tag_attributes(&mut data, "Transaction", &tags);
 
-    let user_attrs = data[2][0][1].as_object().expect("user_attrs should now be an object");
-    assert_eq!(user_attrs.get("team"), Some(&Value::String("dev".to_string())));
+    let user_attrs = data[2][0][1]
+        .as_object()
+        .expect("user_attrs should now be an object");
+    assert_eq!(
+        user_attrs.get("team"),
+        Some(&Value::String("dev".to_string()))
+    );
 }
 
 #[test]
@@ -187,11 +212,21 @@ fn inject_custom_tag_attributes_only_touches_matching_events_in_a_batch() {
 
     inject_custom_tag_attributes(&mut data, "Transaction", &tags);
 
-    let txn_attrs = data[2][0][1].as_object().expect("transaction user_attrs should be an object");
-    assert_eq!(txn_attrs.get("team"), Some(&Value::String("dev".to_string())));
+    let txn_attrs = data[2][0][1]
+        .as_object()
+        .expect("transaction user_attrs should be an object");
+    assert_eq!(
+        txn_attrs.get("team"),
+        Some(&Value::String("dev".to_string()))
+    );
 
-    let span_attrs = data[2][1][1].as_object().expect("span user_attrs should be an object");
-    assert!(span_attrs.get("team").is_none(), "the Span event must not receive the Transaction-scoped injection");
+    let span_attrs = data[2][1][1]
+        .as_object()
+        .expect("span user_attrs should be an object");
+    assert!(
+        span_attrs.get("team").is_none(),
+        "the Span event must not receive the Transaction-scoped injection"
+    );
 }
 
 #[test]
@@ -202,11 +237,17 @@ fn inject_custom_tag_attributes_handles_short_payload_without_panic() {
     inject_custom_tag_attributes(&mut too_short, "Transaction", &tags);
     assert_eq!(too_short.len(), 2);
 
-    let mut events_not_array = vec![serde_json::json!("run_id"), serde_json::json!({}), Value::Null];
+    let mut events_not_array = vec![
+        serde_json::json!("run_id"),
+        serde_json::json!({}),
+        Value::Null,
+    ];
     inject_custom_tag_attributes(&mut events_not_array, "Transaction", &tags);
     assert_eq!(events_not_array[2], Value::Null);
 
-    let mut short_tuple = payload_with_events(vec![Value::Array(vec![serde_json::json!({"type": "Transaction"})])]);
+    let mut short_tuple = payload_with_events(vec![Value::Array(vec![
+        serde_json::json!({"type": "Transaction"}),
+    ])]);
     inject_custom_tag_attributes(&mut short_tuple, "Transaction", &tags);
     // A 1-element tuple has no user_attrs slot to inject into - must not panic, and
     // must be left exactly as-is.
@@ -227,8 +268,14 @@ fn get_custom_tag_attributes_prefixes_keys_with_tags() {
         map.insert(format!("tags.{k}"), Value::String(v.clone()));
     }
 
-    assert_eq!(map.get("tags.team"), Some(&Value::String("dev".to_string())));
-    assert!(map.get("team").is_none(), "the raw, unprefixed key must not also be present");
+    assert_eq!(
+        map.get("tags.team"),
+        Some(&Value::String("dev".to_string()))
+    );
+    assert!(
+        map.get("team").is_none(),
+        "the raw, unprefixed key must not also be present"
+    );
 }
 
 // ========================================================================
@@ -270,7 +317,10 @@ fn normalize_metric_data_normalizes_standalone_name() {
 
     normalize_metric_data(&mut data);
 
-    assert_eq!(data[3][0][0]["name"], Value::String("OtherTransaction/Ruby/ruby-hw-x86-hw".to_string()));
+    assert_eq!(
+        data[3][0][0]["name"],
+        Value::String("OtherTransaction/Ruby/ruby-hw-x86-hw".to_string())
+    );
 }
 
 #[test]
@@ -279,7 +329,10 @@ fn normalize_metric_data_leaves_already_slashed_non_othertransaction_name_untouc
 
     normalize_metric_data(&mut data);
 
-    assert_eq!(data[3][0][0]["name"], Value::String("Custom/Ruby/already-normalized".to_string()));
+    assert_eq!(
+        data[3][0][0]["name"],
+        Value::String("Custom/Ruby/already-normalized".to_string())
+    );
 }
 
 #[test]
@@ -290,7 +343,10 @@ fn normalize_metric_data_leaves_othertransaction_without_slash_untouched() {
 
     normalize_metric_data(&mut data);
 
-    assert_eq!(data[3][0][0]["name"], Value::String("OtherTransactionNoSlash".to_string()));
+    assert_eq!(
+        data[3][0][0]["name"],
+        Value::String("OtherTransactionNoSlash".to_string())
+    );
 }
 
 #[test]
@@ -305,7 +361,11 @@ fn normalize_metric_data_skips_entry_without_name_field() {
 
 #[test]
 fn normalize_metric_data_handles_short_payload_without_panic() {
-    let mut too_short = vec![serde_json::json!("run_id"), serde_json::json!(0), serde_json::json!(0)];
+    let mut too_short = vec![
+        serde_json::json!("run_id"),
+        serde_json::json!(0),
+        serde_json::json!(0),
+    ];
     normalize_metric_data(&mut too_short);
     assert_eq!(too_short.len(), 3);
 }
@@ -322,9 +382,17 @@ fn normalize_error_event_data_normalizes_both_name_fields() {
 
     normalize_error_event_data(&mut data);
 
-    let fields = data[2][0][0].as_object().expect("fields should be an object");
-    assert_eq!(fields.get("transaction.name"), Some(&Value::String("OtherTransaction/Ruby/ruby-hw".to_string())));
-    assert_eq!(fields.get("transactionName"), Some(&Value::String("OtherTransaction/Ruby/ruby-hw".to_string())));
+    let fields = data[2][0][0]
+        .as_object()
+        .expect("fields should be an object");
+    assert_eq!(
+        fields.get("transaction.name"),
+        Some(&Value::String("OtherTransaction/Ruby/ruby-hw".to_string()))
+    );
+    assert_eq!(
+        fields.get("transactionName"),
+        Some(&Value::String("OtherTransaction/Ruby/ruby-hw".to_string()))
+    );
 }
 
 #[test]
@@ -335,7 +403,9 @@ fn normalize_error_event_data_leaves_already_normalized_names_untouched() {
 
     normalize_error_event_data(&mut data);
 
-    let fields = data[2][0][0].as_object().expect("fields should be an object");
+    let fields = data[2][0][0]
+        .as_object()
+        .expect("fields should be an object");
     assert_eq!(
         fields.get("transaction.name"),
         Some(&Value::String("OtherTransaction/Ruby/ruby-hw".to_string()))
@@ -354,19 +424,28 @@ fn normalize_error_event_data_handles_missing_name_fields_without_panic() {
 
 #[test]
 fn normalize_custom_event_data_normalizes_transaction_name() {
-    let mut data = payload_with_events(vec![error_event(&serde_json::json!({"transaction.name": "ruby-hw"}))]);
+    let mut data = payload_with_events(vec![error_event(
+        &serde_json::json!({"transaction.name": "ruby-hw"}),
+    )]);
 
     normalize_custom_event_data(&mut data);
 
-    let fields = data[2][0][0].as_object().expect("fields should be an object");
-    assert_eq!(fields.get("transaction.name"), Some(&Value::String("OtherTransaction/Ruby/ruby-hw".to_string())));
+    let fields = data[2][0][0]
+        .as_object()
+        .expect("fields should be an object");
+    assert_eq!(
+        fields.get("transaction.name"),
+        Some(&Value::String("OtherTransaction/Ruby/ruby-hw".to_string()))
+    );
 }
 
 #[test]
 fn normalize_custom_event_data_ignores_transactionname_field() {
     // Unlike normalize_error_event_data, this only looks at "transaction.name" -
     // a bare "transactionName" field must be left untouched.
-    let mut data = payload_with_events(vec![error_event(&serde_json::json!({"transactionName": "ruby-hw"}))]);
+    let mut data = payload_with_events(vec![error_event(
+        &serde_json::json!({"transactionName": "ruby-hw"}),
+    )]);
     let before = data.clone();
 
     normalize_custom_event_data(&mut data);
@@ -380,11 +459,17 @@ fn transaction_sample(name: &str) -> Value {
 
 #[test]
 fn normalize_transaction_sample_data_normalizes_name_at_index_2() {
-    let mut data = vec![serde_json::json!("run_id"), Value::Array(vec![transaction_sample("ruby-hw")])];
+    let mut data = vec![
+        serde_json::json!("run_id"),
+        Value::Array(vec![transaction_sample("ruby-hw")]),
+    ];
 
     normalize_transaction_sample_data(&mut data);
 
-    assert_eq!(data[1][0][2], Value::String("OtherTransaction/Ruby/ruby-hw".to_string()));
+    assert_eq!(
+        data[1][0][2],
+        Value::String("OtherTransaction/Ruby/ruby-hw".to_string())
+    );
 }
 
 #[test]
@@ -396,12 +481,18 @@ fn normalize_transaction_sample_data_leaves_already_normalized_name_untouched() 
 
     normalize_transaction_sample_data(&mut data);
 
-    assert_eq!(data[1][0][2], Value::String("OtherTransaction/Ruby/ruby-hw".to_string()));
+    assert_eq!(
+        data[1][0][2],
+        Value::String("OtherTransaction/Ruby/ruby-hw".to_string())
+    );
 }
 
 #[test]
 fn normalize_transaction_sample_data_skips_short_sample_without_panic() {
-    let mut data = vec![serde_json::json!("run_id"), Value::Array(vec![serde_json::json!(["txn-id", 0])])];
+    let mut data = vec![
+        serde_json::json!("run_id"),
+        Value::Array(vec![serde_json::json!(["txn-id", 0])]),
+    ];
     let before = data.clone();
 
     normalize_transaction_sample_data(&mut data);
@@ -454,9 +545,7 @@ fn normalize_analytic_event_data_skips_non_transaction_type() {
 
 #[test]
 fn normalize_analytic_event_data_skips_event_without_name_field() {
-    let mut data = payload_with_events(vec![
-        serde_json::json!([{"type": "Transaction"}, {}, {}]),
-    ]);
+    let mut data = payload_with_events(vec![serde_json::json!([{"type": "Transaction"}, {}, {}])]);
     let before = data.clone();
     normalize_analytic_event_data(&mut data);
     assert_eq!(data, before);
@@ -490,8 +579,14 @@ fn normalize_span_event_data_also_updates_transaction_name_field() {
     ]);
     normalize_span_event_data(&mut data);
     let obj = data[2][0][0].as_object().unwrap();
-    assert_eq!(obj["name"], Value::String("OtherTransaction/Ruby/ruby-hw".to_string()));
-    assert_eq!(obj["transaction.name"], Value::String("OtherTransaction/Ruby/ruby-hw".to_string()));
+    assert_eq!(
+        obj["name"],
+        Value::String("OtherTransaction/Ruby/ruby-hw".to_string())
+    );
+    assert_eq!(
+        obj["transaction.name"],
+        Value::String("OtherTransaction/Ruby/ruby-hw".to_string())
+    );
 }
 
 #[test]
@@ -544,12 +639,21 @@ async fn apm_app_new_returns_error_immediately_when_handshake_is_fatal() {
     crate::apm::connection::signal_handshake_fatal();
 
     let result = ApmApp::new(
-        "key".to_string(), "127.0.0.1:1".to_string(),
-        "http://127.0.0.1:1/metrics".to_string(), crate::newrelic::tls_fallback::test_client(),
-        "fn".to_string(), "fn".to_string(), "1".to_string(),
-        None, None, 1,
-        DeploymentContext::Normal { mode: crate::config::deployment::TelemetryMode::Apm },
-    ).await;
+        "key".to_string(),
+        "127.0.0.1:1".to_string(),
+        "http://127.0.0.1:1/metrics".to_string(),
+        crate::newrelic::tls_fallback::test_client(),
+        "fn".to_string(),
+        "fn".to_string(),
+        "1".to_string(),
+        None,
+        None,
+        1,
+        DeploymentContext::Normal {
+            mode: crate::config::deployment::TelemetryMode::Apm,
+        },
+    )
+    .await;
 
     assert!(result.is_err());
     assert!(format!("{:#}", result.unwrap_err()).contains("permanently disabled"));
@@ -563,12 +667,21 @@ async fn apm_app_new_retries_all_attempts_and_returns_error_on_connection_refuse
     crate::apm::connection::reset_connect_stats();
 
     let result = ApmApp::new(
-        "key".to_string(), "127.0.0.1:1".to_string(),
-        "http://127.0.0.1:1/metrics".to_string(), crate::newrelic::tls_fallback::test_client(),
-        "fn".to_string(), "fn".to_string(), "1".to_string(),
-        None, None, 1,
-        DeploymentContext::Normal { mode: crate::config::deployment::TelemetryMode::Apm },
-    ).await;
+        "key".to_string(),
+        "127.0.0.1:1".to_string(),
+        "http://127.0.0.1:1/metrics".to_string(),
+        crate::newrelic::tls_fallback::test_client(),
+        "fn".to_string(),
+        "fn".to_string(),
+        "1".to_string(),
+        None,
+        None,
+        1,
+        DeploymentContext::Normal {
+            mode: crate::config::deployment::TelemetryMode::Apm,
+        },
+    )
+    .await;
 
     // All 3 attempts fail → must return Err (not panic, not hang).
     assert!(result.is_err());
@@ -579,10 +692,21 @@ async fn apm_app_new_retries_all_attempts_and_returns_error_on_connection_refuse
 #[tokio::test]
 async fn try_connect_wraps_preconnect_failure_with_context() {
     let result = ApmApp::try_connect(
-        "key", "127.0.0.1:1", "http://metric", &crate::newrelic::tls_fallback::test_client(),
-        "fn", "fn", "1", &None, &None, 1,
-        DeploymentContext::Normal { mode: crate::config::deployment::TelemetryMode::Apm },
-    ).await;
+        "key",
+        "127.0.0.1:1",
+        "http://metric",
+        &crate::newrelic::tls_fallback::test_client(),
+        "fn",
+        "fn",
+        "1",
+        &None,
+        &None,
+        1,
+        DeploymentContext::Normal {
+            mode: crate::config::deployment::TelemetryMode::Apm,
+        },
+    )
+    .await;
     assert!(result.is_err());
     assert!(
         format!("{:#}", result.unwrap_err()).contains("PreConnect"),
@@ -594,13 +718,21 @@ async fn try_connect_wraps_preconnect_failure_with_context() {
 async fn try_connect_covers_explicit_account_id_and_region_path() {
     // Passes Some(..) for both optional args so the non-default branches run.
     let result = ApmApp::try_connect(
-        "key", "127.0.0.1:1", "http://metric", &crate::newrelic::tls_fallback::test_client(),
-        "fn", "fn", "1",
+        "key",
+        "127.0.0.1:1",
+        "http://metric",
+        &crate::newrelic::tls_fallback::test_client(),
+        "fn",
+        "fn",
+        "1",
         &Some("123456789012".to_string()),
         &Some("eu-west-1".to_string()),
         1,
-        DeploymentContext::Normal { mode: crate::config::deployment::TelemetryMode::Apm },
-    ).await;
+        DeploymentContext::Normal {
+            mode: crate::config::deployment::TelemetryMode::Apm,
+        },
+    )
+    .await;
     assert!(result.is_err()); // preconnect still fails
 }
 
@@ -608,13 +740,17 @@ async fn try_connect_covers_explicit_account_id_and_region_path() {
 
 #[tokio::test]
 async fn process_agent_payload_empty_bytes_returns_ok() {
-    let result = test_apm_app().process_agent_payload(b"".to_vec(), "req-1").await;
+    let result = test_apm_app()
+        .process_agent_payload(b"".to_vec(), "req-1")
+        .await;
     assert!(result.is_ok());
 }
 
 #[tokio::test]
 async fn process_agent_payload_invalid_utf8_returns_error() {
-    let result = test_apm_app().process_agent_payload(vec![0xFF, 0xFE], "req-1").await;
+    let result = test_apm_app()
+        .process_agent_payload(vec![0xFF, 0xFE], "req-1")
+        .await;
     assert!(result.is_err());
 }
 
@@ -684,7 +820,7 @@ async fn process_agent_payload_v2_ruby_triggers_normalizers() {
 
     match prev {
         Some(v) => std::env::set_var("AWS_EXECUTION_ENV", v),
-        None    => std::env::remove_var("AWS_EXECUTION_ENV"),
+        None => std::env::remove_var("AWS_EXECUTION_ENV"),
     }
     assert!(result.is_ok());
 }
@@ -785,7 +921,10 @@ async fn send_error_events_buffered_noop_when_disabled() {
 
     let app = test_apm_app();
     let result = app
-        .send_error_events_buffered(vec![serde_json::json!({"type": "TransactionError"})], "req-1")
+        .send_error_events_buffered(
+            vec![serde_json::json!({"type": "TransactionError"})],
+            "req-1",
+        )
         .await;
     assert!(result.is_ok());
 
@@ -797,7 +936,10 @@ async fn send_error_events_buffered_noop_when_disabled() {
 async fn send_error_events_buffered_buffers_on_network_failure() {
     // Port 1 → ECONNREFUSED → buffers → returns Ok(())
     let result = test_apm_app()
-        .send_error_events_buffered(vec![serde_json::json!({"type": "TransactionError"})], "req-1")
+        .send_error_events_buffered(
+            vec![serde_json::json!({"type": "TransactionError"})],
+            "req-1",
+        )
         .await;
     assert!(result.is_ok());
 }
@@ -810,7 +952,9 @@ async fn process_agent_payload_empty_data_array_is_skipped() {
     let payload = make_v1_payload(serde_json::json!({
         "metric_data": []
     }));
-    let result = test_apm_app().process_agent_payload(payload, "req-empty-data").await;
+    let result = test_apm_app()
+        .process_agent_payload(payload, "req-empty-data")
+        .await;
     assert!(result.is_ok());
 }
 
@@ -820,7 +964,9 @@ async fn process_agent_payload_unknown_type_hits_warn_arm_in_spawn() {
     let payload = make_v1_payload(serde_json::json!({
         "totally_unknown_type": [{"event": "data"}]
     }));
-    let result = test_apm_app().process_agent_payload(payload, "req-unknown-type").await;
+    let result = test_apm_app()
+        .process_agent_payload(payload, "req-unknown-type")
+        .await;
     assert!(result.is_ok());
 }
 
@@ -841,7 +987,9 @@ async fn process_agent_payload_v2_ruby_normalizes_all_six_data_types() {
         "custom_event_data":      [null, {}, [[{"transaction.name": "ruby-hw"}, {}, {}]]],
         "transaction_sample_data":[null, [["txn-id", 0, "ruby-hw", 0.0, "encoded"]]]
     }));
-    let result = test_apm_app().process_agent_payload(payload, "req-v2-all").await;
+    let result = test_apm_app()
+        .process_agent_payload(payload, "req-v2-all")
+        .await;
 
     match prev {
         Some(v) => std::env::set_var("AWS_EXECUTION_ENV", v),
@@ -854,7 +1002,9 @@ async fn process_agent_payload_v2_ruby_normalizes_all_six_data_types() {
 
 #[tokio::test]
 async fn process_merged_agent_payloads_empty_list_returns_ok() {
-    let result = test_apm_app().process_merged_agent_payloads(vec![], "req-merged-empty", "arn:test").await;
+    let result = test_apm_app()
+        .process_merged_agent_payloads(vec![], "req-merged-empty", "arn:test")
+        .await;
     assert_eq!(result.unwrap(), 0, "no chunks given, none sent");
 }
 
@@ -874,9 +1024,18 @@ async fn process_merged_agent_payloads_single_chunk_delegates_to_single_payload_
         .await;
     assert_eq!(result.unwrap(), 1, "one chunk parsed and attempted");
 
-    let buffered = crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER.lock().unwrap();
-    let entries: Vec<_> = buffered.iter().filter(|e| e.request_id == "req-merged-single").collect();
-    assert_eq!(entries.len(), 1, "a single chunk must buffer as exactly one entry");
+    let buffered = crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER
+        .lock()
+        .unwrap();
+    let entries: Vec<_> = buffered
+        .iter()
+        .filter(|e| e.request_id == "req-merged-single")
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "a single chunk must buffer as exactly one entry"
+    );
     assert_eq!(entries[0].data[2].as_array().unwrap().len(), 1);
 }
 
@@ -899,10 +1058,14 @@ async fn process_merged_agent_payloads_merges_mergeable_event_list_types_across_
         .await;
     assert_eq!(result.unwrap(), 2, "both chunks parsed and attempted");
 
-    let buffered = crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER.lock().unwrap();
+    let buffered = crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER
+        .lock()
+        .unwrap();
     let entries: Vec<_> = buffered
         .iter()
-        .filter(|e| e.request_id == "req-merged-analytic" && e.telemetry_type == "analytic_event_data")
+        .filter(|e| {
+            e.request_id == "req-merged-analytic" && e.telemetry_type == "analytic_event_data"
+        })
         .collect();
     assert_eq!(
         entries.len(),
@@ -910,9 +1073,16 @@ async fn process_merged_agent_payloads_merges_mergeable_event_list_types_across_
         "two chunks of a mergeable type must buffer as exactly one merged entry, not two"
     );
     let events = entries[0].data[2].as_array().unwrap();
-    assert_eq!(events.len(), 5, "merged entry must contain all 5 events from both chunks");
+    assert_eq!(
+        events.len(),
+        5,
+        "merged entry must contain all 5 events from both chunks"
+    );
     assert_eq!(entries[0].data[1]["events_seen"], serde_json::json!(5));
-    assert_eq!(entries[0].data[1]["reservoir_size"], serde_json::json!(1200));
+    assert_eq!(
+        entries[0].data[1]["reservoir_size"],
+        serde_json::json!(1200)
+    );
 }
 
 #[tokio::test]
@@ -934,7 +1104,9 @@ async fn process_merged_agent_payloads_keeps_non_mergeable_types_per_chunk() {
         .await;
     assert_eq!(result.unwrap(), 2, "both chunks parsed and attempted");
 
-    let buffered = crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER.lock().unwrap();
+    let buffered = crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER
+        .lock()
+        .unwrap();
     let entries: Vec<_> = buffered
         .iter()
         .filter(|e| e.request_id == "req-merged-metric" && e.telemetry_type == "metric_data")
@@ -962,18 +1134,32 @@ async fn process_merged_agent_payloads_skips_unparseable_chunk_but_sends_the_res
     let bad_chunk = vec![0xFF, 0xFE]; // invalid utf8 — parse_agent_payload errors
 
     let result = test_apm_app()
-        .process_merged_agent_payloads(vec![bad_chunk.clone(), good_chunk], "req-merged-partial-fail", "arn:test")
+        .process_merged_agent_payloads(
+            vec![bad_chunk.clone(), good_chunk],
+            "req-merged-partial-fail",
+            "arn:test",
+        )
         .await;
     // The count, not just Ok/Err, is what a caller must check to avoid logging
     // "Successfully sent 2" when only 1 of 2 actually was.
-    assert_eq!(result.unwrap(), 1, "only the good chunk was actually sent; the bad one was buffered, not sent");
+    assert_eq!(
+        result.unwrap(),
+        1,
+        "only the good chunk was actually sent; the bad one was buffered, not sent"
+    );
 
-    let buffered = crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER.lock().unwrap();
+    let buffered = crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER
+        .lock()
+        .unwrap();
     let entries: Vec<_> = buffered
         .iter()
         .filter(|e| e.request_id == "req-merged-partial-fail")
         .collect();
-    assert_eq!(entries.len(), 1, "the good chunk must still be sent (and buffered on failure)");
+    assert_eq!(
+        entries.len(),
+        1,
+        "the good chunk must still be sent (and buffered on failure)"
+    );
 
     // The bad chunk's raw bytes must be buffered for retry, not dropped.
     let failed_agent_payloads = crate::event_loop::FAILED_AGENT_PAYLOADS.lock().unwrap();
@@ -981,7 +1167,11 @@ async fn process_merged_agent_payloads_skips_unparseable_chunk_but_sends_the_res
         .iter()
         .filter(|p| p.request_id == "req-merged-partial-fail")
         .collect();
-    assert_eq!(dropped.len(), 1, "the unparseable chunk must be buffered for retry, not dropped");
+    assert_eq!(
+        dropped.len(),
+        1,
+        "the unparseable chunk must be buffered for retry, not dropped"
+    );
     assert_eq!(dropped[0].payload_bytes, bad_chunk);
 }
 
@@ -1008,14 +1198,22 @@ async fn process_merged_agent_payloads_all_chunks_unparseable_buffers_all_and_se
         .await;
     // Parse failures buffer instead of propagating as Err, but the count must
     // still show 0 sent.
-    assert_eq!(result.unwrap(), 0, "every chunk failed to parse — zero were actually sent");
+    assert_eq!(
+        result.unwrap(),
+        0,
+        "every chunk failed to parse — zero were actually sent"
+    );
 
     let failed_agent_payloads = crate::event_loop::FAILED_AGENT_PAYLOADS.lock().unwrap();
     let dropped: Vec<_> = failed_agent_payloads
         .iter()
         .filter(|p| p.request_id == "req-merged-all-fail")
         .collect();
-    assert_eq!(dropped.len(), 2, "both unparseable chunks must be buffered for retry, not silently dropped");
+    assert_eq!(
+        dropped.len(),
+        2,
+        "both unparseable chunks must be buffered for retry, not silently dropped"
+    );
 }
 
 // ── send_shutdown_error_event ─────────────────────────────────────────────────

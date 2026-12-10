@@ -6,14 +6,10 @@
 //! This module synthesizes error messages for Lambda errors (timeout, platform faults, etc.)
 //! and sends them to the New Relic telemetry endpoint (Vortex) similar to the Go extension.
 
+use crate::{config::ExtensionConfig, newrelic::client::NewRelicClient, EXTENSION_VERSION};
 use once_cell::sync::Lazy;
 use std::sync::{Arc, Mutex};
 use tracing::{debug, error, warn};
-use crate::{
-    config::ExtensionConfig,
-    newrelic::client::NewRelicClient,
-    EXTENSION_VERSION,
-};
 
 /// Store platform metrics for error synthesis (from platform.report events)
 #[derive(Debug, Clone)]
@@ -78,7 +74,10 @@ pub async fn retry_failed_errors(
         return false;
     }
 
-    debug!("Retrying {} failed error(s) from previous invocation(s)", failed_errors.len());
+    debug!(
+        "Retrying {} failed error(s) from previous invocation(s)",
+        failed_errors.len()
+    );
 
     for failed_error in failed_errors {
         debug!(
@@ -105,7 +104,10 @@ pub async fn retry_failed_errors(
                 );
                 // Mark as sent on success
                 if let Ok(mut sent_errors) = SENT_ERRORS.lock() {
-                    sent_errors.insert((failed_error.request_id.clone(), failed_error.error_type.clone()));
+                    sent_errors.insert((
+                        failed_error.request_id.clone(),
+                        failed_error.error_type.clone(),
+                    ));
                 }
             }
             Err(e) => {
@@ -128,14 +130,20 @@ pub fn clear_sent_errors_for_request(request_id: &str) {
         let prev_count = sent_errors.len();
         sent_errors.clear();
         if prev_count > 0 {
-            debug!("Cleared {} sent error(s) for new invocation (request: {})", prev_count, request_id);
+            debug!(
+                "Cleared {} sent error(s) for new invocation (request: {})",
+                prev_count, request_id
+            );
         }
     }
 
     // Also clear the last detected error for new invocation
     if let Ok(mut last_error) = LAST_DETECTED_ERROR.lock() {
         if last_error.is_some() {
-            debug!("Cleared last detected error for new invocation (request: {})", request_id);
+            debug!(
+                "Cleared last detected error for new invocation (request: {})",
+                request_id
+            );
             *last_error = None;
         }
     }
@@ -213,11 +221,17 @@ pub async fn send_timeout_error(
     if let Ok(sent_errors) = SENT_ERRORS.lock() {
         let key = (request_id.to_string(), "LambdaTimeout".to_string());
         if sent_errors.contains(&key) {
-            debug!("Already sent timeout error for request {} (type dedup), skipping duplicate", request_id);
+            debug!(
+                "Already sent timeout error for request {} (type dedup), skipping duplicate",
+                request_id
+            );
             return;
         }
     }
-    debug!("Synthesizing timeout error for request {}: {}", request_id, timeout_msg);
+    debug!(
+        "Synthesizing timeout error for request {}: {}",
+        request_id, timeout_msg
+    );
 
     // Attempt to send - only mark as sent on success
     match send_error_to_telemetry_internal(
@@ -237,7 +251,10 @@ pub async fn send_timeout_error(
             }
         }
         Err(e) => {
-            warn!("Failed to send timeout error for {}: {} - will retry on next invoke", request_id, e);
+            warn!(
+                "Failed to send timeout error for {}: {} - will retry on next invoke",
+                request_id, e
+            );
             // Store for retry on next invocation
             if let Ok(mut failed_errors) = FAILED_ERRORS.lock() {
                 failed_errors.push(FailedError {
@@ -283,20 +300,25 @@ pub async fn send_platform_fault_error(
     // Compose the fault message with memory info
     let fault_msg = format!(
         "RequestId: {} AWS Lambda platform fault caused a shutdown{}",
-        request_id,
-        memory_info
+        request_id, memory_info
     );
 
     // Check if we already sent a platform fault error for this request (by error type, not exact message)
     if let Ok(sent_errors) = SENT_ERRORS.lock() {
         let key = (request_id.to_string(), "LambdaPlatformFault".to_string());
         if sent_errors.contains(&key) {
-            debug!("Already sent platform fault error for request {} (type dedup), skipping duplicate", request_id);
+            debug!(
+                "Already sent platform fault error for request {} (type dedup), skipping duplicate",
+                request_id
+            );
             return;
         }
     }
 
-    debug!("Synthesizing platform fault error for request {}: {}", request_id, fault_msg);
+    debug!(
+        "Synthesizing platform fault error for request {}: {}",
+        request_id, fault_msg
+    );
 
     // Attempt to send - only mark as sent on success
     match send_error_to_telemetry_internal(
@@ -316,7 +338,10 @@ pub async fn send_platform_fault_error(
             }
         }
         Err(e) => {
-            warn!("Failed to send platform fault error for {}: {} - will retry on next invoke", request_id, e);
+            warn!(
+                "Failed to send platform fault error for {}: {} - will retry on next invoke",
+                request_id, e
+            );
             // Store for retry on next invocation
             if let Ok(mut failed_errors) = FAILED_ERRORS.lock() {
                 failed_errors.push(FailedError {
@@ -345,7 +370,10 @@ pub async fn send_lambda_error(
     if let Ok(sent_errors) = SENT_ERRORS.lock() {
         let key = (request_id.to_string(), error_type.to_string());
         if sent_errors.contains(&key) {
-            debug!("Already sent {} error for request {} (type dedup), skipping duplicate", error_type, request_id);
+            debug!(
+                "Already sent {} error for request {} (type dedup), skipping duplicate",
+                error_type, request_id
+            );
             return;
         }
     }
@@ -354,21 +382,29 @@ pub async fn send_lambda_error(
     let arn = if invoked_function_arn.is_empty() {
         let fallback = crate::get_global_fallback_arn();
         if !fallback.is_empty() {
-            debug!("Using registration fallback ARN for error synthesis (request: {})", request_id);
+            debug!(
+                "Using registration fallback ARN for error synthesis (request: {})",
+                request_id
+            );
             fallback
         } else {
             error!("CRITICAL: Global context ARN is empty during error synthesis (request: {}) - this should never happen after registration", request_id);
             // Last resort: construct from config (account_id is always available from AWS Lambda registration)
-            format!("arn:aws:lambda:{}:{}:function:{}",
-                std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string()),
-                config.aws.account_id.as_deref().unwrap_or("000000000000"),
-                config.aws.function_name)
+            {
+                let region =
+                    std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
+                let account_id = config.aws.account_id.as_deref().unwrap_or("000000000000");
+                crate::config::lambda_function_arn(&region, account_id, &config.aws.function_name)
+            }
         }
     } else {
         invoked_function_arn.to_string()
     };
 
-    debug!("Synthesizing Lambda error for request {}: {} - {} (ARN: {})", request_id, error_type, error_message, arn);
+    debug!(
+        "Synthesizing Lambda error for request {}: {} - {} (ARN: {})",
+        request_id, error_type, error_message, arn
+    );
 
     // Attempt to send - only mark as sent on success
     match send_error_to_telemetry_internal(
@@ -388,7 +424,10 @@ pub async fn send_lambda_error(
             }
         }
         Err(e) => {
-            warn!("Failed to send Lambda error for {}: {} - will retry on next invoke", request_id, e);
+            warn!(
+                "Failed to send Lambda error for {}: {} - will retry on next invoke",
+                request_id, e
+            );
             // Store for retry on next invocation
             if let Ok(mut failed_errors) = FAILED_ERRORS.lock() {
                 failed_errors.push(FailedError {
@@ -441,10 +480,18 @@ async fn send_error_to_telemetry_internal(
 
     let payload_json = payload.to_string();
 
-    debug!("Sending synthesized error ({}) to telemetry endpoint for request {}", error_class, request_id);
+    debug!(
+        "Sending synthesized error ({}) to telemetry endpoint for request {}",
+        error_class, request_id
+    );
 
-    newrelic_client.send_agent_payload(config, &payload_json).await?;
+    newrelic_client
+        .send_agent_payload(config, &payload_json)
+        .await?;
 
-    debug!("Successfully sent synthesized error to telemetry endpoint for request: {}", request_id);
+    debug!(
+        "Successfully sent synthesized error to telemetry endpoint for request: {}",
+        request_id
+    );
     Ok(())
 }

@@ -10,17 +10,16 @@
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::time::Duration;
     use crate::config::ExtensionConfig;
     use crate::error_synthesis::{
         clear_sent_errors_for_request, retry_failed_errors, send_lambda_error,
-        send_platform_fault_error, send_timeout_error, store_platform_metrics,
-        FailedError, LastDetectedError,
-        FAILED_ERRORS, LAST_DETECTED_ERROR, LAST_PLATFORM_METRICS, SENT_ERRORS,
+        send_platform_fault_error, send_timeout_error, store_platform_metrics, FailedError,
+        LastDetectedError, FAILED_ERRORS, LAST_DETECTED_ERROR, LAST_PLATFORM_METRICS, SENT_ERRORS,
     };
     use crate::newrelic::client::NewRelicClient;
     use serial_test::serial;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     // #[serial] because these touch the module's process-wide Mutex-guarded statics.
 
@@ -30,7 +29,9 @@ mod tests {
         store_platform_metrics("req-1".to_string(), Some(100.0), Some(128), Some(64));
         store_platform_metrics("req-2".to_string(), Some(200.0), Some(256), Some(128));
 
-        let guard = LAST_PLATFORM_METRICS.lock().expect("lock should not be poisoned");
+        let guard = LAST_PLATFORM_METRICS
+            .lock()
+            .expect("lock should not be poisoned");
         let metrics = guard.as_ref().expect("metrics should be stored");
         assert_eq!(metrics.request_id, "req-2");
         assert_eq!(metrics.duration_ms, Some(200.0));
@@ -43,7 +44,9 @@ mod tests {
     fn store_platform_metrics_accepts_all_none_fields() {
         store_platform_metrics("req-none".to_string(), None, None, None);
 
-        let guard = LAST_PLATFORM_METRICS.lock().expect("lock should not be poisoned");
+        let guard = LAST_PLATFORM_METRICS
+            .lock()
+            .expect("lock should not be poisoned");
         let metrics = guard.as_ref().expect("metrics should be stored");
         assert_eq!(metrics.request_id, "req-none");
         assert_eq!(metrics.duration_ms, None);
@@ -59,38 +62,66 @@ mod tests {
             sent.insert(("req-x".to_string(), "LambdaTimeout".to_string()));
         }
         {
-            let mut last = LAST_DETECTED_ERROR.lock().expect("lock should not be poisoned");
-            *last = Some(LastDetectedError { request_id: "req-x".to_string(), error_type: "OOM".to_string() });
+            let mut last = LAST_DETECTED_ERROR
+                .lock()
+                .expect("lock should not be poisoned");
+            *last = Some(LastDetectedError {
+                request_id: "req-x".to_string(),
+                error_type: "OOM".to_string(),
+            });
         }
 
         clear_sent_errors_for_request("req-x");
 
-        assert!(SENT_ERRORS.lock().expect("lock should not be poisoned").is_empty());
-        assert!(LAST_DETECTED_ERROR.lock().expect("lock should not be poisoned").is_none());
+        assert!(SENT_ERRORS
+            .lock()
+            .expect("lock should not be poisoned")
+            .is_empty());
+        assert!(LAST_DETECTED_ERROR
+            .lock()
+            .expect("lock should not be poisoned")
+            .is_none());
     }
 
     #[test]
     #[serial]
     fn clear_sent_errors_for_request_is_a_noop_on_already_empty_state() {
         // Must not panic when both statics are already empty/None.
-        SENT_ERRORS.lock().expect("lock should not be poisoned").clear();
-        *LAST_DETECTED_ERROR.lock().expect("lock should not be poisoned") = None;
+        SENT_ERRORS
+            .lock()
+            .expect("lock should not be poisoned")
+            .clear();
+        *LAST_DETECTED_ERROR
+            .lock()
+            .expect("lock should not be poisoned") = None;
 
         clear_sent_errors_for_request("req-empty");
 
-        assert!(SENT_ERRORS.lock().expect("lock should not be poisoned").is_empty());
-        assert!(LAST_DETECTED_ERROR.lock().expect("lock should not be poisoned").is_none());
+        assert!(SENT_ERRORS
+            .lock()
+            .expect("lock should not be poisoned")
+            .is_empty());
+        assert!(LAST_DETECTED_ERROR
+            .lock()
+            .expect("lock should not be poisoned")
+            .is_none());
     }
 
     // ── helpers ────────────────────────────────────────────────────────────────
 
-    fn noop_client_and_config() -> (Arc<crate::newrelic::client::NewRelicClient>, Arc<ExtensionConfig>) {
+    fn noop_client_and_config() -> (
+        Arc<crate::newrelic::client::NewRelicClient>,
+        Arc<ExtensionConfig>,
+    ) {
         let config = Arc::new(ExtensionConfig::default()); // license_key = None → send_agent_payload no-ops
         let client = Arc::new(crate::newrelic::client::NewRelicClient::new_noop());
         (client, config)
     }
 
-    fn failing_client_and_config() -> (Arc<crate::newrelic::client::NewRelicClient>, Arc<ExtensionConfig>) {
+    fn failing_client_and_config() -> (
+        Arc<crate::newrelic::client::NewRelicClient>,
+        Arc<ExtensionConfig>,
+    ) {
         let mut cfg = ExtensionConfig::default();
         cfg.new_relic.license_key = Some("test-key".to_string());
         // Port 1 → immediate ECONNREFUSED; budget=0 → no retries
@@ -137,7 +168,10 @@ mod tests {
         // Queue must be cleared regardless of outcome
         assert!(FAILED_ERRORS.lock().unwrap().is_empty());
         // Successful retry marks it as sent
-        assert!(SENT_ERRORS.lock().unwrap().contains(&("r1".to_string(), "LambdaTimeout".to_string())));
+        assert!(SENT_ERRORS
+            .lock()
+            .unwrap()
+            .contains(&("r1".to_string(), "LambdaTimeout".to_string())));
     }
 
     #[tokio::test]
@@ -168,9 +202,19 @@ mod tests {
         store_platform_metrics("req-t1".to_string(), Some(3500.0), Some(128), Some(64));
 
         let (client, config) = noop_client_and_config();
-        send_timeout_error("req-t1", "arn:aws:lambda:us-east-1:123:function:fn", Some(10.0), &client, &config).await;
+        send_timeout_error(
+            "req-t1",
+            "arn:aws:lambda:us-east-1:123:function:fn",
+            Some(10.0),
+            &client,
+            &config,
+        )
+        .await;
 
-        assert!(SENT_ERRORS.lock().unwrap().contains(&("req-t1".to_string(), "LambdaTimeout".to_string())));
+        assert!(SENT_ERRORS
+            .lock()
+            .unwrap()
+            .contains(&("req-t1".to_string(), "LambdaTimeout".to_string())));
     }
 
     #[tokio::test]
@@ -181,9 +225,19 @@ mod tests {
         store_platform_metrics("other-req".to_string(), Some(9000.0), None, None);
 
         let (client, config) = noop_client_and_config();
-        send_timeout_error("req-t2", "arn:aws:lambda:us-east-1:123:function:fn", Some(5.0), &client, &config).await;
+        send_timeout_error(
+            "req-t2",
+            "arn:aws:lambda:us-east-1:123:function:fn",
+            Some(5.0),
+            &client,
+            &config,
+        )
+        .await;
 
-        assert!(SENT_ERRORS.lock().unwrap().contains(&("req-t2".to_string(), "LambdaTimeout".to_string())));
+        assert!(SENT_ERRORS
+            .lock()
+            .unwrap()
+            .contains(&("req-t2".to_string(), "LambdaTimeout".to_string())));
     }
 
     #[tokio::test]
@@ -192,19 +246,39 @@ mod tests {
         reset_globals();
         // No platform metrics and no timeout_seconds
         let (client, config) = noop_client_and_config();
-        send_timeout_error("req-t3", "arn:aws:lambda:us-east-1:123:function:fn", None, &client, &config).await;
+        send_timeout_error(
+            "req-t3",
+            "arn:aws:lambda:us-east-1:123:function:fn",
+            None,
+            &client,
+            &config,
+        )
+        .await;
 
-        assert!(SENT_ERRORS.lock().unwrap().contains(&("req-t3".to_string(), "LambdaTimeout".to_string())));
+        assert!(SENT_ERRORS
+            .lock()
+            .unwrap()
+            .contains(&("req-t3".to_string(), "LambdaTimeout".to_string())));
     }
 
     #[tokio::test]
     #[serial]
     async fn send_timeout_error_skips_duplicate_for_same_request() {
         reset_globals();
-        SENT_ERRORS.lock().unwrap().insert(("req-dup".to_string(), "LambdaTimeout".to_string()));
+        SENT_ERRORS
+            .lock()
+            .unwrap()
+            .insert(("req-dup".to_string(), "LambdaTimeout".to_string()));
 
         let (client, config) = noop_client_and_config();
-        send_timeout_error("req-dup", "arn:aws:lambda:us-east-1:123:function:fn", Some(3.0), &client, &config).await;
+        send_timeout_error(
+            "req-dup",
+            "arn:aws:lambda:us-east-1:123:function:fn",
+            Some(3.0),
+            &client,
+            &config,
+        )
+        .await;
 
         // Only one entry — the original; no new FAILED_ERRORS added
         assert_eq!(SENT_ERRORS.lock().unwrap().len(), 1);
@@ -216,7 +290,14 @@ mod tests {
     async fn send_timeout_error_stores_in_failed_errors_on_network_failure() {
         reset_globals();
         let (client, config) = failing_client_and_config();
-        send_timeout_error("req-tf", "arn:aws:lambda:us-east-1:123:function:fn", Some(3.0), &client, &config).await;
+        send_timeout_error(
+            "req-tf",
+            "arn:aws:lambda:us-east-1:123:function:fn",
+            Some(3.0),
+            &client,
+            &config,
+        )
+        .await;
 
         assert!(!FAILED_ERRORS.lock().unwrap().is_empty());
         let entry = FAILED_ERRORS.lock().unwrap();
@@ -233,9 +314,18 @@ mod tests {
         store_platform_metrics("req-pf1".to_string(), None, Some(512), Some(480));
 
         let (client, config) = noop_client_and_config();
-        send_platform_fault_error("req-pf1", "arn:aws:lambda:us-east-1:123:function:fn", &client, &config).await;
+        send_platform_fault_error(
+            "req-pf1",
+            "arn:aws:lambda:us-east-1:123:function:fn",
+            &client,
+            &config,
+        )
+        .await;
 
-        assert!(SENT_ERRORS.lock().unwrap().contains(&("req-pf1".to_string(), "LambdaPlatformFault".to_string())));
+        assert!(SENT_ERRORS
+            .lock()
+            .unwrap()
+            .contains(&("req-pf1".to_string(), "LambdaPlatformFault".to_string())));
     }
 
     #[tokio::test]
@@ -245,19 +335,37 @@ mod tests {
         store_platform_metrics("other".to_string(), None, Some(128), Some(64));
 
         let (client, config) = noop_client_and_config();
-        send_platform_fault_error("req-pf2", "arn:aws:lambda:us-east-1:123:function:fn", &client, &config).await;
+        send_platform_fault_error(
+            "req-pf2",
+            "arn:aws:lambda:us-east-1:123:function:fn",
+            &client,
+            &config,
+        )
+        .await;
 
-        assert!(SENT_ERRORS.lock().unwrap().contains(&("req-pf2".to_string(), "LambdaPlatformFault".to_string())));
+        assert!(SENT_ERRORS
+            .lock()
+            .unwrap()
+            .contains(&("req-pf2".to_string(), "LambdaPlatformFault".to_string())));
     }
 
     #[tokio::test]
     #[serial]
     async fn send_platform_fault_skips_duplicate_for_same_request() {
         reset_globals();
-        SENT_ERRORS.lock().unwrap().insert(("req-pfdup".to_string(), "LambdaPlatformFault".to_string()));
+        SENT_ERRORS
+            .lock()
+            .unwrap()
+            .insert(("req-pfdup".to_string(), "LambdaPlatformFault".to_string()));
 
         let (client, config) = noop_client_and_config();
-        send_platform_fault_error("req-pfdup", "arn:aws:lambda:us-east-1:123:function:fn", &client, &config).await;
+        send_platform_fault_error(
+            "req-pfdup",
+            "arn:aws:lambda:us-east-1:123:function:fn",
+            &client,
+            &config,
+        )
+        .await;
 
         assert_eq!(SENT_ERRORS.lock().unwrap().len(), 1);
         assert!(FAILED_ERRORS.lock().unwrap().is_empty());
@@ -268,10 +376,19 @@ mod tests {
     async fn send_platform_fault_stores_in_failed_errors_on_network_failure() {
         reset_globals();
         let (client, config) = failing_client_and_config();
-        send_platform_fault_error("req-pff", "arn:aws:lambda:us-east-1:123:function:fn", &client, &config).await;
+        send_platform_fault_error(
+            "req-pff",
+            "arn:aws:lambda:us-east-1:123:function:fn",
+            &client,
+            &config,
+        )
+        .await;
 
         assert!(!FAILED_ERRORS.lock().unwrap().is_empty());
-        assert_eq!(FAILED_ERRORS.lock().unwrap()[0].error_type, "LambdaPlatformFault");
+        assert_eq!(
+            FAILED_ERRORS.lock().unwrap()[0].error_type,
+            "LambdaPlatformFault"
+        );
     }
 
     #[tokio::test]
@@ -282,9 +399,18 @@ mod tests {
         store_platform_metrics("req-pfpartial".to_string(), None, None, None);
 
         let (client, config) = noop_client_and_config();
-        send_platform_fault_error("req-pfpartial", "arn:aws:lambda:us-east-1:123:function:fn", &client, &config).await;
+        send_platform_fault_error(
+            "req-pfpartial",
+            "arn:aws:lambda:us-east-1:123:function:fn",
+            &client,
+            &config,
+        )
+        .await;
 
-        assert!(SENT_ERRORS.lock().unwrap().contains(&("req-pfpartial".to_string(), "LambdaPlatformFault".to_string())));
+        assert!(SENT_ERRORS.lock().unwrap().contains(&(
+            "req-pfpartial".to_string(),
+            "LambdaPlatformFault".to_string()
+        )));
     }
 
     // ── send_lambda_error ──────────────────────────────────────────────────────
@@ -293,10 +419,21 @@ mod tests {
     #[serial]
     async fn send_lambda_error_skips_duplicate_for_same_request_and_type() {
         reset_globals();
-        SENT_ERRORS.lock().unwrap().insert(("req-le".to_string(), "CustomError".to_string()));
+        SENT_ERRORS
+            .lock()
+            .unwrap()
+            .insert(("req-le".to_string(), "CustomError".to_string()));
 
         let (client, config) = noop_client_and_config();
-        send_lambda_error("msg", "req-le", "arn:aws:lambda:us-east-1:123:function:fn", "CustomError", &client, &config).await;
+        send_lambda_error(
+            "msg",
+            "req-le",
+            "arn:aws:lambda:us-east-1:123:function:fn",
+            "CustomError",
+            &client,
+            &config,
+        )
+        .await;
 
         assert_eq!(SENT_ERRORS.lock().unwrap().len(), 1);
         assert!(FAILED_ERRORS.lock().unwrap().is_empty());
@@ -314,9 +451,13 @@ mod tests {
             "RuntimeError",
             &client,
             &config,
-        ).await;
+        )
+        .await;
 
-        assert!(SENT_ERRORS.lock().unwrap().contains(&("req-le2".to_string(), "RuntimeError".to_string())));
+        assert!(SENT_ERRORS
+            .lock()
+            .unwrap()
+            .contains(&("req-le2".to_string(), "RuntimeError".to_string())));
     }
 
     #[tokio::test]
@@ -324,7 +465,15 @@ mod tests {
     async fn send_lambda_error_stores_in_failed_errors_on_network_failure() {
         reset_globals();
         let (client, config) = failing_client_and_config();
-        send_lambda_error("msg", "req-lef", "arn:aws:lambda:us-east-1:123:function:fn", "RuntimeError", &client, &config).await;
+        send_lambda_error(
+            "msg",
+            "req-lef",
+            "arn:aws:lambda:us-east-1:123:function:fn",
+            "RuntimeError",
+            &client,
+            &config,
+        )
+        .await;
 
         assert!(!FAILED_ERRORS.lock().unwrap().is_empty());
         assert_eq!(FAILED_ERRORS.lock().unwrap()[0].error_type, "RuntimeError");
@@ -345,6 +494,9 @@ mod tests {
 
         send_lambda_error("msg", "req-lastresort", "", "RuntimeError", &client, &cfg).await;
 
-        assert!(SENT_ERRORS.lock().unwrap().contains(&("req-lastresort".to_string(), "RuntimeError".to_string())));
+        assert!(SENT_ERRORS
+            .lock()
+            .unwrap()
+            .contains(&("req-lastresort".to_string(), "RuntimeError".to_string())));
     }
 }

@@ -3,13 +3,17 @@
 
 #[cfg(test)]
 mod tests {
+    use super::super::credentials::{
+        merge_ca_bundle_if_needed, MERGED_BUNDLE_PATH, SYSTEM_BUNDLE_PATHS,
+    };
     use serial_test::serial;
-    use super::super::credentials::{merge_ca_bundle_if_needed, MERGED_BUNDLE_PATH, SYSTEM_BUNDLE_PATHS};
 
     /// Returns true if at least one system CA bundle path exists on this machine.
     /// Tests that require a system bundle are skipped when none is found (e.g. minimal CI images).
     fn system_bundle_available() -> bool {
-        SYSTEM_BUNDLE_PATHS.iter().any(|p| std::path::Path::new(p).exists())
+        SYSTEM_BUNDLE_PATHS
+            .iter()
+            .any(|p| std::path::Path::new(p).exists())
     }
 
     fn cleanup() {
@@ -99,7 +103,11 @@ mod tests {
         }
         cleanup();
         let fake_cert_path = "/tmp/nr_test_fake_cert.bin";
-        std::fs::write(fake_cert_path, b"this is not a certificate, just binary garbage").unwrap();
+        std::fs::write(
+            fake_cert_path,
+            b"this is not a certificate, just binary garbage",
+        )
+        .unwrap();
         std::env::set_var("SSL_CERT_FILE", fake_cert_path);
 
         merge_ca_bundle_if_needed();
@@ -162,7 +170,8 @@ mod tests {
         }
         cleanup();
         let fake_pem_path = "/tmp/nr_test_proxy_ca2.pem";
-        let custom_cert = b"-----BEGIN CERTIFICATE-----\nMIICustomCertData\n-----END CERTIFICATE-----\n";
+        let custom_cert =
+            b"-----BEGIN CERTIFICATE-----\nMIICustomCertData\n-----END CERTIFICATE-----\n";
         std::fs::write(fake_pem_path, custom_cert).unwrap();
         std::env::set_var("SSL_CERT_FILE", fake_pem_path);
 
@@ -307,10 +316,7 @@ mod tests {
         let result = super::super::get_new_relic_license_key(&conf).await;
         clear_aws_credentials_env();
 
-        assert!(
-            result.is_ok(),
-            "expected Ok(license_key)"
-        );
+        assert!(result.is_ok(), "expected Ok(license_key)");
         assert_eq!(result.unwrap(), "test-license-key-12345");
     }
 
@@ -319,16 +325,34 @@ mod tests {
         use super::super::credentials::decode_license_key;
         // A quoted string / number is valid JSON but the wrong shape; serde's own
         // message would echo the value.
-        for raw in [r#""NRAK-SECRETVALUE123""#, "123456789", r#"{"LicenseKey": "x""#] {
+        for raw in [
+            r#""NRAK-SECRETVALUE123""#,
+            "123456789",
+            r#"{"LicenseKey": "x""#,
+        ] {
             let err = decode_license_key(raw).unwrap_err();
             let msg = format!("{err:#} {err:?}");
-            assert!(!msg.contains("NRAK-SECRETVALUE123") && !msg.contains("123456789"), "secret echoed: {msg}");
+            assert!(
+                !msg.contains("NRAK-SECRETVALUE123") && !msg.contains("123456789"),
+                "secret echoed: {msg}"
+            );
         }
-        assert_eq!(decode_license_key(r#"{"LicenseKey":"abc"}"#).unwrap(), "abc");
+        assert_eq!(
+            decode_license_key(r#"{"LicenseKey":"abc"}"#).unwrap(),
+            "abc"
+        );
         // A trailing newline in the stored secret is trimmed (it would break every HTTP header).
-        assert_eq!(decode_license_key("{\"LicenseKey\":\"abc\\n\"}").unwrap(), "abc");
+        assert_eq!(
+            decode_license_key("{\"LicenseKey\":\"abc\\n\"}").unwrap(),
+            "abc"
+        );
         // A missing field keeps its name (helps the customer fix the secret) and never echoes a value.
-        let msg = decode_license_key(r#"{"Other":"SECRETVALUE"}"#).unwrap_err().to_string();
-        assert!(msg.contains("missing field `LicenseKey`") && !msg.contains("SECRETVALUE"), "{msg}");
+        let msg = decode_license_key(r#"{"Other":"SECRETVALUE"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("missing field `LicenseKey`") && !msg.contains("SECRETVALUE"),
+            "{msg}"
+        );
     }
 }

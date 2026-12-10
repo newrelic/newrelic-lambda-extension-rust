@@ -29,9 +29,7 @@ fn reset_lmi_cold_start_seen() {
     crate::LMI_COLD_START_SEEN.store(false, Ordering::Relaxed);
 }
 
-fn build_test_handles_with_tags_enabled(
-    apm_app: crate::apm::SharedApmApp,
-) -> LmiFlushHandles {
+fn build_test_handles_with_tags_enabled(apm_app: crate::apm::SharedApmApp) -> LmiFlushHandles {
     use crate::config::{deployment::DeploymentContext, ExtensionConfig};
     use crate::context::InvocationContext;
 
@@ -59,9 +57,7 @@ fn build_test_handles_with_tags_enabled(
     }
 }
 
-fn build_test_handles_with_tags_disabled(
-    apm_app: crate::apm::SharedApmApp,
-) -> LmiFlushHandles {
+fn build_test_handles_with_tags_disabled(apm_app: crate::apm::SharedApmApp) -> LmiFlushHandles {
     use crate::config::{deployment::DeploymentContext, ExtensionConfig};
     use crate::context::InvocationContext;
 

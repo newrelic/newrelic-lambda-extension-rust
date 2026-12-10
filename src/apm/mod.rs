@@ -11,11 +11,10 @@ pub mod collector;
 pub mod connection;
 pub mod error_event;
 pub mod id_generator;
+mod id_generator_tests;
 pub mod metric_api_buffer;
 pub mod metric_converter;
 pub mod payload_parser;
 pub mod telemetry_buffer;
-mod id_generator_tests;
 
 pub use app::{ApmApp, SharedApmApp};
-

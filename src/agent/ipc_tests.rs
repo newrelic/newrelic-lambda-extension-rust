@@ -46,12 +46,17 @@ mod tests {
         let rt = multi_thread_runtime();
 
         rt.block_on(async {
-            let _rx = init_telemetry_channel().await.expect("pipe init should succeed");
+            let _rx = init_telemetry_channel()
+                .await
+                .expect("pipe init should succeed");
 
             let file_type = std::fs::metadata(TELEMETRY_NAMED_PIPE_PATH)
                 .expect("pipe path should exist after init")
                 .file_type();
-            assert!(file_type.is_fifo(), "path must be a FIFO, not a regular file");
+            assert!(
+                file_type.is_fifo(),
+                "path must be a FIFO, not a regular file"
+            );
         });
 
         rt.shutdown_background();
@@ -65,7 +70,9 @@ mod tests {
         let rt = multi_thread_runtime();
 
         rt.block_on(async {
-            let mut rx = init_telemetry_channel().await.expect("pipe init should succeed");
+            let mut rx = init_telemetry_channel()
+                .await
+                .expect("pipe init should succeed");
 
             // Opening a FIFO for write blocks until a reader opens the other
             // end. The reader here is the background task spawned by
@@ -78,7 +85,8 @@ mod tests {
                     .write(true)
                     .open(TELEMETRY_NAMED_PIPE_PATH)
                     .expect("should be able to open the FIFO for write");
-                f.write_all(b"hello-telemetry").expect("write should succeed");
+                f.write_all(b"hello-telemetry")
+                    .expect("write should succeed");
                 // Dropping f closes the write end, so the reader's
                 // read_to_end sees EOF and returns the bytes written above.
             });
@@ -101,8 +109,11 @@ mod tests {
     #[serial]
     fn stale_regular_file_at_the_path_is_replaced_by_a_fifo() {
         cleanup();
-        std::fs::write(TELEMETRY_NAMED_PIPE_PATH, b"stale leftover content from a previous run")
-            .expect("should be able to create a stale regular file");
+        std::fs::write(
+            TELEMETRY_NAMED_PIPE_PATH,
+            b"stale leftover content from a previous run",
+        )
+        .expect("should be able to create a stale regular file");
         let rt = multi_thread_runtime();
 
         rt.block_on(async {

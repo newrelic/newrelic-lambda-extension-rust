@@ -83,7 +83,12 @@ mod tests {
         clear_batch_state();
 
         add_to_batch("req-1".into(), vec![1], None, "arn-1".into());
-        add_to_batch("req-1".into(), vec![2], Some("report".into()), "arn-2".into());
+        add_to_batch(
+            "req-1".into(),
+            vec![2],
+            Some("report".into()),
+            "arn-2".into(),
+        );
 
         // A second payload for the same request_id must be APPENDED, not overwrite the
         // first — losing an earlier payload silently drops customer telemetry.
@@ -197,8 +202,18 @@ mod tests {
     fn test_threshold_not_reached_with_two_reports() {
         clear_batch_state();
 
-        add_to_batch("req-1".into(), vec![1], Some("report1".into()), "arn".into());
-        add_to_batch("req-2".into(), vec![2], Some("report2".into()), "arn".into());
+        add_to_batch(
+            "req-1".into(),
+            vec![1],
+            Some("report1".into()),
+            "arn".into(),
+        );
+        add_to_batch(
+            "req-2".into(),
+            vec![2],
+            Some("report2".into()),
+            "arn".into(),
+        );
 
         assert!(!should_send_batch_by_threshold());
         clear_batch_state();
@@ -279,9 +294,19 @@ mod tests {
     fn test_get_batch_with_reports_returns_only_items_with_reports() {
         clear_batch_state();
 
-        add_to_batch("req-1".into(), vec![1], Some("report-1".into()), "arn".into());
+        add_to_batch(
+            "req-1".into(),
+            vec![1],
+            Some("report-1".into()),
+            "arn".into(),
+        );
         add_to_batch("req-2".into(), vec![2], None, "arn".into());
-        add_to_batch("req-3".into(), vec![3], Some("report-3".into()), "arn".into());
+        add_to_batch(
+            "req-3".into(),
+            vec![3],
+            Some("report-3".into()),
+            "arn".into(),
+        );
 
         let with_reports = get_batch_with_reports_only();
         assert_eq!(with_reports.len(), 2);
@@ -358,7 +383,10 @@ mod tests {
         assert!(chunks.len() >= 2, "Should split into multiple chunks");
 
         // All items should be accounted for
-        let total: usize = chunks.iter().map(|c: &Vec<BatchedAgentPayload>| c.len()).sum();
+        let total: usize = chunks
+            .iter()
+            .map(|c: &Vec<BatchedAgentPayload>| c.len())
+            .sum();
         assert_eq!(total, 3);
     }
 
@@ -472,9 +500,19 @@ mod tests {
         let newrelic_client = Arc::new(crate::newrelic::client::NewRelicClient::new(&config));
 
         // 2 with reports, 1 without
-        add_to_batch("req-1".into(), vec![1], Some("report-1".into()), "arn:test".into());
+        add_to_batch(
+            "req-1".into(),
+            vec![1],
+            Some("report-1".into()),
+            "arn:test".into(),
+        );
         add_to_batch("req-2".into(), vec![2], None, "arn:test".into());
-        add_to_batch("req-3".into(), vec![3], Some("report-3".into()), "arn:test".into());
+        add_to_batch(
+            "req-3".into(),
+            vec![3],
+            Some("report-3".into()),
+            "arn:test".into(),
+        );
 
         assert_eq!(AGENT_BATCH_BUFFER.len(), 3);
 
@@ -484,7 +522,9 @@ mod tests {
         // Items WITH reports should be removed, item WITHOUT report should remain
         assert_eq!(AGENT_BATCH_BUFFER.len(), 1);
         {
-            let remaining = AGENT_BATCH_BUFFER.get("req-2").expect("req-2 should remain");
+            let remaining = AGENT_BATCH_BUFFER
+                .get("req-2")
+                .expect("req-2 should remain");
             assert!(remaining.report_line.is_none());
         }
 
@@ -507,7 +547,12 @@ mod tests {
         let config = Arc::new(config);
         let newrelic_client = Arc::new(crate::newrelic::client::NewRelicClient::new(&config));
 
-        add_to_batch("req-1".into(), vec![1], Some("report".into()), "arn:test".into());
+        add_to_batch(
+            "req-1".into(),
+            vec![1],
+            Some("report".into()),
+            "arn:test".into(),
+        );
 
         send_batched_payloads_with_reports_only(newrelic_client, config).await;
 
@@ -548,7 +593,12 @@ mod tests {
         let config = Arc::new(ExtensionConfig::default());
         let newrelic_client = Arc::new(crate::newrelic::client::NewRelicClient::new(&config));
 
-        add_to_batch("req-1".into(), vec![1, 2, 3], Some("report".into()), "arn:test".into());
+        add_to_batch(
+            "req-1".into(),
+            vec![1, 2, 3],
+            Some("report".into()),
+            "arn:test".into(),
+        );
         add_to_batch("req-2".into(), vec![4, 5, 6], None, "arn:test".into());
 
         send_all_pending_payloads(newrelic_client, config, None).await;
@@ -571,15 +621,32 @@ mod tests {
         cfg.new_relic.data_collection_timeout = Some(std::time::Duration::from_millis(50));
         let config = Arc::new(cfg);
         let newrelic_client = Arc::new(crate::newrelic::client::NewRelicClient::new(&config));
-        add_to_batch("req-fail".into(), vec![1, 2, 3], Some("report".into()), "arn:test".into());
-        let original_timestamp = AGENT_BATCH_BUFFER.get("req-fail").expect("just added").timestamp;
+        add_to_batch(
+            "req-fail".into(),
+            vec![1, 2, 3],
+            Some("report".into()),
+            "arn:test".into(),
+        );
+        let original_timestamp = AGENT_BATCH_BUFFER
+            .get("req-fail")
+            .expect("just added")
+            .timestamp;
 
         send_all_pending_payloads(newrelic_client, config, None).await;
 
-        assert_eq!(AGENT_BATCH_BUFFER.len(), 1, "a failed send must leave the payload for the next sweep");
-        let kept = AGENT_BATCH_BUFFER.get("req-fail").expect("payload kept under its request id");
+        assert_eq!(
+            AGENT_BATCH_BUFFER.len(),
+            1,
+            "a failed send must leave the payload for the next sweep"
+        );
+        let kept = AGENT_BATCH_BUFFER
+            .get("req-fail")
+            .expect("payload kept under its request id");
         assert_eq!(kept.report_line.as_deref(), Some("report"));
-        assert_eq!(kept.timestamp, original_timestamp, "keeping the original age lets the 5-minute cleanup remove it");
+        assert_eq!(
+            kept.timestamp, original_timestamp,
+            "keeping the original age lets the 5-minute cleanup remove it"
+        );
         drop(kept);
 
         clear_batch_state();
@@ -598,15 +665,28 @@ mod tests {
         let config = Arc::new(cfg);
         let newrelic_client = Arc::new(crate::newrelic::client::NewRelicClient::new(&config));
         add_to_batch("req-a".into(), vec![1], None, "arn:a".into());
-        add_to_batch("req-a".into(), vec![2], Some("report-a".into()), "arn:a".into());
+        add_to_batch(
+            "req-a".into(),
+            vec![2],
+            Some("report-a".into()),
+            "arn:a".into(),
+        );
         add_to_batch("req-b".into(), vec![3], None, "arn:b".into());
 
         send_all_pending_payloads(newrelic_client, config, None).await;
 
         assert_eq!(AGENT_BATCH_BUFFER.len(), 2);
         let a = AGENT_BATCH_BUFFER.get("req-a").expect("req-a kept");
-        let payloads: Vec<Vec<u8>> = a.agent_payload_bytes.iter().map(|bytes| bytes.as_ref().clone()).collect();
-        assert_eq!(payloads, vec![vec![1], vec![2]], "each payload exactly once, in order");
+        let payloads: Vec<Vec<u8>> = a
+            .agent_payload_bytes
+            .iter()
+            .map(|bytes| bytes.as_ref().clone())
+            .collect();
+        assert_eq!(
+            payloads,
+            vec![vec![1], vec![2]],
+            "each payload exactly once, in order"
+        );
         assert_eq!(a.report_line.as_deref(), Some("report-a"));
         assert_eq!(a.invoked_function_arn, "arn:a");
         drop(a);
@@ -637,16 +717,19 @@ mod tests {
             invoked_function_arn: "arn:aws:lambda:us-east-1:123:function:test-fn".to_string(),
             trace_id: None,
         }));
-        crate::request::REQUEST_DATA.insert("req-buf-1".to_string(), crate::request::RequestData {
-            context: ctx,
-            agent_buffer: buffer,
-            pending_report: Some("REPORT Duration: 50ms".to_string()),
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        crate::request::REQUEST_DATA.insert(
+            "req-buf-1".to_string(),
+            crate::request::RequestData {
+                context: ctx,
+                agent_buffer: buffer,
+                pending_report: Some("REPORT Duration: 50ms".to_string()),
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
 
         send_all_pending_payloads(newrelic_client, config, None).await;
 
@@ -712,7 +795,9 @@ mod tests {
         assert_eq!(AGENT_BATCH_BUFFER.len(), 1);
         assert!(AGENT_BATCH_BUFFER.get("old-req").is_none());
         {
-            let remaining = AGENT_BATCH_BUFFER.get("new-req").expect("new-req should remain");
+            let remaining = AGENT_BATCH_BUFFER
+                .get("new-req")
+                .expect("new-req should remain");
             assert_eq!(remaining.request_id, "new-req");
         }
 

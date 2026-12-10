@@ -60,7 +60,10 @@ pub fn buffer_failed_telemetry(
         // Bound memory: evict oldest if at capacity (prefer keeping fresher telemetry).
         if buffer.len() >= MAX_BUFFERED_ITEMS {
             buffer.remove(0);
-            warn!("Telemetry buffer full ({}) - evicted oldest item", MAX_BUFFERED_ITEMS);
+            warn!(
+                "Telemetry buffer full ({}) - evicted oldest item",
+                MAX_BUFFERED_ITEMS
+            );
         }
         buffer.push(failed_telemetry);
         debug!(
@@ -125,7 +128,9 @@ pub async fn retry_buffered_telemetry(
 
         debug!(
             "Retrying {} for request {} (attempt {})",
-            item.telemetry_type, item.request_id, item.retry_count + 1
+            item.telemetry_type,
+            item.request_id,
+            item.retry_count + 1
         );
 
         let run_id = current_run_id.unwrap_or(item.run_id.as_str());

@@ -16,9 +16,15 @@ mod tests {
 
     fn create_test_payload_with_trace_id(version: &str, trace_id: &str) -> Vec<u8> {
         let test_data = if version == "2" {
-            format!(r#"{{"analytic_event_data": [null, null, [[{{"traceId": "{}"}}]]], "span_event_data": [null, null, [[{{"traceId": "{}"}}]]]}}"#, trace_id, trace_id)
+            format!(
+                r#"{{"analytic_event_data": [null, null, [[{{"traceId": "{}"}}]]], "span_event_data": [null, null, [[{{"traceId": "{}"}}]]]}}"#,
+                trace_id, trace_id
+            )
         } else {
-            format!(r#"{{"data": {{"analytic_event_data": [null, null, [[{{"traceId": "{}"}}]]], "span_event_data": [null, null, [[{{"traceId": "{}"}}]]]}}}}"#, trace_id, trace_id)
+            format!(
+                r#"{{"data": {{"analytic_event_data": [null, null, [[{{"traceId": "{}"}}]]], "span_event_data": [null, null, [[{{"traceId": "{}"}}]]]}}}}"#,
+                trace_id, trace_id
+            )
         };
 
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -33,7 +39,9 @@ mod tests {
             format!(r#"[{},"NR_LAMBDA_MONITORING","{}"]"#, version, encoded)
         };
 
-        general_purpose::STANDARD.encode(payload_array.as_bytes()).into_bytes()
+        general_purpose::STANDARD
+            .encode(payload_array.as_bytes())
+            .into_bytes()
     }
 
     #[test]
@@ -111,13 +119,16 @@ mod tests {
         // Protocol version as a JSON string ("1") rather than a bare number — the
         // shared parser (apm::payload_parser::parse_agent_payload) normalizes both
         // forms by trimming quotes from the raw text, so this must still succeed.
-        let test_data = r#"{"data": {"analytic_event_data": [null, null, [[{"traceId": "str-ver-trace"}]]]}}"#;
+        let test_data =
+            r#"{"data": {"analytic_event_data": [null, null, [[{"traceId": "str-ver-trace"}]]]}}"#;
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(test_data.as_bytes()).unwrap();
         let compressed = encoder.finish().unwrap();
         let encoded = general_purpose::STANDARD.encode(&compressed);
         let array = format!(r#"["1","NR_LAMBDA_MONITORING","{}"]"#, encoded);
-        let payload = general_purpose::STANDARD.encode(array.as_bytes()).into_bytes();
+        let payload = general_purpose::STANDARD
+            .encode(array.as_bytes())
+            .into_bytes();
 
         let result = extract_trace_id_from_payload(&payload).unwrap();
         assert_eq!(result, Some("str-ver-trace".to_string()));
@@ -127,9 +138,7 @@ mod tests {
 #[cfg(test)]
 mod coverage_tests {
     use super::super::{
-        extract_trace_id_from_payload,
-        extract_trace_id_from_analytics,
-        extract_trace_id_from_spans,
+        extract_trace_id_from_analytics, extract_trace_id_from_payload, extract_trace_id_from_spans,
     };
     use base64::engine::general_purpose;
     use base64::Engine as _;
@@ -154,15 +163,20 @@ mod coverage_tests {
         );
         let encoded = gzip_encode(inner.as_bytes());
         let array = format!(r#"[1,"NR_LAMBDA_MONITORING","{}"]"#, encoded);
-        general_purpose::STANDARD.encode(array.as_bytes()).into_bytes()
+        general_purpose::STANDARD
+            .encode(array.as_bytes())
+            .into_bytes()
     }
 
     /// v1 payload with NR_LAMBDA_MONITORING but no traceId anywhere.
     fn no_trace_payload() -> Vec<u8> {
-        let inner = r#"{"data": {"analytic_event_data": [null, null, [[{"otherAttr": "noTrace"}]]]}}"#;
+        let inner =
+            r#"{"data": {"analytic_event_data": [null, null, [[{"otherAttr": "noTrace"}]]]}}"#;
         let encoded = gzip_encode(inner.as_bytes());
         let array = format!(r#"[1,"NR_LAMBDA_MONITORING","{}"]"#, encoded);
-        general_purpose::STANDARD.encode(array.as_bytes()).into_bytes()
+        general_purpose::STANDARD
+            .encode(array.as_bytes())
+            .into_bytes()
     }
 
     // ── extract_trace_id_from_payload: spans fallback ─────────────────────────
@@ -216,7 +230,11 @@ mod coverage_tests {
     fn analytics_none_when_no_trace_id_field() {
         let data = HashMap::from([(
             "analytic_event_data".to_string(),
-            vec![Value::Null, Value::Null, serde_json::json!([[{"spanId": "no-trace-here"}]])],
+            vec![
+                Value::Null,
+                Value::Null,
+                serde_json::json!([[{"spanId": "no-trace-here"}]]),
+            ],
         )]);
         assert_eq!(extract_trace_id_from_analytics(&data), None);
     }
@@ -225,7 +243,11 @@ mod coverage_tests {
     fn analytics_success_path_returns_trace_id() {
         let data = HashMap::from([(
             "analytic_event_data".to_string(),
-            vec![Value::Null, Value::Null, serde_json::json!([[{"traceId": "analytics-direct-trace"}]])],
+            vec![
+                Value::Null,
+                Value::Null,
+                serde_json::json!([[{"traceId": "analytics-direct-trace"}]]),
+            ],
         )]);
         assert_eq!(
             extract_trace_id_from_analytics(&data),
@@ -264,7 +286,11 @@ mod coverage_tests {
     fn spans_success_path_returns_trace_id() {
         let data = HashMap::from([(
             "span_event_data".to_string(),
-            vec![Value::Null, Value::Null, serde_json::json!([[{"traceId": "spans-direct-trace"}]])],
+            vec![
+                Value::Null,
+                Value::Null,
+                serde_json::json!([[{"traceId": "spans-direct-trace"}]]),
+            ],
         )]);
         assert_eq!(
             extract_trace_id_from_spans(&data),
@@ -276,7 +302,11 @@ mod coverage_tests {
     fn spans_none_when_no_trace_id_field() {
         let data = HashMap::from([(
             "span_event_data".to_string(),
-            vec![Value::Null, Value::Null, serde_json::json!([[{"spanId": "no-trace"}]])],
+            vec![
+                Value::Null,
+                Value::Null,
+                serde_json::json!([[{"spanId": "no-trace"}]]),
+            ],
         )]);
         assert_eq!(extract_trace_id_from_spans(&data), None);
     }

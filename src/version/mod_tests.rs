@@ -22,7 +22,13 @@ fn test_version_info_creation() {
 fn user_agent_tracks_cargo_version() {
     let ua = user_agent();
     // Must carry the real crate version, never the old hardcoded placeholder.
-    assert_eq!(ua, format!("NewRelic-Rust-Lambda-Extension/{}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        ua,
+        format!(
+            "NewRelic-Rust-Lambda-Extension/{}",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
     assert!(ua.contains(env!("CARGO_PKG_VERSION")));
     assert_ne!(ua, "NewRelic-Rust-Lambda-Extension/0.1.0");
 }
@@ -40,7 +46,11 @@ struct ScratchDir(std::path::PathBuf);
 
 impl ScratchDir {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("nr_ext_version_test_{}_{}", name, std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "nr_ext_version_test_{}_{}",
+            name,
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("should be able to create scratch dir");
         Self(path)
@@ -66,7 +76,11 @@ impl Drop for ScratchDir {
 #[test]
 fn read_nodejs_version_finds_version_in_package_json() {
     let dir = ScratchDir::new("nodejs_valid");
-    std::fs::write(dir.path().join("package.json"), r#"{"name": "newrelic", "version": "9.5.0"}"#).unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name": "newrelic", "version": "9.5.0"}"#,
+    )
+    .unwrap();
     assert_eq!(read_nodejs_version(dir.as_str()), Some("9.5.0".to_string()));
 }
 
@@ -127,9 +141,16 @@ fn read_python_version_falls_back_to_dist_info_metadata() {
 
     let dist_info = parent.path().join("newrelic-9.9.9.dist-info");
     std::fs::create_dir_all(&dist_info).unwrap();
-    std::fs::write(dist_info.join("METADATA"), "Metadata-Version: 2.1\nName: newrelic\nVersion: 9.9.9\n").unwrap();
+    std::fs::write(
+        dist_info.join("METADATA"),
+        "Metadata-Version: 2.1\nName: newrelic\nVersion: 9.9.9\n",
+    )
+    .unwrap();
 
-    assert_eq!(read_python_version(base_path.to_str().unwrap()), Some("9.9.9".to_string()));
+    assert_eq!(
+        read_python_version(base_path.to_str().unwrap()),
+        Some("9.9.9".to_string())
+    );
 }
 
 #[test]
@@ -137,21 +158,31 @@ fn extract_python_version_from_file_ignores_lines_without_digits() {
     let dir = ScratchDir::new("python_extract_no_digits");
     let file_path = dir.path().join("version.py");
     std::fs::write(&file_path, "__version__ = 'unset'\n").unwrap();
-    assert_eq!(extract_python_version_from_file(file_path.to_str().unwrap()), None);
+    assert_eq!(
+        extract_python_version_from_file(file_path.to_str().unwrap()),
+        None
+    );
 }
 
 #[test]
 fn extract_python_version_from_file_missing_file_returns_none() {
     let dir = ScratchDir::new("python_extract_missing");
     let file_path = dir.path().join("nope.py");
-    assert_eq!(extract_python_version_from_file(file_path.to_str().unwrap()), None);
+    assert_eq!(
+        extract_python_version_from_file(file_path.to_str().unwrap()),
+        None
+    );
 }
 
 #[test]
 fn extract_python_version_from_metadata_finds_version_line() {
     let dir = ScratchDir::new("python_metadata_direct");
     let metadata_path = dir.path().join("METADATA");
-    std::fs::write(&metadata_path, "Name: newrelic\nVersion: 1.2.3\nSummary: agent\n").unwrap();
+    std::fs::write(
+        &metadata_path,
+        "Name: newrelic\nVersion: 1.2.3\nSummary: agent\n",
+    )
+    .unwrap();
     assert_eq!(
         extract_python_version_from_metadata(&metadata_path),
         Some("1.2.3".to_string())
@@ -165,7 +196,10 @@ fn read_ruby_version_extracts_from_directory_name() {
     let parent = ScratchDir::new("ruby_dirname_parent");
     let gem_dir = parent.path().join("newrelic_rpm-9.5.0");
     std::fs::create_dir_all(&gem_dir).unwrap();
-    assert_eq!(read_ruby_version(gem_dir.to_str().unwrap()), Some("9.5.0".to_string()));
+    assert_eq!(
+        read_ruby_version(gem_dir.to_str().unwrap()),
+        Some("9.5.0".to_string())
+    );
 }
 
 #[test]
@@ -174,8 +208,15 @@ fn read_ruby_version_falls_back_to_version_rb() {
     // No dash in the directory name, so the filename-based fast path can't match.
     let gem_dir = dir.path().join("newrelicrpm");
     std::fs::create_dir_all(gem_dir.join("lib/new_relic")).unwrap();
-    std::fs::write(gem_dir.join("lib/new_relic/version.rb"), "  VERSION = '9.6.0'\n").unwrap();
-    assert_eq!(read_ruby_version(gem_dir.to_str().unwrap()), Some("9.6.0".to_string()));
+    std::fs::write(
+        gem_dir.join("lib/new_relic/version.rb"),
+        "  VERSION = '9.6.0'\n",
+    )
+    .unwrap();
+    assert_eq!(
+        read_ruby_version(gem_dir.to_str().unwrap()),
+        Some("9.6.0".to_string())
+    );
 }
 
 #[test]
@@ -191,7 +232,10 @@ fn extract_ruby_version_from_file_finds_version_constant() {
     let dir = ScratchDir::new("ruby_extract");
     let file_path = dir.path().join("version.rb");
     std::fs::write(&file_path, "module NewRelic\n  VERSION = \"9.7.0\"\nend\n").unwrap();
-    assert_eq!(extract_ruby_version_from_file(file_path.to_str().unwrap()), Some("9.7.0".to_string()));
+    assert_eq!(
+        extract_ruby_version_from_file(file_path.to_str().unwrap()),
+        Some("9.7.0".to_string())
+    );
 }
 
 // --- read_dotnet_version ---
@@ -200,7 +244,10 @@ fn extract_ruby_version_from_file_finds_version_constant() {
 fn read_dotnet_version_finds_version_file() {
     let dir = ScratchDir::new("dotnet_version");
     std::fs::write(dir.path().join("VERSION"), "10.2.0\n").unwrap();
-    assert_eq!(read_dotnet_version(dir.as_str()), Some("10.2.0".to_string()));
+    assert_eq!(
+        read_dotnet_version(dir.as_str()),
+        Some("10.2.0".to_string())
+    );
 }
 
 #[test]
@@ -218,7 +265,10 @@ fn find_java_agent_in_directory_matches_filename_pattern() {
     std::fs::write(&jar_path, b"fake jar bytes").unwrap();
 
     let result = find_java_agent_in_directory(dir.as_str());
-    assert_eq!(result, Some(("2.2.5".to_string(), jar_path.to_str().unwrap().to_string())));
+    assert_eq!(
+        result,
+        Some(("2.2.5".to_string(), jar_path.to_str().unwrap().to_string()))
+    );
 }
 
 #[test]
@@ -232,7 +282,10 @@ fn find_java_agent_in_directory_no_match_returns_none() {
 fn find_java_agent_in_directory_nonexistent_dir_returns_none() {
     let dir = ScratchDir::new("java_agent_nonexistent");
     let missing = dir.path().join("does-not-exist");
-    assert_eq!(find_java_agent_in_directory(missing.to_str().unwrap()), None);
+    assert_eq!(
+        find_java_agent_in_directory(missing.to_str().unwrap()),
+        None
+    );
 }
 
 #[test]
@@ -240,7 +293,10 @@ fn read_java_version_extracts_from_filename() {
     let dir = ScratchDir::new("java_version_filename");
     let jar_path = dir.path().join("newrelic-java-lambda-3.1.0.jar");
     std::fs::write(&jar_path, b"fake jar bytes").unwrap();
-    assert_eq!(read_java_version(jar_path.to_str().unwrap()), Some("3.1.0".to_string()));
+    assert_eq!(
+        read_java_version(jar_path.to_str().unwrap()),
+        Some("3.1.0".to_string())
+    );
 }
 
 #[test]
@@ -334,7 +390,11 @@ fn set_aws_env(endpoint: &str) {
     std::env::set_var("AWS_DEFAULT_REGION", "us-east-1");
     // Provide a CA bundle so the TLS trust store can initialize without
     // relying on native OS roots (which can fail in test environments).
-    for path in &["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"] {
+    for path in &[
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+    ] {
         if std::path::Path::new(path).exists() {
             std::env::set_var("AWS_CA_BUNDLE", path);
             break;
@@ -356,8 +416,8 @@ fn clear_aws_env() {
 #[tokio::test]
 #[serial]
 async fn tagging_all_versions_success() {
-    use wiremock::{Mock, MockServer, ResponseTemplate};
     use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
@@ -382,8 +442,8 @@ async fn tagging_all_versions_success() {
 #[tokio::test]
 #[serial]
 async fn tagging_no_optional_versions_success() {
-    use wiremock::{Mock, MockServer, ResponseTemplate};
     use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
@@ -407,8 +467,8 @@ async fn tagging_no_optional_versions_success() {
 #[tokio::test]
 #[serial]
 async fn tagging_access_denied_error() {
-    use wiremock::{Mock, MockServer, ResponseTemplate};
     use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
@@ -439,8 +499,8 @@ async fn tagging_access_denied_error() {
 #[tokio::test]
 #[serial]
 async fn tagging_resource_not_found_error() {
-    use wiremock::{Mock, MockServer, ResponseTemplate};
     use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
@@ -471,8 +531,8 @@ async fn tagging_resource_not_found_error() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn tagging_background_with_known_layer_version() {
-    use wiremock::{Mock, MockServer, ResponseTemplate};
     use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let mock = MockServer::start().await;
     Mock::given(method("POST"))

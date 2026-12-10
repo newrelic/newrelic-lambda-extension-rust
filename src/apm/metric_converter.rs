@@ -75,7 +75,10 @@ pub struct LambdaMetrics {
 /// - `Lmi` → lenient parse: only RequestId + Duration are required; Billed Duration /
 ///   Memory Size / Max Memory Used are optional because AWS strips them from the LMI
 ///   report. This is why every LMI report previously failed to parse (NR-579361 follow-up).
-pub fn parse_lambda_report_log(log_line: &str, deployment: DeploymentContext) -> Option<LambdaMetrics> {
+pub fn parse_lambda_report_log(
+    log_line: &str,
+    deployment: DeploymentContext,
+) -> Option<LambdaMetrics> {
     let report = match deployment {
         DeploymentContext::Normal { .. } => parse_report_normal_strict(log_line),
         DeploymentContext::Lmi => parse_report_lmi_lenient(log_line),
@@ -95,7 +98,10 @@ pub fn parse_lambda_report_log(log_line: &str, deployment: DeploymentContext) ->
             warn!("Failed to parse Lambda REPORT/fault log: {}", log_line)
         }
         DeploymentContext::Lmi => {
-            debug!("LMI: REPORT/fault log not parsed (no RequestId+Duration): {}", log_line)
+            debug!(
+                "LMI: REPORT/fault log not parsed (no RequestId+Duration): {}",
+                log_line
+            )
         }
     }
     None
@@ -106,15 +112,24 @@ fn parse_report_normal_strict(log_line: &str) -> Option<LambdaMetrics> {
     let captures = REPORT_REGEX.captures(log_line)?;
     let request_id = captures.get(1)?.as_str().to_string();
     let duration = captures.get(2)?.as_str().parse::<f64>().ok();
-    let billed_duration = captures.get(3)?.as_str().parse::<i64>().ok().map(|v| v as f64);
+    let billed_duration = captures
+        .get(3)?
+        .as_str()
+        .parse::<i64>()
+        .ok()
+        .map(|v| v as f64);
     let memory_size = captures.get(4)?.as_str().parse::<i64>().ok();
     let max_memory_used = captures.get(5)?.as_str().parse::<i64>().ok();
 
-    let init_duration = INIT_DURATION_REGEX.captures(log_line)
+    let init_duration = INIT_DURATION_REGEX
+        .captures(log_line)
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<f64>().ok());
 
-    debug!("Parsed REPORT log: request_id={}, duration={:?}", request_id, duration);
+    debug!(
+        "Parsed REPORT log: request_id={}, duration={:?}",
+        request_id, duration
+    );
 
     Some(LambdaMetrics {
         request_id,
@@ -145,25 +160,31 @@ fn parse_report_lmi_lenient(log_line: &str) -> Option<LambdaMetrics> {
 
     // billed_duration: parse from log if present (shouldn't appear on real LMI); stays
     // None otherwise. See doc comment above — no per-invocation billed duration on LMI.
-    let billed_duration = BILLED_DURATION_REGEX.captures(log_line)
+    let billed_duration = BILLED_DURATION_REGEX
+        .captures(log_line)
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<i64>().ok())
         .map(|v| v as f64);
 
     // memory_size: parse from log if present; fall back to the runtime env var.
-    let memory_size = MEMORY_SIZE_REGEX.captures(log_line)
+    let memory_size = MEMORY_SIZE_REGEX
+        .captures(log_line)
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<i64>().ok())
         .or_else(|| {
             let mb = read_env_memory_size_mb();
             if let Some(v) = mb {
-                debug!("LMI: memory_size from AWS_LAMBDA_FUNCTION_MEMORY_SIZE: {} MB", v);
+                debug!(
+                    "LMI: memory_size from AWS_LAMBDA_FUNCTION_MEMORY_SIZE: {} MB",
+                    v
+                );
             }
             mb
         });
 
     // max_memory_used: parse from log if present; fall back to live cgroup stats.
-    let max_memory_used = MAX_MEMORY_USED_REGEX.captures(log_line)
+    let max_memory_used = MAX_MEMORY_USED_REGEX
+        .captures(log_line)
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<i64>().ok())
         .or_else(|| {
@@ -180,7 +201,8 @@ fn parse_report_lmi_lenient(log_line: &str) -> Option<LambdaMetrics> {
             }
         });
 
-    let init_duration = INIT_DURATION_REGEX.captures(log_line)
+    let init_duration = INIT_DURATION_REGEX
+        .captures(log_line)
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<f64>().ok());
 
@@ -235,7 +257,10 @@ fn parse_fault_log(log_line: &str) -> Option<LambdaMetrics> {
     let error = captures.get(2)?.as_str().to_string();
     let error_type = captures.get(3).map(|m| m.as_str().to_string());
 
-    debug!("Parsed fault log: request_id={}, error={}", request_id, error);
+    debug!(
+        "Parsed fault log: request_id={}, error={}",
+        request_id, error
+    );
 
     Some(LambdaMetrics {
         request_id,

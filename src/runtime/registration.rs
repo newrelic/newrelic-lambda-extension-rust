@@ -81,10 +81,9 @@ impl std::fmt::Display for RegistrationError {
             Self::Rejected { status, body } => {
                 write!(f, "Registration rejected: status={status}, body={body}")
             }
-            Self::MissingExtensionId => write!(
-                f,
-                "Missing Lambda-Extension-Identifier header in response"
-            ),
+            Self::MissingExtensionId => {
+                write!(f, "Missing Lambda-Extension-Identifier header in response")
+            }
             Self::Deserialize(e) => {
                 write!(f, "Failed to deserialize registration response: {e}")
             }

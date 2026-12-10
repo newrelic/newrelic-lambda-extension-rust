@@ -308,6 +308,23 @@ NEW_RELIC_LAMBDA_EXTENSION_PROXY=http://proxy.internal:3128
 NEW_RELIC_LAMBDA_EXTENSION_PROXY=http://user:pass@proxy.internal:3128
 ```
 
+## AWS GovCloud / FedRAMP High Support
+
+The extension supports AWS GovCloud regions (`us-gov-east-1`, `us-gov-west-1`) for FedRAMP High deployments.
+
+**Automatic behaviors in GovCloud:**
+- ARN construction uses the `aws-us-gov` partition (e.g. `arn:aws-us-gov:lambda:us-gov-west-1:...`)
+- TLS uses classical-only key exchange (no post-quantum hybrid) for FIPS compliance — detected automatically from `AWS_REGION`
+- Telemetry is routed to GovCloud ingest endpoints via the license key prefix
+
+**License key prefixes:**
+| Prefix | Environment |
+|---|---|
+| `usf` | us-fed-prod (FedRAMP High) → `*.usf.nr-data.net` |
+| `usm` | us-mil-prod → `*.usm.nr-data.net` |
+
+No configuration changes are required — the extension detects GovCloud from `AWS_REGION` and the license key prefix automatically.
+
 ## Testing
 
 ### Unit and Integration Tests

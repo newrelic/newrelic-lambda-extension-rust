@@ -41,15 +41,16 @@ pub static FAILED_METRIC_API_BUFFER: Lazy<Arc<Mutex<Vec<FailedMetricApi>>>> =
     Lazy::new(|| Arc::new(Mutex::new(Vec::new())));
 
 /// Buffer a failed platform-metric batch for retry.
-pub fn buffer_failed_metric_api(metrics: Vec<Value>, endpoint: String, retry_after: Option<Duration>) {
+pub fn buffer_failed_metric_api(
+    metrics: Vec<Value>,
+    endpoint: String,
+    retry_after: Option<Duration>,
+) {
     if metrics.is_empty() {
         return;
     }
-    let next_retry_at = retry_after.and_then(|d| {
-        chrono::Duration::from_std(d)
-            .ok()
-            .map(|cd| Utc::now() + cd)
-    });
+    let next_retry_at =
+        retry_after.and_then(|d| chrono::Duration::from_std(d).ok().map(|cd| Utc::now() + cd));
     let item = FailedMetricApi {
         metrics,
         endpoint,
@@ -61,7 +62,10 @@ pub fn buffer_failed_metric_api(metrics: Vec<Value>, endpoint: String, retry_aft
         // Bound memory: evict oldest if at capacity (prefer keeping fresher metrics).
         if buffer.len() >= MAX_BUFFERED_BATCHES {
             buffer.remove(0);
-            warn!("Metric API buffer full ({}) - evicted oldest batch", MAX_BUFFERED_BATCHES);
+            warn!(
+                "Metric API buffer full ({}) - evicted oldest batch",
+                MAX_BUFFERED_BATCHES
+            );
         }
         buffer.push(item);
         debug!(
@@ -74,7 +78,10 @@ pub fn buffer_failed_metric_api(metrics: Vec<Value>, endpoint: String, retry_aft
 }
 
 /// Retry all buffered platform-metric batches.
-pub async fn retry_buffered_metric_api(client: &crate::newrelic::tls_fallback::DualTlsClient, license_key: &str) {
+pub async fn retry_buffered_metric_api(
+    client: &crate::newrelic::tls_fallback::DualTlsClient,
+    license_key: &str,
+) {
     let buffered = {
         if let Ok(mut buffer) = FAILED_METRIC_API_BUFFER.lock() {
             std::mem::take(&mut *buffer)
@@ -128,18 +135,24 @@ pub async fn retry_buffered_metric_api(client: &crate::newrelic::tls_fallback::D
         {
             Ok(()) => {
                 success += 1;
-                debug!("Successfully retried platform metrics (attempt {})", item.retry_count);
+                debug!(
+                    "Successfully retried platform metrics (attempt {})",
+                    item.retry_count
+                );
             }
             Err(e) if e.is_permanent() => {
                 still_failed += 1;
-                error!("Dropping platform metrics after permanent error on retry: {}", e);
+                error!(
+                    "Dropping platform metrics after permanent error on retry: {}",
+                    e
+                );
             }
             Err(e) => {
                 still_failed += 1;
                 if item.retry_count < MAX_RETRY_ATTEMPTS {
-                    item.next_retry_at = e.retry_after().and_then(|d| {
-                        chrono::Duration::from_std(d).ok().map(|cd| Utc::now() + cd)
-                    });
+                    item.next_retry_at = e
+                        .retry_after()
+                        .and_then(|d| chrono::Duration::from_std(d).ok().map(|cd| Utc::now() + cd));
                     re_buffer(item);
                 } else {
                     error!(

@@ -63,10 +63,23 @@ fn buffers_and_counts() {
 fn buffered_request_ids_are_distinct_and_sorted() {
     clear();
     // Two items for req-b, one for req-a → distinct {req-a, req-b}.
-    for (id, ty) in [("req-b", "metric_data"), ("req-a", "span_event_data"), ("req-b", "log_event_data")] {
-        buffer_failed_telemetry(ty.into(), vec![json!({})], id.into(), "run".into(), "host".into());
+    for (id, ty) in [
+        ("req-b", "metric_data"),
+        ("req-a", "span_event_data"),
+        ("req-b", "log_event_data"),
+    ] {
+        buffer_failed_telemetry(
+            ty.into(),
+            vec![json!({})],
+            id.into(),
+            "run".into(),
+            "host".into(),
+        );
     }
-    assert_eq!(buffered_request_ids(), vec!["req-a".to_string(), "req-b".to_string()]);
+    assert_eq!(
+        buffered_request_ids(),
+        vec!["req-a".to_string(), "req-b".to_string()]
+    );
     clear();
 }
 
@@ -83,7 +96,11 @@ fn caps_buffer_size_by_evicting_oldest() {
             "host".into(),
         );
     }
-    assert_eq!(get_buffer_count(), MAX_BUFFERED_ITEMS, "must never exceed cap");
+    assert_eq!(
+        get_buffer_count(),
+        MAX_BUFFERED_ITEMS,
+        "must never exceed cap"
+    );
     clear();
 }
 
@@ -116,7 +133,11 @@ fn apply_retry_decision(mut item: FailedTelemetry, err: &anyhow::Error) -> Optio
         Some(item)
     } else {
         item.retry_count += 1;
-        if item.retry_count < 10 { Some(item) } else { None }
+        if item.retry_count < 10 {
+            Some(item)
+        } else {
+            None
+        }
     }
 }
 
@@ -125,10 +146,12 @@ fn restart_exception_never_hits_retry_cap() {
     let err = anyhow::Error::new(CollectorError::RestartException);
     let mut item = make_item();
     for _ in 0..15 {
-        item = apply_retry_decision(item, &err)
-            .expect("RestartException must never drop the item");
+        item = apply_retry_decision(item, &err).expect("RestartException must never drop the item");
     }
-    assert_eq!(item.retry_count, 0, "retry_count must stay 0 — no slot consumed on 409/401");
+    assert_eq!(
+        item.retry_count, 0,
+        "retry_count must stay 0 — no slot consumed on 409/401"
+    );
 }
 
 #[test]
@@ -348,7 +371,11 @@ async fn retry_buffered_telemetry_covers_remaining_command_types() {
         let client = crate::newrelic::tls_fallback::test_client();
         retry_buffered_telemetry(&client, "key", None, None).await;
         // Each type routes to a known command → connection refused → re-buffered.
-        assert_eq!(get_buffer_count(), 1, "type '{telemetry_type}' should re-buffer on failure");
+        assert_eq!(
+            get_buffer_count(),
+            1,
+            "type '{telemetry_type}' should re-buffer on failure"
+        );
         clear();
     }
 }
