@@ -121,6 +121,17 @@ impl DualTlsClient {
     /// just won't have this specific fallback available in that execution
     /// environment.
     pub fn build(make_base: impl Fn() -> reqwest::ClientBuilder) -> Self {
+        // GovCloud regions require FIPS-compliant classical-only TLS — PQ hybrid
+        // key exchange (X25519MLKEM768) is not FIPS-validated. Pre-flip the flag
+        // so every send in this execution environment uses the classical client.
+        if std::env::var("AWS_REGION")
+            .unwrap_or_default()
+            .starts_with("us-gov-")
+        {
+            USE_CLASSICAL_TLS.store(true, Ordering::Relaxed);
+            debug!("GovCloud region detected — using classical-only TLS (FIPS-compliant, no PQ hybrid)");
+        }
+
         let primary = make_base().build().unwrap_or_else(|e| {
             warn!("Failed to build the primary outbound HTTP client ({e}); using reqwest defaults");
             reqwest::Client::new()

@@ -371,10 +371,7 @@ async fn perform_one_time_initialization(
     // Also used as fallback when invoked_function_arn is not available
     let registration_fallback_arn = if let Some(ref account_id) = registration.account_id {
         let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
-        let arn = format!(
-            "arn:{}:lambda:{}:{}:function:{}",
-            crate::config::arn_partition(&region), region, account_id, registration.function_name
-        );
+        let arn = crate::config::lambda_function_arn(&region, account_id, &registration.function_name);
         info!("Registration fallback ARN constructed: {}", arn);
         
         // Initialize global invocation context with fallback ARN

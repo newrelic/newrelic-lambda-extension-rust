@@ -1081,7 +1081,7 @@ impl LogProcessor {
         }
     }
 
-    /// Construct ARN from registration response Format: arn:aws:lambda:{region}:{account_id}:function:{function_name}
+    /// Construct ARN from registration response Format: arn:{partition}:lambda:{region}:{account_id}:function:{function_name}
     /// Store fallback ARN from registration response for emergency shutdown scenarios
     /// ARN is pre-constructed from registration data to ensure consistency
     pub fn set_fallback_arn(&self, registration_fallback_arn: &str) {

@@ -262,10 +262,7 @@ impl AwsConfig {
             return None;
         };
 
-        Some(format!(
-            "arn:{}:lambda:{}:{}:function:{}",
-            arn_partition(&region), region, account_id, self.function_name
-        ))
+        Some(lambda_function_arn(&region, account_id, &self.function_name))
     }
 
     pub fn update_from_registration(&mut self, function_name: String, function_version: String, account_id: Option<String>) {
@@ -695,12 +692,16 @@ where
 }
 
 /// Identifies which New Relic datacenter a license key targets.
-/// EU keys start with "eu"; JP keys start with "jpx"; everything else is US.
+/// EU keys start with "eu"; JP keys start with "jpx";
+/// GovCloud us-fed-prod keys start with "usf";
+/// GovCloud us-mil-prod keys start with "usm" (endpoints TBD).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Datacenter {
     Us,
     Eu,
     Jp,
+    Gov,
+    UsMil,
 }
 
 impl Datacenter {
@@ -709,6 +710,10 @@ impl Datacenter {
             Self::Eu
         } else if key.starts_with("jpx") {
             Self::Jp
+        } else if key.starts_with("usf") {
+            Self::Gov
+        } else if key.starts_with("usm") {
+            Self::UsMil
         } else {
             Self::Us
         }
@@ -719,6 +724,8 @@ impl Datacenter {
             Self::Us => "collector.newrelic.com",
             Self::Eu => "collector.eu01.nr-data.net",
             Self::Jp => "collector.jp.nr-data.net",
+            Self::Gov => "collector.usf.nr-data.net",
+            Self::UsMil => "collector.usm.nr-data.net",
         }
     }
 
@@ -727,6 +734,8 @@ impl Datacenter {
             Self::Us => "https://metric-api.newrelic.com/metric/v1",
             Self::Eu => "https://metric-api.eu.newrelic.com/metric/v1",
             Self::Jp => "https://metric-api.jp.newrelic.com/metric/v1",
+            Self::Gov => "https://metric-api.usf.nr-data.net/metric/v1",
+            Self::UsMil => "https://metric-api.usm.nr-data.net/metric/v1",
         }
     }
 
@@ -735,6 +744,8 @@ impl Datacenter {
             Self::Us => "https://cloud-collector.newrelic.com/aws/lambda/v1",
             Self::Eu => "https://cloud-collector.eu01.nr-data.net/aws/lambda/v1",
             Self::Jp => "https://cloud-collector.jp.nr-data.net/aws/lambda/v1",
+            Self::Gov => "https://cloud-collector.usf.nr-data.net/aws/lambda/v1",
+            Self::UsMil => "https://cloud-collector.usm.nr-data.net/aws/lambda/v1",
         }
     }
 
@@ -743,6 +754,8 @@ impl Datacenter {
             Self::Us => "https://log-api.newrelic.com/log/v1",
             Self::Eu => "https://log-api.eu.newrelic.com/log/v1",
             Self::Jp => "https://log-api.jp.newrelic.com/log/v1",
+            Self::Gov => "https://log-api.usf.nr-data.net/log/v1",
+            Self::UsMil => "https://log-api.usm.nr-data.net/log/v1",
         }
     }
 }
@@ -755,6 +768,17 @@ pub fn arn_partition(region: &str) -> &'static str {
     } else {
         "aws"
     }
+}
+
+/// Builds a Lambda function ARN with the correct partition for the region.
+pub fn lambda_function_arn(region: &str, account_id: &str, function_name: &str) -> String {
+    format!(
+        "arn:{}:lambda:{}:{}:function:{}",
+        arn_partition(region),
+        region,
+        account_id,
+        function_name
+    )
 }
 
 /// Applies datacenter-specific endpoints to `config` based on the license key.

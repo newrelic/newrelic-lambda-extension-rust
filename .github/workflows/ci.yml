@@ -21,6 +21,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Install cmake and go (required for aws-lc-rs FIPS build)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y cmake golang
+
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:

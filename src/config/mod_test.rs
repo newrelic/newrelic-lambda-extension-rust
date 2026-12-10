@@ -971,6 +971,44 @@ fn test_arn_partition() {
 }
 
 #[test]
+fn test_lambda_function_arn() {
+    assert_eq!(
+        lambda_function_arn("us-east-1", "123456789012", "my-fn"),
+        "arn:aws:lambda:us-east-1:123456789012:function:my-fn"
+    );
+    assert_eq!(
+        lambda_function_arn("us-gov-west-1", "123456789012", "my-fn"),
+        "arn:aws-us-gov:lambda:us-gov-west-1:123456789012:function:my-fn"
+    );
+}
+
+#[test]
+fn test_datacenter_from_license_key_gov() {
+    assert_eq!(Datacenter::from_license_key("usf01xxxx"), Datacenter::Gov);
+    assert_eq!(Datacenter::from_license_key("usfxxxxxxx"), Datacenter::Gov);
+    assert_eq!(Datacenter::from_license_key("usm01xxxx"), Datacenter::UsMil);
+    assert_eq!(Datacenter::from_license_key("usmxxxxxxx"), Datacenter::UsMil);
+}
+
+#[test]
+fn test_datacenter_gov_endpoints() {
+    let dc = Datacenter::Gov;
+    assert_eq!(dc.apm_host(), "collector.usf.nr-data.net");
+    assert_eq!(dc.telemetry_endpoint(), "https://cloud-collector.usf.nr-data.net/aws/lambda/v1");
+    assert_eq!(dc.log_endpoint(), "https://log-api.usf.nr-data.net/log/v1");
+    assert_eq!(dc.metric_endpoint(), "https://metric-api.usf.nr-data.net/metric/v1");
+}
+
+#[test]
+fn test_datacenter_usmil_endpoints() {
+    let dc = Datacenter::UsMil;
+    assert_eq!(dc.apm_host(), "collector.usm.nr-data.net");
+    assert_eq!(dc.telemetry_endpoint(), "https://cloud-collector.usm.nr-data.net/aws/lambda/v1");
+    assert_eq!(dc.log_endpoint(), "https://log-api.usm.nr-data.net/log/v1");
+    assert_eq!(dc.metric_endpoint(), "https://metric-api.usm.nr-data.net/metric/v1");
+}
+
+#[test]
 #[serial]
 fn test_construct_function_arn_govcloud() {
     with_full_clean_env(|| {
