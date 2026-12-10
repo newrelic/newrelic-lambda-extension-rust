@@ -69,12 +69,6 @@ build_extension() {
   local target="$1"
   echo "Building extension for target $target" >&2
 
-  # cmake and go are required for aws-lc-rs FIPS build
-  if ! command -v cmake >/dev/null 2>&1 || ! command -v go >/dev/null 2>&1; then
-    echo "Installing cmake and go (required for aws-lc-rs FIPS build)..." >&2
-    sudo apt-get update -q && sudo apt-get install -y cmake golang
-  fi
-
   if ! rustup target list --installed | grep -q "$target"; then
     echo "Rust target $target not installed. Installing..." >&2
     rustup target add "$target"

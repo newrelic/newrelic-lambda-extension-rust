@@ -25,10 +25,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install cmake and go (required for aws-lc-rs FIPS build)
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y cmake golang
 
       - name: Set up Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
