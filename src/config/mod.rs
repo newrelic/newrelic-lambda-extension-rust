@@ -730,7 +730,7 @@ where
 /// Identifies which New Relic datacenter a license key targets.
 /// EU keys start with "eu"; JP keys start with "jpx";
 /// GovCloud us-fed-prod keys start with "usf";
-/// GovCloud us-mil-prod keys start with "usm" (endpoints TBD).
+/// GovCloud us-mil-prod (IL4/MIL) keys start with "usm".
 #[derive(Debug, Clone, PartialEq)]
 pub enum Datacenter {
     Us,
