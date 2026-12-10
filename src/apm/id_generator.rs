@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! ID generation for distributed tracing
-//! 
+//!
 //! Generates trace IDs, span IDs, and GUIDs for APM telemetry
 //! Based on id_generator.go
 
 use crate::sync_util::LockExt;
-use rand::{Rng, SeedableRng};
 use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use std::sync::Mutex;
 
 const TRACE_ID_BYTE_LEN: usize = 16;

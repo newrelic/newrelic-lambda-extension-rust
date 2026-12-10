@@ -1,11 +1,14 @@
 use super::*;
 use crate::config::deployment::{DeploymentContext, TelemetryMode};
 
-const NORMAL: DeploymentContext = DeploymentContext::Normal { mode: TelemetryMode::Serverless };
+const NORMAL: DeploymentContext = DeploymentContext::Normal {
+    mode: TelemetryMode::Serverless,
+};
 
 #[tokio::test]
 async fn agent_collector_is_not_started_when_the_agent_pipe_failed() {
-    let failed: Result<mpsc::Receiver<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> = Err("mkfifo failed".into());
+    let failed: Result<mpsc::Receiver<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> =
+        Err("mkfifo failed".into());
 
     assert!(!start_agent_collector_if_pipe_ready(failed, NORMAL));
 }
@@ -22,16 +25,27 @@ use serial_test::serial;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-fn trace_logs() -> (crate::log_hygiene_local_tests::Buf, tracing::subscriber::DefaultGuard) {
+fn trace_logs() -> (
+    crate::log_hygiene_local_tests::Buf,
+    tracing::subscriber::DefaultGuard,
+) {
     let buf = crate::log_hygiene_local_tests::Buf::default();
-    let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_max_level(tracing::Level::TRACE).with_ansi(false).finish();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .finish();
     (buf, tracing::subscriber::set_default(sub))
 }
 
 #[tokio::test]
 #[serial]
-async fn stay_alive_survives_a_failed_registration_then_registers_once_and_serves_next_until_shutdown() {
-    assert!(REGISTRATION.get().is_none(), "no other test may register before this one");
+async fn stay_alive_survives_a_failed_registration_then_registers_once_and_serves_next_until_shutdown(
+) {
+    assert!(
+        REGISTRATION.get().is_none(),
+        "no other test may register before this one"
+    );
     let (_logs, _guard) = trace_logs();
     let prev = std::env::var("AWS_LAMBDA_RUNTIME_API").ok();
 
@@ -44,7 +58,10 @@ async fn stay_alive_survives_a_failed_registration_then_registers_once_and_serve
         .await;
     std::env::set_var("AWS_LAMBDA_RUNTIME_API", rejecting.address().to_string());
     stay_alive_until_shutdown().await;
-    assert!(REGISTRATION.get().is_none(), "a rejected registration must not be remembered");
+    assert!(
+        REGISTRATION.get().is_none(),
+        "a rejected registration must not be remembered"
+    );
 
     // Phase 2: registration works. `/next` fails once (must back off, not spin), then SHUTDOWN arrives.
     let lambda = MockServer::start().await;
@@ -73,10 +90,15 @@ async fn stay_alive_survives_a_failed_registration_then_registers_once_and_serve
 
     let started = std::time::Instant::now();
     stay_alive_until_shutdown().await;
-    assert!(started.elapsed() >= Duration::from_millis(450), "the failed /next must be followed by a wait, not an immediate retry");
+    assert!(
+        started.elapsed() >= Duration::from_millis(450),
+        "the failed /next must be followed by a wait, not an immediate retry"
+    );
 
     // The remembered registration is reused: no second register call (the mock above expects exactly one).
-    let (_client, id) = registered_client().await.expect("reuses the stored registration");
+    let (_client, id) = registered_client()
+        .await
+        .expect("reuses the stored registration");
     assert_eq!(id, "ext-id-1");
 
     match prev {

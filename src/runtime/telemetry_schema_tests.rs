@@ -112,7 +112,9 @@ fn error_source_is_some_for_transport_and_none_for_others() {
     let transport = TelemetrySubscriptionError::Transport(make_transport_error());
     assert!(transport.source().is_some());
 
-    assert!(TelemetrySubscriptionError::MissingRuntimeApi.source().is_none());
+    assert!(TelemetrySubscriptionError::MissingRuntimeApi
+        .source()
+        .is_none());
     assert!(TelemetrySubscriptionError::Rejected {
         status: 400,
         body: String::new(),

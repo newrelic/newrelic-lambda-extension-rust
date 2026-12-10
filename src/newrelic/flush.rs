@@ -8,5 +8,3 @@ use std::io::Result as IoResult;
 pub trait Flush: Send + Sync {
     async fn flush(&self) -> IoResult<()>;
 }
-
-

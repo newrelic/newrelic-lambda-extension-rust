@@ -54,14 +54,22 @@ mod tests {
         .join();
 
         let buf = crate::log_hygiene_local_tests::Buf::default();
-        let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_max_level(tracing::Level::TRACE).with_ansi(false).finish();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
         tracing::subscriber::with_default(sub, || {
             drop(m.lock_safe()); // recovers: must warn
             drop(m.lock_safe()); // already recovered: must not warn again
             drop(m.lock_safe());
         });
         let logged = String::from_utf8_lossy(&buf.0.lock().unwrap()).to_string();
-        assert_eq!(logged.matches("WARN").count(), 1, "expected exactly one WARN, got: {logged}");
+        assert_eq!(
+            logged.matches("WARN").count(),
+            1,
+            "expected exactly one WARN, got: {logged}"
+        );
         assert!(logged.contains("poisoned"), "{logged}");
     }
 }

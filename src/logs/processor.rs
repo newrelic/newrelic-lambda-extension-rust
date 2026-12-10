@@ -1,12 +1,10 @@
 // Copyright New Relic, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-
 use crate::sync_util::LockExt;
-use tracing::{debug, error, info, trace, warn};
 use crate::{
-    config::ExtensionConfig,
     config::deployment::DeploymentContext,
+    config::ExtensionConfig,
     context::InvocationContext,
     newrelic::{client::NewRelicClient, flush::Flush, payload},
     telemetry::listener::TelemetryRecord,
@@ -19,6 +17,7 @@ use std::{
         Arc, Mutex,
     },
 };
+use tracing::{debug, error, info, trace, warn};
 
 // Pre-interned attribute key constants — avoids per-record heap allocation of the same strings.
 const ATTR_LEVEL: &str = "level";
@@ -40,7 +39,13 @@ fn estimate_json_value_size(v: &serde_json::Value) -> usize {
     match v {
         serde_json::Value::String(s) => s.len() + 2, // surrounding quotes
         serde_json::Value::Number(n) => n.to_string().len(),
-        serde_json::Value::Bool(b) => if *b { 4 } else { 5 },
+        serde_json::Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
         serde_json::Value::Null => 4,
         serde_json::Value::Array(arr) => {
             let inner: usize = arr.iter().map(estimate_json_value_size).sum();
@@ -48,7 +53,8 @@ fn estimate_json_value_size(v: &serde_json::Value) -> usize {
         }
         serde_json::Value::Object(obj) => {
             // Each key-value pair: "key": value
-            let inner: usize = obj.iter()
+            let inner: usize = obj
+                .iter()
                 .map(|(k, v)| k.len() + 4 + estimate_json_value_size(v)) // 4 = 2 quotes + colon + space
                 .sum();
             2 + inner + obj.len().saturating_sub(1) // {} + commas
@@ -94,7 +100,10 @@ impl<T> SafeMutexOps<T> for Mutex<T> {
         match self.lock() {
             Ok(guard) => Some(guard),
             Err(e) => {
-                error!("Mutex poisoned (extension will continue in degraded mode): {}", e);
+                error!(
+                    "Mutex poisoned (extension will continue in degraded mode): {}",
+                    e
+                );
                 None
             }
         }
@@ -111,9 +120,9 @@ enum LogType {
 impl LogType {
     fn from_record_type(s: &str) -> Self {
         match s {
-            "platform"  => Self::Platform,
+            "platform" => Self::Platform,
             "extension" => Self::Extension,
-            _           => Self::Function,
+            _ => Self::Function,
         }
     }
 }
@@ -216,7 +225,8 @@ impl RequestTraceMap {
             }
         }
         self.order.push_back(request_id.to_string());
-        self.by_request.insert(request_id.to_string(), trace_id.to_string());
+        self.by_request
+            .insert(request_id.to_string(), trace_id.to_string());
     }
 
     fn get(&self, request_id: &str) -> Option<&str> {
@@ -276,7 +286,9 @@ impl RequestLogBuffer {
 
         let mut evicted = Vec::new();
         while self.total > self.max_total {
-            let Some(oldest) = self.order.pop_front() else { break };
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
             if let Some(logs) = self.by_request.remove(&oldest) {
                 self.total -= logs.len();
                 evicted.extend(logs);
@@ -410,7 +422,14 @@ impl FailedBuffer {
 fn get_structured_log_level(record: &serde_json::Value) -> Option<String> {
     if let serde_json::Value::Object(obj) = record {
         // Check common level field names used by various logging frameworks
-        for level_key in &["level", "Level", "LogLevel", "log_level", "severity", "Severity"] {
+        for level_key in &[
+            "level",
+            "Level",
+            "LogLevel",
+            "log_level",
+            "severity",
+            "Severity",
+        ] {
             if let Some(level_value) = obj.get(*level_key) {
                 if let Some(level_str) = level_value.as_str() {
                     return Some(level_str.to_uppercase());
@@ -422,8 +441,6 @@ fn get_structured_log_level(record: &serde_json::Value) -> Option<String> {
 }
 
 impl LogProcessor {
-    
-   
     pub fn new(
         newrelic_client: Arc<NewRelicClient>,
         config: Arc<ExtensionConfig>,
@@ -473,7 +490,6 @@ impl LogProcessor {
         }
     }
 
-   
     /// Add a log message directly to the batch (used by platform processor)
     pub fn add_log_to_batch(&self, log_message: payload::LogMessage) {
         if let Ok(mut batch) = self.log_batch.lock() {
@@ -581,7 +597,10 @@ impl LogProcessor {
             let mut successful = 0;
             for chunk in chunks {
                 let chunk_len = chunk.len();
-                match processor_clone.try_send_chunk(&client, &config, chunk, &auto_flush_arn).await {
+                match processor_clone
+                    .try_send_chunk(&client, &config, chunk, &auto_flush_arn)
+                    .await
+                {
                     Ok(()) => {
                         successful += 1;
                     }
@@ -694,9 +713,10 @@ impl LogProcessor {
         not_flushing && batch_empty && no_pending
     }
 
-   
     pub fn update_invocation_context(&self, new_context: Arc<Mutex<InvocationContext>>) {
-        if let (Some(mut current), Some(new)) = (self.invocation_context.safe_lock(), new_context.safe_lock()) {
+        if let (Some(mut current), Some(new)) =
+            (self.invocation_context.safe_lock(), new_context.safe_lock())
+        {
             current.request_id = new.request_id.clone();
             current.invoked_function_arn = new.invoked_function_arn.clone();
             current.trace_id = new.trace_id.clone();
@@ -704,7 +724,7 @@ impl LogProcessor {
             warn!("Failed to update invocation context - mutex poisoned, extension continuing in degraded mode");
         }
     }
-   
+
     pub fn set_invocation_start_time(&self, start_time: chrono::DateTime<chrono::Utc>) {
         if let Some(mut guard) = self.invocation_start_time.safe_lock() {
             *guard = start_time;
@@ -713,7 +733,6 @@ impl LogProcessor {
         }
     }
 
-   
     /// Stamp the AWS request-id attributes (`lambda_request_id` + `faas.execution`)
     /// onto a log. No-op for empty / `"unknown"` ids so an uncorrelated log ships
     /// without a request id rather than with a placeholder.
@@ -772,8 +791,10 @@ impl LogProcessor {
             if !effective_request_id.is_empty() && effective_request_id != "unknown" {
                 if let Some(ref trace_map) = self.request_trace_ids {
                     if let Some(trace_id) = trace_map.lock_safe().get(&effective_request_id) {
-                        log_message.attributes.insert(ATTR_TRACE_ID.to_string(),
-                            serde_json::Value::String(trace_id.to_string()));
+                        log_message.attributes.insert(
+                            ATTR_TRACE_ID.to_string(),
+                            serde_json::Value::String(trace_id.to_string()),
+                        );
                     }
                 }
             }
@@ -787,25 +808,30 @@ impl LogProcessor {
             };
 
             if !arn.is_empty() {
-                log_message.attributes.insert(ATTR_FAAS_ARN.to_string(),
-                    serde_json::Value::String(arn));
+                log_message
+                    .attributes
+                    .insert(ATTR_FAAS_ARN.to_string(), serde_json::Value::String(arn));
             }
         } else {
             warn!("Cannot apply invocation metadata - context mutex poisoned, log will be sent without metadata");
         }
-        
+
         if let Some(ref apm_app_arc) = self.apm_app {
             if let Ok(apm_guard) = apm_app_arc.try_read() {
                 if let Some(ref app) = *apm_guard {
                     let entity_guid = app.get_entity_guid();
                     if !entity_guid.is_empty() {
-                        log_message.attributes.insert(ATTR_ENTITY_GUID.to_string(),
-                            serde_json::Value::String(entity_guid.to_string()));
+                        log_message.attributes.insert(
+                            ATTR_ENTITY_GUID.to_string(),
+                            serde_json::Value::String(entity_guid.to_string()),
+                        );
                     }
                     let entity_name = app.get_app_name();
                     if !entity_name.is_empty() {
-                        log_message.attributes.insert(ATTR_ENTITY_NAME.to_string(),
-                            serde_json::Value::String(entity_name.to_string()));
+                        log_message.attributes.insert(
+                            ATTR_ENTITY_NAME.to_string(),
+                            serde_json::Value::String(entity_name.to_string()),
+                        );
                     }
                 }
             }
@@ -827,7 +853,6 @@ impl LogProcessor {
         log_message
     }
 
-   
     pub async fn process_record(&self, record: TelemetryRecord) {
         match record.record_type.as_str() {
             "function" => {
@@ -857,7 +882,7 @@ impl LogProcessor {
                 trace!("Processing unknown log type: {}", record.record_type);
             }
         }
-        
+
         // Compute message string ONCE, passed to to_log_message to avoid
         // double-serialization of non-String records.
         //
@@ -872,7 +897,8 @@ impl LogProcessor {
             other => other.to_string(),
         };
 
-        if let Some(mut log_message) = self.to_log_message_with_msg(&record, message_owned.clone()) {
+        if let Some(mut log_message) = self.to_log_message_with_msg(&record, message_owned.clone())
+        {
             // Per-record request id (JSON logs >= 2022-12-13 carry `requestId`; some runtimes
             // use `AWSRequestId`). Plain-text logs carry neither → None → shipped uncorrelated.
             let per_record_request_id = crate::request::record_request_id(&record.record);
@@ -928,7 +954,8 @@ impl LogProcessor {
                 }
             }
 
-            let log_message = self.apply_current_invocation_metadata(log_message, per_record_request_id.as_deref());
+            let log_message = self
+                .apply_current_invocation_metadata(log_message, per_record_request_id.as_deref());
 
             // trace.id buffering (only when collect_trace_id is on). Hold each log under
             // its own request_id until that request's trace.id is known, then stamp + send.
@@ -973,9 +1000,12 @@ impl LogProcessor {
         }
     }
 
-
     /// Build LogMessage using a pre-computed message string (avoids re-serialization).
-    fn to_log_message_with_msg(&self, record: &TelemetryRecord, message: String) -> Option<payload::LogMessage> {
+    fn to_log_message_with_msg(
+        &self,
+        record: &TelemetryRecord,
+        message: String,
+    ) -> Option<payload::LogMessage> {
         let timestamp = record.time.timestamp_millis();
 
         let mut attributes = serde_json::Map::new();
@@ -1087,7 +1117,10 @@ impl LogProcessor {
     pub fn set_fallback_arn(&self, registration_fallback_arn: &str) {
         if let Ok(mut arn_guard) = self.fallback_function_arn.lock() {
             *arn_guard = Some(registration_fallback_arn.to_string());
-            debug!("Set registration fallback ARN: {}", registration_fallback_arn);
+            debug!(
+                "Set registration fallback ARN: {}",
+                registration_fallback_arn
+            );
         }
     }
 
@@ -1099,7 +1132,7 @@ impl LogProcessor {
                 return arn.clone();
             }
         }
-        
+
         // Fallback to global registration ARN
         crate::get_global_fallback_arn()
     }
@@ -1130,23 +1163,27 @@ impl LogProcessor {
         };
 
         let prepare = |group: Vec<FailedLogEntry>| -> Vec<FailedLogEntry> {
-            group.into_iter()
+            group
+                .into_iter()
                 .filter(|e| e.retry_count < MAX_RETRIES)
-                .map(|mut e| { e.retry_count += 1; e })
+                .map(|mut e| {
+                    e.retry_count += 1;
+                    e
+                })
                 .collect()
         };
         let high_pri = prepare(high_pri);
-        let low_pri  = prepare(low_pri);
+        let low_pri = prepare(low_pri);
 
         if high_pri.is_empty() && low_pri.is_empty() {
             debug!("start_invocation_retry: all entries exceeded MAX_RETRIES, nothing to send");
             return;
         }
 
-        let client     = Arc::clone(&self.newrelic_client);
-        let config     = Arc::clone(&self.config);
+        let client = Arc::clone(&self.newrelic_client);
+        let config = Arc::clone(&self.config);
         let proc_clone = self.clone();
-        let arn        = self.get_best_available_arn();
+        let arn = self.get_best_available_arn();
 
         let handle = tokio::spawn(async move {
             async fn send_with_rebuffer(
@@ -1156,7 +1193,9 @@ impl LogProcessor {
                 arn: &str,
                 proc: &LogProcessor,
             ) {
-                if entries.is_empty() { return; }
+                if entries.is_empty() {
+                    return;
+                }
 
                 const MAX_PAYLOAD_SIZE: usize = 1_000_000;
                 let mut chunks: Vec<Vec<FailedLogEntry>> = Vec::new();
@@ -1172,11 +1211,14 @@ impl LogProcessor {
                     current_size += sz;
                     current.push(entry);
                 }
-                if !current.is_empty() { chunks.push(current); }
+                if !current.is_empty() {
+                    chunks.push(current);
+                }
 
                 for chunk in chunks {
                     let batch: Vec<_> = chunk.iter().map(|e| e.log_message.clone()).collect();
-                    let origin_req = chunk.first()
+                    let origin_req = chunk
+                        .first()
                         .map(|e| e.original_request_id.as_str())
                         .unwrap_or("?");
                     // Use try_send_chunk so a single transient network
@@ -1184,7 +1226,11 @@ impl LogProcessor {
                     // applies MAX_RETRIES retries with exponential backoff per chunk.
                     match proc.try_send_chunk(client, config, batch, arn).await {
                         Ok(()) => {
-                            info!("Invocation retry: sent {} logs successfully (origin req: {})", chunk.len(), origin_req);
+                            info!(
+                                "Invocation retry: sent {} logs successfully (origin req: {})",
+                                chunk.len(),
+                                origin_req
+                            );
                         }
                         Err((e, returned_logs)) => {
                             if returned_logs.is_empty() {
@@ -1201,7 +1247,7 @@ impl LogProcessor {
             }
 
             send_with_rebuffer(high_pri, &client, &config, &arn, &proc_clone).await;
-            send_with_rebuffer(low_pri,  &client, &config, &arn, &proc_clone).await;
+            send_with_rebuffer(low_pri, &client, &config, &arn, &proc_clone).await;
         });
 
         let mut slot = self.invocation_retry_handle.lock_safe();
@@ -1237,54 +1283,68 @@ impl LogProcessor {
     pub fn process_pre_invoke_logs(&self) {
         let context_valid = {
             if let Some(context) = self.invocation_context.safe_lock() {
-                !context.invoked_function_arn.is_empty() 
-                    && !context.request_id.is_empty() 
+                !context.invoked_function_arn.is_empty()
+                    && !context.request_id.is_empty()
                     && context.request_id != "unknown"
             } else {
                 false
             }
         };
-        
+
         if !context_valid {
             let buf_size = self.pre_invoke_buffer.lock_safe().len();
             if buf_size > 0 {
-                debug!("Skipping pre-invoke log processing - context not ready yet ({} logs waiting)", buf_size);
+                debug!(
+                    "Skipping pre-invoke log processing - context not ready yet ({} logs waiting)",
+                    buf_size
+                );
             }
             return;
         }
-        
+
         let mut pre_invoke_logs = {
             let mut buf = self.pre_invoke_buffer.lock_safe();
             std::mem::take(&mut *buf)
         };
-        
+
         if pre_invoke_logs.is_empty() {
             return;
         }
-        
-        debug!("Processing {} pre-invoke logs with invocation metadata", pre_invoke_logs.len());
-        
+
+        debug!(
+            "Processing {} pre-invoke logs with invocation metadata",
+            pre_invoke_logs.len()
+        );
+
         // At this point, context is guaranteed valid - stamp all logs
         for log in &mut pre_invoke_logs {
             if let Some(context) = self.invocation_context.safe_lock() {
-                log.attributes.insert("faas.arn".to_string(),
-                    serde_json::Value::String(context.invoked_function_arn.clone()));
-                
+                log.attributes.insert(
+                    "faas.arn".to_string(),
+                    serde_json::Value::String(context.invoked_function_arn.clone()),
+                );
+
                 // Stamp request_id in New Relic expected format
                 let mut aws_attrs = serde_json::Map::new();
-                aws_attrs.insert("lambda_request_id".to_string(),
-                    serde_json::Value::String(context.request_id.clone()));
-                log.attributes.insert("aws".to_string(),
-                    serde_json::Value::Object(aws_attrs));
-                log.attributes.insert("faas.execution".to_string(),
-                    serde_json::Value::String(context.request_id.clone()));
-                
+                aws_attrs.insert(
+                    "lambda_request_id".to_string(),
+                    serde_json::Value::String(context.request_id.clone()),
+                );
+                log.attributes
+                    .insert("aws".to_string(), serde_json::Value::Object(aws_attrs));
+                log.attributes.insert(
+                    "faas.execution".to_string(),
+                    serde_json::Value::String(context.request_id.clone()),
+                );
+
                 // Stamp trace.id from the request->trace map if this request's
                 // trace is already known (usually not yet for INIT-phase logs).
                 if let Some(ref trace_map) = self.request_trace_ids {
                     if let Some(trace_id) = trace_map.lock_safe().get(&context.request_id) {
-                        log.attributes.insert("trace.id".to_string(),
-                            serde_json::Value::String(trace_id.to_string()));
+                        log.attributes.insert(
+                            "trace.id".to_string(),
+                            serde_json::Value::String(trace_id.to_string()),
+                        );
                     }
                 }
             }
@@ -1295,13 +1355,17 @@ impl LogProcessor {
                     if let Some(ref app) = *apm_guard {
                         let entity_guid = app.get_entity_guid();
                         if !entity_guid.is_empty() {
-                            log.attributes.insert(ATTR_ENTITY_GUID.to_string(),
-                                serde_json::Value::String(entity_guid.to_string()));
+                            log.attributes.insert(
+                                ATTR_ENTITY_GUID.to_string(),
+                                serde_json::Value::String(entity_guid.to_string()),
+                            );
                         }
                         let entity_name = app.get_app_name();
                         if !entity_name.is_empty() {
-                            log.attributes.insert(ATTR_ENTITY_NAME.to_string(),
-                                serde_json::Value::String(entity_name.to_string()));
+                            log.attributes.insert(
+                                ATTR_ENTITY_NAME.to_string(),
+                                serde_json::Value::String(entity_name.to_string()),
+                            );
                         }
                     }
                 }
@@ -1320,8 +1384,8 @@ impl LogProcessor {
         //    This is what gives cold-start INIT logs their trace.id.
         let mut to_batch: Vec<payload::LogMessage> = Vec::new();
         for log in pre_invoke_logs {
-            let hold_for_trace = self.pending_logs.is_some()
-                && !log.attributes.contains_key(ATTR_TRACE_ID);
+            let hold_for_trace =
+                self.pending_logs.is_some() && !log.attributes.contains_key(ATTR_TRACE_ID);
 
             if hold_for_trace {
                 // Key on the request_id we just stamped onto the log itself, so the
@@ -1373,20 +1437,29 @@ impl LogProcessor {
             std::mem::take(&mut *buf)
         };
 
-        debug!("LMI: moving {} pre-invoke logs to batch using fallback ARN", pre_invoke_logs.len());
+        debug!(
+            "LMI: moving {} pre-invoke logs to batch using fallback ARN",
+            pre_invoke_logs.len()
+        );
 
         let entity_guid = self.apm_app.as_ref().and_then(|arc| {
-            arc.try_read().ok().and_then(|guard| {
-                guard.as_ref().map(|app| app.get_entity_guid().to_string())
-            })
+            arc.try_read()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|app| app.get_entity_guid().to_string()))
         });
 
         let mut stamped = pre_invoke_logs;
         for log in &mut stamped {
-            log.attributes.insert("faas.arn".to_string(), serde_json::Value::String(arn.clone()));
+            log.attributes.insert(
+                "faas.arn".to_string(),
+                serde_json::Value::String(arn.clone()),
+            );
             if let Some(ref guid) = entity_guid {
                 if !guid.is_empty() {
-                    log.attributes.insert("entity.guid".to_string(), serde_json::Value::String(guid.clone()));
+                    log.attributes.insert(
+                        "entity.guid".to_string(),
+                        serde_json::Value::String(guid.clone()),
+                    );
                 }
             }
         }
@@ -1405,24 +1478,25 @@ impl LogProcessor {
             let mut buf = self.pre_invoke_buffer.lock_safe();
             std::mem::take(&mut *buf)
         };
-        
+
         if pre_invoke_logs.is_empty() {
             debug!("No pre-invoke logs to flush on shutdown");
             return Ok(());
         }
-        
+
         // Try to get last request ID from previous invocations
         let last_context = if let Ok(guard) = crate::event_loop::LAST_REQUEST_CONTEXT.lock() {
             guard.as_ref().cloned()
         } else {
             None
         };
-        
+
         let function_arn = if let Some(context) = self.invocation_context.safe_lock() {
             if !context.invoked_function_arn.is_empty() {
                 context.invoked_function_arn.clone()
             } else {
-                self.fallback_function_arn.lock()
+                self.fallback_function_arn
+                    .lock()
                     .ok()
                     .and_then(|guard| guard.as_ref().cloned())
                     .unwrap_or_else(String::new)
@@ -1430,40 +1504,54 @@ impl LogProcessor {
         } else {
             String::new()
         };
-        
+
         match last_context {
             Some((request_id, arn)) => {
-                info!("Shutdown: Sending {} pre-invoke logs with last request ID: {}", pre_invoke_logs.len(), request_id);
-                
+                info!(
+                    "Shutdown: Sending {} pre-invoke logs with last request ID: {}",
+                    pre_invoke_logs.len(),
+                    request_id
+                );
+
                 let use_arn = if !arn.is_empty() { arn } else { function_arn };
-                
+
                 for log in &mut pre_invoke_logs {
                     if !use_arn.is_empty() {
-                        log.attributes.insert("faas.arn".to_string(),
-                            serde_json::Value::String(use_arn.clone()));
+                        log.attributes.insert(
+                            "faas.arn".to_string(),
+                            serde_json::Value::String(use_arn.clone()),
+                        );
                     }
                     // Create nested AWS structure: {"aws": {"lambda_request_id": "..."}}
                     let mut aws_attrs = serde_json::Map::new();
-                    aws_attrs.insert("lambda_request_id".to_string(),
-                        serde_json::Value::String(request_id.clone()));
-                    log.attributes.insert("aws".to_string(),
-                        serde_json::Value::Object(aws_attrs));
-                    log.attributes.insert("faas.execution".to_string(),
-                        serde_json::Value::String(request_id.clone()));
-                    
+                    aws_attrs.insert(
+                        "lambda_request_id".to_string(),
+                        serde_json::Value::String(request_id.clone()),
+                    );
+                    log.attributes
+                        .insert("aws".to_string(), serde_json::Value::Object(aws_attrs));
+                    log.attributes.insert(
+                        "faas.execution".to_string(),
+                        serde_json::Value::String(request_id.clone()),
+                    );
+
                     // Add entity.guid + entity.name if in APM mode
                     if let Some(ref apm_app_arc) = self.apm_app {
                         if let Ok(apm_guard) = apm_app_arc.try_read() {
                             if let Some(ref app) = *apm_guard {
                                 let entity_guid = app.get_entity_guid();
                                 if !entity_guid.is_empty() {
-                                    log.attributes.insert(ATTR_ENTITY_GUID.to_string(),
-                                        serde_json::Value::String(entity_guid.to_string()));
+                                    log.attributes.insert(
+                                        ATTR_ENTITY_GUID.to_string(),
+                                        serde_json::Value::String(entity_guid.to_string()),
+                                    );
                                 }
                                 let entity_name = app.get_app_name();
                                 if !entity_name.is_empty() {
-                                    log.attributes.insert(ATTR_ENTITY_NAME.to_string(),
-                                        serde_json::Value::String(entity_name.to_string()));
+                                    log.attributes.insert(
+                                        ATTR_ENTITY_NAME.to_string(),
+                                        serde_json::Value::String(entity_name.to_string()),
+                                    );
                                 }
                             }
                         }
@@ -1472,43 +1560,51 @@ impl LogProcessor {
 
                 let client = Arc::clone(&self.newrelic_client);
                 let config = Arc::clone(&self.config);
-                
+
                 Self::send_logs_with_chunking(&client, &config, pre_invoke_logs, &use_arn).await;
             }
             None => {
                 // Error case: Crash/shutdown before first invoke - force flush with marker
                 warn!("Shutdown before first invoke (error/crash) - force flushing {} pre-invoke logs with nr.forceFlushed marker", pre_invoke_logs.len());
-                
+
                 if function_arn.is_empty() {
                     error!("Cannot flush pre-invoke logs: no ARN available (neither from INVOKE nor registration)");
                     return Ok(());
                 }
-                
+
                 for log in &mut pre_invoke_logs {
-                    log.attributes.insert("faas.arn".to_string(),
-                        serde_json::Value::String(function_arn.clone()));
+                    log.attributes.insert(
+                        "faas.arn".to_string(),
+                        serde_json::Value::String(function_arn.clone()),
+                    );
                     // Create nested AWS structure: {"aws": {"lambda_request_id": "..."}}
                     let mut aws_attrs = serde_json::Map::new();
-                    aws_attrs.insert("lambda_request_id".to_string(),
-                        serde_json::Value::String("INIT_PHASE_LOGS".to_string()));
-                    log.attributes.insert("aws".to_string(),
-                        serde_json::Value::Object(aws_attrs));
-                    log.attributes.insert("nr.forceFlushed".to_string(),
-                        serde_json::Value::Bool(true));
-                    
+                    aws_attrs.insert(
+                        "lambda_request_id".to_string(),
+                        serde_json::Value::String("INIT_PHASE_LOGS".to_string()),
+                    );
+                    log.attributes
+                        .insert("aws".to_string(), serde_json::Value::Object(aws_attrs));
+                    log.attributes
+                        .insert("nr.forceFlushed".to_string(), serde_json::Value::Bool(true));
+
                     // Add entity.guid + entity.name if in APM mode
                     if let Some(ref apm_app_arc) = self.apm_app {
                         if let Ok(apm_guard) = apm_app_arc.try_read() {
                             if let Some(ref app) = *apm_guard {
                                 let entity_guid = app.get_entity_guid();
                                 if !entity_guid.is_empty() {
-                                    log.attributes.insert(ATTR_ENTITY_GUID.to_string(),
-                                        serde_json::Value::String(entity_guid.to_string()));
+                                    log.attributes.insert(
+                                        ATTR_ENTITY_GUID.to_string(),
+                                        serde_json::Value::String(entity_guid.to_string()),
+                                    );
                                 }
                                 let entity_name = app.get_app_name();
                                 if !entity_name.is_empty() {
-                                    log.attributes.insert(ATTR_ENTITY_NAME.to_string(),
-                                        serde_json::Value::String(entity_name.to_string()));
+                                    log.attributes.insert(
+                                        ATTR_ENTITY_NAME.to_string(),
+                                        serde_json::Value::String(entity_name.to_string()),
+                                    );
                                 }
                             }
                         }
@@ -1517,15 +1613,15 @@ impl LogProcessor {
 
                 let client = Arc::clone(&self.newrelic_client);
                 let config = Arc::clone(&self.config);
-                
-                Self::send_logs_with_chunking(&client, &config, pre_invoke_logs, &function_arn).await;
+
+                Self::send_logs_with_chunking(&client, &config, pre_invoke_logs, &function_arn)
+                    .await;
             }
         }
-        
+
         Ok(())
     }
 
-   
     /// Whether trace.id collection is enabled (the per-request buffer is allocated).
     /// Lets callers skip payload parsing entirely when the feature is off.
     pub fn is_trace_collection_enabled(&self) -> bool {
@@ -1594,7 +1690,11 @@ impl LogProcessor {
     /// late logs of this request stamp via `apply_current_invocation_metadata`) and
     /// stamp + flush every log held for THIS request. Keyed by request, so it never
     /// touches another request's held logs — no global state, no race.
-    pub async fn on_trace_id_extracted(&self, request_id: &str, trace_id: &str) -> std::io::Result<()> {
+    pub async fn on_trace_id_extracted(
+        &self,
+        request_id: &str,
+        trace_id: &str,
+    ) -> std::io::Result<()> {
         // Record request -> trace.id FIRST, before any early return.
         if let Some(ref trace_map) = self.request_trace_ids {
             trace_map.lock_safe().insert(request_id, trace_id);
@@ -1618,7 +1718,8 @@ impl LogProcessor {
         let entity_guid_opt = self.current_entity_guid();
         let entity_name_opt = self.current_entity_name();
         for log in &mut logs {
-            log.attributes.insert(ATTR_TRACE_ID.to_string(), trace_id.into());
+            log.attributes
+                .insert(ATTR_TRACE_ID.to_string(), trace_id.into());
             if let Some(ref guid) = entity_guid_opt {
                 log.attributes.insert(
                     ATTR_ENTITY_GUID.to_string(),
@@ -1674,8 +1775,6 @@ impl LogProcessor {
         self.try_spawn_auto_flush();
     }
 
-   
-   
     pub fn process_buffered_logs_with_request_id(&self, request_id: &str) {
         // Failed-log retry is now handled by start_invocation_retry() which spawns a tracked
         // task that is awaited in flush() before GET /next. Nothing to do here.
@@ -1684,10 +1783,14 @@ impl LogProcessor {
             let mut buffer = self.request_id_buffer.lock_safe();
             std::mem::take(&mut *buffer)
         };
-        
+
         if !buffered_logs.is_empty() {
-            debug!("Processing {} buffered logs with new request_id: {}", buffered_logs.len(), request_id);
-            
+            debug!(
+                "Processing {} buffered logs with new request_id: {}",
+                buffered_logs.len(),
+                request_id
+            );
+
             // Capture ARN once outside the loop — context is stable at this point.
             let buffered_arn = {
                 match self.invocation_context.lock() {
@@ -1709,23 +1812,31 @@ impl LogProcessor {
             for mut log_message in buffered_logs {
                 // New Relic expects nested structure: {"aws": {"lambda_request_id": "..."}}
                 let mut aws_attrs = serde_json::Map::new();
-                aws_attrs.insert("lambda_request_id".to_string(),
-                    serde_json::Value::String(request_id.to_string()));
-                log_message.attributes.insert("aws".to_string(),
-                    serde_json::Value::Object(aws_attrs));
-                log_message.attributes.insert("faas.execution".to_string(),
-                    serde_json::Value::String(request_id.to_string()));
+                aws_attrs.insert(
+                    "lambda_request_id".to_string(),
+                    serde_json::Value::String(request_id.to_string()),
+                );
+                log_message
+                    .attributes
+                    .insert("aws".to_string(), serde_json::Value::Object(aws_attrs));
+                log_message.attributes.insert(
+                    "faas.execution".to_string(),
+                    serde_json::Value::String(request_id.to_string()),
+                );
                 if !buffered_arn.is_empty() {
-                    log_message.attributes.insert("faas.arn".to_string(),
-                        serde_json::Value::String(buffered_arn.clone()));
+                    log_message.attributes.insert(
+                        "faas.arn".to_string(),
+                        serde_json::Value::String(buffered_arn.clone()),
+                    );
                 }
-                
+
                 if let Some(ref pending) = self.pending_logs {
                     // Resolve this request's trace.id from the request->trace map
                     // (populated when its agent payload was parsed).
-                    let trace_id_opt: Option<String> = self.request_trace_ids.as_ref().and_then(|m| {
-                        m.lock_safe().get(request_id).map(|s| s.to_string())
-                    });
+                    let trace_id_opt: Option<String> = self
+                        .request_trace_ids
+                        .as_ref()
+                        .and_then(|m| m.lock_safe().get(request_id).map(|s| s.to_string()));
 
                     match trace_id_opt {
                         // Trace already known — stamp now and fall through to the batch.
@@ -1754,13 +1865,17 @@ impl LogProcessor {
                             if let Some(ref app) = *apm_guard {
                                 let entity_guid = app.get_entity_guid();
                                 if !entity_guid.is_empty() {
-                                    log_message.attributes.insert(ATTR_ENTITY_GUID.to_string(),
-                                        serde_json::Value::String(entity_guid.to_string()));
+                                    log_message.attributes.insert(
+                                        ATTR_ENTITY_GUID.to_string(),
+                                        serde_json::Value::String(entity_guid.to_string()),
+                                    );
                                 }
                                 let entity_name = app.get_app_name();
                                 if !entity_name.is_empty() {
-                                    log_message.attributes.insert(ATTR_ENTITY_NAME.to_string(),
-                                        serde_json::Value::String(entity_name.to_string()));
+                                    log_message.attributes.insert(
+                                        ATTR_ENTITY_NAME.to_string(),
+                                        serde_json::Value::String(entity_name.to_string()),
+                                    );
                                 }
                             }
                         }
@@ -1781,11 +1896,12 @@ impl LogProcessor {
         // This catches logs that arrived early (before context was ready)
         debug!("Final flush: Attempting to process pre-invoke logs one last time");
         self.process_pre_invoke_logs();
-        
+
         // Master check: if all log types are disabled, don't send anything
         if !self.config.extension.send_function_logs
             && !self.config.extension.send_extension_logs
-            && !self.config.extension.send_platform_logs {
+            && !self.config.extension.send_platform_logs
+        {
             debug!("All log types disabled - clearing batch without sending");
             if let Some(mut batch_guard) = self.log_batch.safe_lock() {
                 batch_guard.clear();
@@ -1821,15 +1937,15 @@ impl LogProcessor {
             let mut batch_guard = self.log_batch.lock_safe();
             std::mem::take(&mut *batch_guard)
         };
-        
+
         if batch.is_empty() {
             debug!("No logs in batch to send");
             return Ok(());
         }
 
         let deduplicated_batch = {
-            use std::collections::HashMap;
             use std::collections::hash_map::DefaultHasher;
+            use std::collections::HashMap;
             use std::hash::{Hash, Hasher};
 
             // DefaultHasher is acceptable here: the `seen` map is local to this single flush call
@@ -1840,7 +1956,7 @@ impl LogProcessor {
             let mut seen = HashMap::new();
             let mut unique_logs = Vec::new();
             let mut duplicate_count = 0;
-            
+
             for log in batch {
                 let mut hasher = DefaultHasher::new();
                 log.message.hash(&mut hasher);
@@ -1864,18 +1980,21 @@ impl LogProcessor {
                 }
 
                 let log_hash = hasher.finish();
-                
+
                 if seen.insert(log_hash, log.timestamp).is_none() {
                     unique_logs.push(log);
                 } else {
                     duplicate_count += 1;
                 }
             }
-            
+
             if duplicate_count > 0 {
-                debug!("Deduplicated {} duplicate log(s) before sending", duplicate_count);
+                debug!(
+                    "Deduplicated {} duplicate log(s) before sending",
+                    duplicate_count
+                );
             }
-            
+
             unique_logs
         };
 
@@ -1884,7 +2003,10 @@ impl LogProcessor {
             return Ok(());
         }
 
-        debug!("Final flush: sending {} logs to New Relic", deduplicated_batch.len());
+        debug!(
+            "Final flush: sending {} logs to New Relic",
+            deduplicated_batch.len()
+        );
 
         let client = Arc::clone(&self.newrelic_client);
         let config = Arc::clone(&self.config);
@@ -1929,12 +2051,12 @@ impl LogProcessor {
             }
             fallback
         };
-        
+
         const MAX_PAYLOAD_SIZE: usize = 1_000_000; // 1MB
         let mut chunks: Vec<Vec<payload::LogMessage>> = Vec::new();
         let mut current_chunk = Vec::new();
         let mut current_size = 0;
-        
+
         for log in deduplicated_batch {
             let log_size = estimate_log_size(&log);
 
@@ -1942,34 +2064,46 @@ impl LogProcessor {
                 chunks.push(std::mem::take(&mut current_chunk));
                 current_size = 0;
             }
-            
+
             current_chunk.push(log);
             current_size += log_size;
         }
-        
+
         if !current_chunk.is_empty() {
             chunks.push(current_chunk);
         }
-        
+
         if chunks.len() > 1 {
-            debug!("Chunking {} logs into {} size-based batches (max 1MB each)", 
-                  chunks.iter().map(|c| c.len()).sum::<usize>(), chunks.len());
+            debug!(
+                "Chunking {} logs into {} size-based batches (max 1MB each)",
+                chunks.iter().map(|c| c.len()).sum::<usize>(),
+                chunks.len()
+            );
         }
-        
+
         let mut successful_chunks = 0;
 
         for chunk in chunks {
             let chunk_len = chunk.len();
             let request_id = context.request_id.clone();
-            match self.try_send_chunk(&client, &config, chunk, &effective_arn).await {
+            match self
+                .try_send_chunk(&client, &config, chunk, &effective_arn)
+                .await
+            {
                 Ok(()) => {
                     successful_chunks += 1;
-                },
+                }
                 Err((e, failed_logs)) => {
                     if failed_logs.is_empty() {
-                        error!("Log batch send failed ({} logs), non-retryable — logs dropped: {}", chunk_len, e);
+                        error!(
+                            "Log batch send failed ({} logs), non-retryable — logs dropped: {}",
+                            chunk_len, e
+                        );
                     } else {
-                        warn!("Log batch send failed ({} logs), buffering for next-invoke retry: {}", chunk_len, e);
+                        warn!(
+                            "Log batch send failed ({} logs), buffering for next-invoke retry: {}",
+                            chunk_len, e
+                        );
                         for log_message in failed_logs {
                             let entry = FailedLogEntry {
                                 log_type: Self::log_type_from_message(&log_message),
@@ -1994,7 +2128,6 @@ impl LogProcessor {
         Ok(())
     }
 
-
     async fn try_send_chunk(
         &self,
         client: &NewRelicClient,
@@ -2002,7 +2135,8 @@ impl LogProcessor {
         chunk: Vec<payload::LogMessage>,
         function_arn: &str,
     ) -> Result<(), (std::io::Error, Vec<payload::LogMessage>)> {
-        self.try_send_chunk_recursive(client, config, chunk, function_arn, 0).await
+        self.try_send_chunk_recursive(client, config, chunk, function_arn, 0)
+            .await
     }
 
     fn try_send_chunk_recursive<'a>(
@@ -2012,55 +2146,100 @@ impl LogProcessor {
         chunk: Vec<payload::LogMessage>,
         function_arn: &'a str,
         depth: u8,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), (std::io::Error, Vec<payload::LogMessage>)>> + Send + 'a>> {
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(), (std::io::Error, Vec<payload::LogMessage>)>>
+                + Send
+                + 'a,
+        >,
+    > {
         Box::pin(async move {
-        use crate::newrelic::client::SendError;
+            use crate::newrelic::client::SendError;
 
-        const MAX_SPLIT_DEPTH: u8 = 4;
+            const MAX_SPLIT_DEPTH: u8 = 4;
 
-        match client.send_logs(config, &chunk, function_arn).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let msg = e.to_string();
-                match e {
-                    SendError::ClientRejected { status } if status == 413 => {
-                        if chunk.len() <= 1 {
-                            error!("Single log message too large (413) — dropping 1 oversized log");
-                            return Err((std::io::Error::new(std::io::ErrorKind::InvalidData, msg), Vec::new()));
-                        }
-                        if depth >= MAX_SPLIT_DEPTH {
-                            error!("413 persists after {} splits ({} logs) — dropping batch", depth, chunk.len());
-                            return Err((std::io::Error::new(std::io::ErrorKind::InvalidData, msg), Vec::new()));
-                        }
-                        let mid = chunk.len() / 2;
-                        let (left, right) = chunk.split_at(mid);
-                        let left = left.to_vec();
-                        let right = right.to_vec();
-                        warn!("Payload too large (413) — splitting {} logs into halves and retrying (depth {})", left.len() + right.len(), depth + 1);
+            match client.send_logs(config, &chunk, function_arn).await {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let msg = e.to_string();
+                    match e {
+                        SendError::ClientRejected { status } if status == 413 => {
+                            if chunk.len() <= 1 {
+                                error!(
+                                    "Single log message too large (413) — dropping 1 oversized log"
+                                );
+                                return Err((
+                                    std::io::Error::new(std::io::ErrorKind::InvalidData, msg),
+                                    Vec::new(),
+                                ));
+                            }
+                            if depth >= MAX_SPLIT_DEPTH {
+                                error!(
+                                    "413 persists after {} splits ({} logs) — dropping batch",
+                                    depth,
+                                    chunk.len()
+                                );
+                                return Err((
+                                    std::io::Error::new(std::io::ErrorKind::InvalidData, msg),
+                                    Vec::new(),
+                                ));
+                            }
+                            let mid = chunk.len() / 2;
+                            let (left, right) = chunk.split_at(mid);
+                            let left = left.to_vec();
+                            let right = right.to_vec();
+                            warn!("Payload too large (413) — splitting {} logs into halves and retrying (depth {})", left.len() + right.len(), depth + 1);
 
-                        let mut failed = Vec::new();
-                        if let Err((_, f)) = self.try_send_chunk_recursive(client, config, left, function_arn, depth + 1).await {
-                            failed.extend(f);
+                            let mut failed = Vec::new();
+                            if let Err((_, f)) = self
+                                .try_send_chunk_recursive(
+                                    client,
+                                    config,
+                                    left,
+                                    function_arn,
+                                    depth + 1,
+                                )
+                                .await
+                            {
+                                failed.extend(f);
+                            }
+                            if let Err((_, f)) = self
+                                .try_send_chunk_recursive(
+                                    client,
+                                    config,
+                                    right,
+                                    function_arn,
+                                    depth + 1,
+                                )
+                                .await
+                            {
+                                failed.extend(f);
+                            }
+                            if failed.is_empty() {
+                                Ok(())
+                            } else {
+                                Err((
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        "413 after split",
+                                    ),
+                                    failed,
+                                ))
+                            }
                         }
-                        if let Err((_, f)) = self.try_send_chunk_recursive(client, config, right, function_arn, depth + 1).await {
-                            failed.extend(f);
+                        SendError::ClientRejected { .. } => {
+                            error!("Client error (4xx) — logs dropped: {}", msg);
+                            Err((
+                                std::io::Error::new(std::io::ErrorKind::InvalidData, msg),
+                                Vec::new(),
+                            ))
                         }
-                        if failed.is_empty() {
-                            Ok(())
-                        } else {
-                            Err((std::io::Error::new(std::io::ErrorKind::InvalidData, "413 after split"), failed))
+                        SendError::ServerExhausted { .. } | SendError::Network(_) => {
+                            Err((std::io::Error::new(std::io::ErrorKind::Other, msg), chunk))
                         }
-                    }
-                    SendError::ClientRejected { .. } => {
-                        error!("Client error (4xx) — logs dropped: {}", msg);
-                        Err((std::io::Error::new(std::io::ErrorKind::InvalidData, msg), Vec::new()))
-                    }
-                    SendError::ServerExhausted { .. } | SendError::Network(_) => {
-                        Err((std::io::Error::new(std::io::ErrorKind::Other, msg), chunk))
                     }
                 }
             }
-        }
         })
     }
 
@@ -2104,11 +2283,13 @@ impl LogProcessor {
         for chunk in chunks {
             let dropped = chunk.len();
             if let Err(e) = client.send_logs(config, &chunk, function_arn).await {
-                error!("Failed to send log chunk on shutdown — {} logs permanently dropped: {}", dropped, e);
+                error!(
+                    "Failed to send log chunk on shutdown — {} logs permanently dropped: {}",
+                    dropped, e
+                );
             }
         }
     }
-
 }
 
 #[async_trait]
@@ -2119,8 +2300,11 @@ impl Flush for LogProcessor {
             let no_retry = self.invocation_retry_handle.lock_safe().is_none();
             let batch_empty = self.log_batch.lock_safe().is_empty();
             let not_flushing = !self.is_auto_flushing.load(Ordering::Acquire);
-            let no_handles = self.pending_flush_handles.lock_safe()
-                .as_ref().map_or(true, |h| h.is_finished());
+            let no_handles = self
+                .pending_flush_handles
+                .lock_safe()
+                .as_ref()
+                .map_or(true, |h| h.is_finished());
             if no_retry && batch_empty && not_flushing && no_handles {
                 return Ok(());
             }
@@ -2132,16 +2316,13 @@ impl Flush for LogProcessor {
         // Invariant: retry task and main batch send operate on disjoint sets of logs.
         // Retry drains failed_logs_buffer at start_invocation_retry() time (before function runs).
         // Main send drains log_batch at flush() time. No log appears in both.
-        let (send_result, _) = tokio::join!(
-            self.send_and_clear_batch_simple(),
-            async move {
-                if let Some(h) = retry_handle {
-                    if let Err(e) = h.await {
-                        warn!("Invocation retry task panicked or was cancelled: {}", e);
-                    }
+        let (send_result, _) = tokio::join!(self.send_and_clear_batch_simple(), async move {
+            if let Some(h) = retry_handle {
+                if let Err(e) = h.await {
+                    warn!("Invocation retry task panicked or was cancelled: {}", e);
                 }
             }
-        );
+        });
         send_result
     }
 }

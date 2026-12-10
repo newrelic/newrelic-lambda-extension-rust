@@ -15,7 +15,10 @@ use tracing::{debug, trace};
 /// Uses the shared cached parser instead of its own decoder, so this reuses a
 /// parse already done elsewhere instead of decoding the same bytes again.
 pub fn extract_trace_id_from_payload(payload_bytes: &[u8]) -> Result<Option<String>> {
-    trace!("Starting trace ID extraction from payload ({} bytes)", payload_bytes.len());
+    trace!(
+        "Starting trace ID extraction from payload ({} bytes)",
+        payload_bytes.len()
+    );
 
     let parsed = match crate::apm::payload_parser::parse_agent_payload_cached(payload_bytes) {
         Ok(parsed) => parsed,
@@ -27,12 +30,18 @@ pub fn extract_trace_id_from_payload(payload_bytes: &[u8]) -> Result<Option<Stri
     let telemetry_map = &parsed.0;
 
     if let Some(trace_id) = extract_trace_id_from_analytics(telemetry_map) {
-        debug!("Successfully extracted trace ID from analytic events: {}", trace_id);
+        debug!(
+            "Successfully extracted trace ID from analytic events: {}",
+            trace_id
+        );
         return Ok(Some(trace_id));
     }
 
     if let Some(trace_id) = extract_trace_id_from_spans(telemetry_map) {
-        debug!("Successfully extracted trace ID from span events: {}", trace_id);
+        debug!(
+            "Successfully extracted trace ID from span events: {}",
+            trace_id
+        );
         return Ok(Some(trace_id));
     }
 

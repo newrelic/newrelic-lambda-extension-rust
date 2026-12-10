@@ -13,10 +13,8 @@ use std::sync::Arc;
 use tracing::{debug, error, warn};
 
 use crate::{
-    config::ExtensionConfig,
-    newrelic::client::NewRelicClient,
-    version,
-    EXTENSION_NAME, EXTENSION_VERSION,
+    config::ExtensionConfig, newrelic::client::NewRelicClient, version, EXTENSION_NAME,
+    EXTENSION_VERSION,
 };
 
 /// Extract function name from Lambda ARN with proper validation
@@ -32,19 +30,19 @@ fn extract_function_name_from_arn<'a>(arn: &'a str, config_function_name: &'a st
     }
 
     let parts: Vec<&str> = arn.split(':').collect();
-    
+
     // Standard ARN format: arn:aws:lambda:region:account:function:name[:version]
     // Positions:              0   1    2      3      4        5        6      7(optional)
     if parts.len() >= 7 && parts[0] == "arn" && parts[2] == "lambda" && parts[5] == "function" {
         debug!("Extracted function name '{}' from valid ARN", parts[6]);
         return parts[6];
     }
-    
+
     // Fallback: try to use last segment ONLY if it looks like a valid function name (for malformed ARNs)
     if let Some(last_segment) = parts.last() {
         // Must be non-empty, not a keyword, and at least 3 chars long to be a plausible function name
-        if !last_segment.is_empty() 
-            && *last_segment != "function" 
+        if !last_segment.is_empty()
+            && *last_segment != "function"
             && *last_segment != "arn"
             && *last_segment != "aws"
             && *last_segment != "lambda"
@@ -59,12 +57,11 @@ fn extract_function_name_from_arn<'a>(arn: &'a str, config_function_name: &'a st
             return last_segment;
         }
     }
-    
+
     // Ultimate fallback: use config
     error!(
         "Failed to extract function name from malformed ARN '{}'. Using fallback from config: {}",
-        arn,
-        config_function_name
+        arn, config_function_name
     );
     config_function_name
 }
@@ -79,7 +76,8 @@ pub async fn send_agent_payload_to_newrelic(
     version_info: Option<&Arc<version::VersionInfo>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // ARN fallback is handled by extract_function_name_from_arn → config.aws.function_name
-    let function_name = extract_function_name_from_arn(invoked_function_arn, &config.aws.function_name);
+    let function_name =
+        extract_function_name_from_arn(invoked_function_arn, &config.aws.function_name);
 
     debug!(
         "Agent payload context: request_id='{}', invoked_function_arn='{}', extracted_function_name='{}'",
@@ -104,10 +102,7 @@ pub async fn send_agent_payload_to_newrelic(
         .await
     {
         Ok(()) => {
-            debug!(
-                "Successfully sent agent payload for request {}",
-                request_id
-            );
+            debug!("Successfully sent agent payload for request {}", request_id);
             Ok(())
         }
         Err(e) => {
@@ -172,22 +167,23 @@ fn create_newrelic_log_format(
         .as_millis() as u64;
 
     // Build log events array: agent payload first, then report line (if any), then version line (serverless mode only)
-    let mut log_events = vec![
-        serde_json::json!({
-            "id": request_id,
-            "message": agent_data_str,
-            "timestamp": timestamp
-        })
-    ];
+    let mut log_events = vec![serde_json::json!({
+        "id": request_id,
+        "message": agent_data_str,
+        "timestamp": timestamp
+    })];
 
     // Note: report line is appended separately by caller if needed
-    
+
     // Append version line as last log event in serverless mode (after agent payload and report line)
     if !config.new_relic.apm_lambda_mode {
         if let Some(version_info) = version_info {
             let version_line = version_info.format_version_line(request_id);
-            debug!("Serverless mode - appending version line to agent payload: {}", version_line);
-            
+            debug!(
+                "Serverless mode - appending version line to agent payload: {}",
+                version_line
+            );
+
             log_events.push(serde_json::json!({
                 "id": request_id,
                 "message": version_line,
@@ -214,7 +210,8 @@ fn create_newrelic_log_format(
     });
 
     if config.new_relic.add_version_detail_tags {
-        let version_info = version::VersionInfo::get_or_detect(config.new_relic.layer_version.clone());
+        let version_info =
+            version::VersionInfo::get_or_detect(config.new_relic.layer_version.clone());
         let version_tags = version_info.as_tags();
 
         if let Some(context_obj) = context.as_object_mut() {
@@ -235,4 +232,3 @@ fn create_newrelic_log_format(
 
     final_payload.to_string()
 }
-

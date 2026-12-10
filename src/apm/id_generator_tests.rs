@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Tests for ID generation
-//! 
+//!
 //! Unit tests for trace ID, span ID generation and random number generation
 
 #[cfg(test)]
@@ -29,10 +29,10 @@ mod tests {
     fn test_deterministic_with_seed() {
         let gen1 = TraceIDGenerator::new(1453);
         let gen2 = TraceIDGenerator::new(1453);
-        
+
         let id1 = gen1.generate_trace_id();
         let id2 = gen2.generate_trace_id();
-        
+
         assert_eq!(id1, id2);
     }
 

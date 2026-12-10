@@ -74,7 +74,14 @@ fn describe_for_log(err: &reqwest::Error) -> String {
         let _ = std::fmt::Write::write_fmt(&mut causes, format_args!(": {cause}"));
         source = cause.source();
     }
-    if causes.is_empty() { format!("to {host}") } else { format!("to {host} ({})", crate::newrelic::client::strip_urls(causes.trim_start_matches(": "))) }
+    if causes.is_empty() {
+        format!("to {host}")
+    } else {
+        format!(
+            "to {host} ({})",
+            crate::newrelic::client::strip_urls(causes.trim_start_matches(": "))
+        )
+    }
 }
 
 /// Classifies a failed send: returns `true` only for the connect/handshake-
@@ -230,8 +237,12 @@ mod tests {
     #[test]
     fn classical_kx_groups_exclude_all_hybrid_pq_groups() {
         let config = build_classical_client_config().expect("classical config should build");
-        let classical_groups: Vec<rustls::NamedGroup> =
-            config.crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
+        let classical_groups: Vec<rustls::NamedGroup> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
 
         let forbidden_hybrid_groups = [
             aws_lc_rs::kx_group::X25519MLKEM768.name(),
@@ -274,14 +285,26 @@ mod tests {
             .await
             .expect_err("closed port must fail");
         let buf = crate::log_hygiene_local_tests::Buf::default();
-        let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_max_level(tracing::Level::TRACE).with_ansi(false).finish();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
         let flipped = tracing::subscriber::with_default(sub, || classify_and_maybe_flip(&err));
         let logged = String::from_utf8_lossy(&buf.0.lock().unwrap()).to_string();
         reset_for_test();
 
-        assert!(flipped && logged.contains("switching to classical-only TLS"), "flip line not logged: {logged}");
+        assert!(
+            flipped && logged.contains("switching to classical-only TLS"),
+            "flip line not logged: {logged}"
+        );
         assert!(logged.contains("127.0.0.1:1"), "host missing: {logged}");
-        assert!(!logged.contains("SECRETKEY123") && !logged.contains("http") && !logged.contains("/agent_listener"), "leak: {logged}");
+        assert!(
+            !logged.contains("SECRETKEY123")
+                && !logged.contains("http")
+                && !logged.contains("/agent_listener"),
+            "leak: {logged}"
+        );
     }
 
     #[tokio::test]
@@ -294,8 +317,14 @@ mod tests {
 
         let described = describe_for_log(&err);
 
-        assert!(!described.contains("SECRETKEY123"), "license key leaked: {described}");
-        assert!(described.contains("127.0.0.1:1") && !described.contains("/agent_listener"), "expected host only: {described}");
+        assert!(
+            !described.contains("SECRETKEY123"),
+            "license key leaked: {described}"
+        );
+        assert!(
+            described.contains("127.0.0.1:1") && !described.contains("/agent_listener"),
+            "expected host only: {described}"
+        );
     }
 
     #[tokio::test]
@@ -317,7 +346,10 @@ mod tests {
             .expect_err("connecting to a closed port must fail");
 
         let flipped = classify_and_maybe_flip(&err);
-        assert!(flipped, "a connect-level failure must be classified as fallback-triggering");
+        assert!(
+            flipped,
+            "a connect-level failure must be classified as fallback-triggering"
+        );
         assert!(USE_CLASSICAL_TLS.load(Ordering::Relaxed));
         reset_for_test();
     }
@@ -396,7 +428,10 @@ mod tests {
             .expect_err("body is not valid JSON");
 
         let flipped = classify_and_maybe_flip(&err);
-        assert!(!flipped, "a body-decode error is not the connect/timeout hang signature");
+        assert!(
+            !flipped,
+            "a body-decode error is not the connect/timeout hang signature"
+        );
         assert!(!USE_CLASSICAL_TLS.load(Ordering::Relaxed));
     }
 }

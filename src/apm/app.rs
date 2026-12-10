@@ -7,12 +7,13 @@
 
 use super::collector::{
     send_apm_telemetry, send_error_events, send_platform_metrics, CMD_ANALYTIC_EVENTS,
-    CMD_CUSTOM_EVENTS, CMD_ERROR_DATA, CMD_ERROR_EVENTS, CMD_LOG_EVENTS, CMD_METRICS, CMD_SLOW_SQLS,
-    CMD_SPAN_EVENTS, CMD_TRANSACTION_SAMPLES,
+    CMD_CUSTOM_EVENTS, CMD_ERROR_DATA, CMD_ERROR_EVENTS, CMD_LOG_EVENTS, CMD_METRICS,
+    CMD_SLOW_SQLS, CMD_SPAN_EVENTS, CMD_TRANSACTION_SAMPLES,
 };
 use super::connection::{
-    clear_failure_reason, connect, is_handshake_fatal, is_permanent_auth_error, last_failure_reason, preconnect,
-    record_connect_attempt, record_connect_cycle, reset_connect_stats, signal_handshake_fatal,
+    clear_failure_reason, connect, is_handshake_fatal, is_permanent_auth_error,
+    last_failure_reason, preconnect, record_connect_attempt, record_connect_cycle,
+    reset_connect_stats, signal_handshake_fatal,
 };
 use super::metric_converter::{convert_to_apm_metrics, parse_lambda_report_log};
 use super::payload_parser::parse_agent_payload_cached;
@@ -70,7 +71,11 @@ impl ApmApp {
         let mut last_error = None;
 
         for (attempt, delay) in backoff_ms.iter().enumerate() {
-            debug!("APM connection attempt {} of {}", attempt + 1, total_attempts);
+            debug!(
+                "APM connection attempt {} of {}",
+                attempt + 1,
+                total_attempts
+            );
             clear_failure_reason();
 
             match Self::try_connect(
@@ -151,7 +156,7 @@ impl ApmApp {
         // OPTIMIZATION: Runtime and agent version are now cached (detected once per container)
         // No need for spawn_blocking or parallelization - instant access
         let version_info = crate::version::VersionInfo::get_or_detect(None);
-        
+
         let runtime = if let Some(agent_name) = &version_info.agent_name {
             match agent_name.as_str() {
                 "Node" => "nodejs".to_string(),
@@ -168,7 +173,7 @@ impl ApmApp {
                 detected_runtime.to_string()
             }
         };
-        
+
         // Pass "unknown" if no-agent detected - will be filtered out from labels
         let agent_version = version_info.agent_version.as_deref().unwrap_or("unknown");
 
@@ -177,7 +182,10 @@ impl ApmApp {
             .await
             .context("PreConnect failed")?;
 
-        debug!("PreConnect returned collector host: {}", crate::newrelic::client::bare_host(&collector_host));
+        debug!(
+            "PreConnect returned collector host: {}",
+            crate::newrelic::client::bare_host(&collector_host)
+        );
 
         // When the user explicitly set a non-default host (e.g. staging-collector.newrelic.com),
         // honor that override for connect instead of following the preconnect redirect.
@@ -208,7 +216,8 @@ impl ApmApp {
             });
 
         // Construct ARN using actual Lambda function name, not the app name override
-        let function_arn = crate::config::lambda_function_arn(&region, &account_id, lambda_function_name);
+        let function_arn =
+            crate::config::lambda_function_arn(&region, &account_id, lambda_function_name);
 
         debug!(
             "Connecting to APM with function_name={}, account_id={}, region={}",
@@ -255,7 +264,11 @@ impl ApmApp {
     }
 
     pub async fn process_agent_payload(&self, payload: Vec<u8>, request_id: &str) -> Result<()> {
-        debug!("Processing agent payload ({} bytes) for request {}", payload.len(), request_id);
+        debug!(
+            "Processing agent payload ({} bytes) for request {}",
+            payload.len(),
+            request_id
+        );
 
         let telemetry_map = Self::parse_and_normalize_one_payload(&payload)
             .context("Failed to parse agent payload")?;
@@ -269,7 +282,11 @@ impl ApmApp {
                 debug!("Telemetry type {} disabled - skipping", telemetry_type);
                 continue;
             }
-            debug!("Sending {} telemetry items as {}", data.len(), telemetry_type);
+            debug!(
+                "Sending {} telemetry items as {}",
+                data.len(),
+                telemetry_type
+            );
             let handle = self.spawn_send_task(telemetry_type.clone(), data, request_id.to_string());
             send_tasks.push((telemetry_type, handle));
         }
@@ -278,7 +295,10 @@ impl ApmApp {
             // A panic here means the data is lost (not buffered) — log it so it's
             // not silently mistaken for a successful send.
             if let Err(e) = task.await {
-                error!("Agent-payload send task panicked for {} (request {}): {}", telemetry_type, request_id, e);
+                error!(
+                    "Agent-payload send task panicked for {} (request {}): {}",
+                    telemetry_type, request_id, e
+                );
             }
         }
 
@@ -291,7 +311,9 @@ impl ApmApp {
     /// so `process_merged_agent_payloads` can apply identical per-chunk normalization to
     /// each chunk *before* merging — these corrections only make sense against one
     /// agent's own single-harvest shape, not a post-merge combined one.
-    fn parse_and_normalize_one_payload(payload: &[u8]) -> Result<std::collections::HashMap<String, Vec<Value>>> {
+    fn parse_and_normalize_one_payload(
+        payload: &[u8],
+    ) -> Result<std::collections::HashMap<String, Vec<Value>>> {
         // Reuses the arrival-time parse (seeded by
         // payload_parser::extract_request_id_from_payload_bytes, the Normal-Lambda
         // misattribution guard / LMI routing check) when available, instead of
@@ -411,7 +433,10 @@ impl ApmApp {
             .await;
 
             if let Err(e) = send_result {
-                warn!("Failed to send {} for request {}: {} - buffering for retry", telemetry_type, request_id, e);
+                warn!(
+                    "Failed to send {} for request {}: {} - buffering for retry",
+                    telemetry_type, request_id, e
+                );
                 super::telemetry_buffer::buffer_failed_telemetry(
                     telemetry_type.clone(),
                     data,
@@ -443,7 +468,10 @@ impl ApmApp {
             // No batching benefit for 0 or 1 chunk — reuse the single-payload path
             // verbatim rather than duplicating its empty/trivial-case handling.
             if let Some(payload) = payloads.into_iter().next() {
-                return self.process_agent_payload(payload, request_id).await.map(|()| 1);
+                return self
+                    .process_agent_payload(payload, request_id)
+                    .await
+                    .map(|()| 1);
             }
             return Ok(0);
         }
@@ -456,7 +484,8 @@ impl ApmApp {
 
         let total_chunks = payloads.len();
         let mut parse_failures = 0usize;
-        let mut mergeable: std::collections::HashMap<String, Vec<Vec<Value>>> = std::collections::HashMap::new();
+        let mut mergeable: std::collections::HashMap<String, Vec<Vec<Value>>> =
+            std::collections::HashMap::new();
         let mut per_chunk: Vec<(String, Vec<Value>)> = Vec::new();
 
         for payload in payloads {
@@ -469,7 +498,11 @@ impl ApmApp {
                         "Failed to parse one agent payload chunk in merged batch for request {}: {} - buffering this chunk for retry",
                         request_id, e
                     );
-                    crate::event_loop::buffer_failed_agent_payload(&payload, request_id, invoked_function_arn);
+                    crate::event_loop::buffer_failed_agent_payload(
+                        &payload,
+                        request_id,
+                        invoked_function_arn,
+                    );
                     parse_failures += 1;
                     continue;
                 }
@@ -500,7 +533,8 @@ impl ApmApp {
                 "Merged {} chunk(s) of {} into one batch for request {}",
                 chunk_count, telemetry_type, request_id
             );
-            let handle = self.spawn_send_task(telemetry_type.clone(), merged, request_id.to_string());
+            let handle =
+                self.spawn_send_task(telemetry_type.clone(), merged, request_id.to_string());
             send_tasks.push((telemetry_type, handle));
         }
         for (telemetry_type, data) in per_chunk {
@@ -511,7 +545,10 @@ impl ApmApp {
         for (telemetry_type, task) in send_tasks {
             // Same as process_agent_payload: a panic here means lost data, so log it.
             if let Err(e) = task.await {
-                error!("Agent-payload send task panicked for {} (request {}): {}", telemetry_type, request_id, e);
+                error!(
+                    "Agent-payload send task panicked for {} (request {}): {}",
+                    telemetry_type, request_id, e
+                );
             }
         }
 
@@ -550,13 +587,21 @@ impl ApmApp {
             metrics_data.max_memory_used
         );
 
-        let function_name = std::env::var("NEW_RELIC_APP_NAME")
-            .unwrap_or_else(|_| std::env::var("AWS_LAMBDA_FUNCTION_NAME")
-                .unwrap_or_else(|_| "unknown".to_string()));
+        let function_name = std::env::var("NEW_RELIC_APP_NAME").unwrap_or_else(|_| {
+            std::env::var("AWS_LAMBDA_FUNCTION_NAME").unwrap_or_else(|_| "unknown".to_string())
+        });
 
-        let metrics = convert_to_apm_metrics(&metrics_data, &self.entity_guid, &function_name, function_arn);
-        
-        debug!("APM: Sending {} platform metrics to Metric API", metrics.len());
+        let metrics = convert_to_apm_metrics(
+            &metrics_data,
+            &self.entity_guid,
+            &function_name,
+            function_arn,
+        );
+
+        debug!(
+            "APM: Sending {} platform metrics to Metric API",
+            metrics.len()
+        );
 
         match send_platform_metrics(
             &self.client,
@@ -651,7 +696,13 @@ impl ApmApp {
     ) -> Result<()> {
         use super::error_event::generate_error_event;
 
-        let error_events = generate_error_event(error_class, error_message, request_id, function_arn, is_expected);
+        let error_events = generate_error_event(
+            error_class,
+            error_message,
+            request_id,
+            function_arn,
+            is_expected,
+        );
 
         if error_events.is_empty() {
             return Ok(());
@@ -662,7 +713,8 @@ impl ApmApp {
             error_class, request_id
         );
 
-        self.send_error_events_buffered(error_events, request_id).await
+        self.send_error_events_buffered(error_events, request_id)
+            .await
     }
 
     /// Get entity GUID for log correlation
@@ -790,40 +842,43 @@ fn normalize_analytic_event_data(data: &mut Vec<Value>) {
     if data.len() < 3 {
         return;
     }
-    
+
     let events_array = match data[2].as_array_mut() {
         Some(arr) => arr,
         None => return,
     };
-    
+
     for event_tuple in events_array.iter_mut() {
         let event_array = match event_tuple.as_array_mut() {
             Some(arr) if !arr.is_empty() => arr,
             _ => continue,
         };
-        
+
         let event_obj = match event_array[0].as_object_mut() {
             Some(obj) => obj,
             None => continue,
         };
-        
+
         let is_transaction = event_obj
             .get("type")
             .and_then(|v| v.as_str())
             .map(|t| t == "Transaction")
             .unwrap_or(false);
-        
+
         if !is_transaction {
             continue;
         }
-        
+
         // Check and normalize the transaction name
         if let Some(name_value) = event_obj.get("name") {
             if let Some(name) = name_value.as_str() {
                 if needs_normalization(name) {
                     debug!("Normalizing transaction name: '{}'", name);
                     let normalized = normalize_transaction_name(name);
-                    debug!("Normalized analytic_event name: '{}' -> '{}'", name, normalized);
+                    debug!(
+                        "Normalized analytic_event name: '{}' -> '{}'",
+                        name, normalized
+                    );
                     event_obj.insert("name".to_string(), Value::String(normalized));
                 }
             }
@@ -838,34 +893,34 @@ fn normalize_span_event_data(data: &mut Vec<Value>) {
     if data.len() < 3 {
         return;
     }
-    
+
     let spans_array = match data[2].as_array_mut() {
         Some(arr) => arr,
         None => return,
     };
-    
+
     // Iterate through all spans
     for span_tuple in spans_array.iter_mut() {
         let span_array = match span_tuple.as_array_mut() {
             Some(arr) if !arr.is_empty() => arr,
             _ => continue,
         };
-        
+
         let span_obj = match span_array[0].as_object_mut() {
             Some(obj) => obj,
             None => continue,
         };
-        
+
         let is_span = span_obj
             .get("type")
             .and_then(|v| v.as_str())
             .map(|t| t == "Span")
             .unwrap_or(false);
-        
+
         if !is_span {
             continue;
         }
-        
+
         // Normalize the span name if needed
         if let Some(name_value) = span_obj.get("name") {
             if let Some(name) = name_value.as_str() {
@@ -874,7 +929,7 @@ fn normalize_span_event_data(data: &mut Vec<Value>) {
                     let normalized = normalize_transaction_name(name);
                     debug!("Normalized span name: '{}' -> '{}'", name, normalized);
                     span_obj.insert("name".to_string(), Value::String(normalized.clone()));
-                    
+
                     // Also update transaction.name field if it exists
                     if span_obj.contains_key("transaction.name") {
                         span_obj.insert("transaction.name".to_string(), Value::String(normalized));
@@ -892,30 +947,30 @@ pub(crate) fn normalize_metric_data(data: &mut Vec<Value>) {
     if data.len() < 4 {
         return;
     }
-    
+
     let metrics_array = match data[3].as_array_mut() {
         Some(arr) => arr,
         None => return,
     };
-    
+
     // Iterate through all metrics
     for metric_tuple in metrics_array.iter_mut() {
         let metric_array = match metric_tuple.as_array_mut() {
             Some(arr) if !arr.is_empty() => arr,
             _ => continue,
         };
-        
+
         let metric_obj = match metric_array[0].as_object_mut() {
             Some(obj) => obj,
             None => continue,
         };
-        
+
         // Get the metric name
         let name = match metric_obj.get("name").and_then(|v| v.as_str()) {
             Some(n) => n,
             None => continue,
         };
-        
+
         // Only normalize metrics that reference transaction names
         // These typically start with "OtherTransaction" or similar prefixes
         if name.starts_with("OtherTransaction") {
@@ -925,7 +980,7 @@ pub(crate) fn normalize_metric_data(data: &mut Vec<Value>) {
             if let Some(last_slash_pos) = name.rfind('/') {
                 let prefix = &name[..last_slash_pos];
                 let suffix = &name[last_slash_pos + 1..];
-                
+
                 // If suffix has no '/', it needs normalization
                 if needs_normalization(suffix) {
                     debug!("Normalizing metric name: '{}'", name);
@@ -950,23 +1005,23 @@ pub(crate) fn normalize_error_event_data(data: &mut Vec<Value>) {
     if data.len() < 3 {
         return;
     }
-    
+
     let events_array = match data[2].as_array_mut() {
         Some(arr) => arr,
         None => return,
     };
-    
+
     for event_tuple in events_array.iter_mut() {
         let event_array = match event_tuple.as_array_mut() {
             Some(arr) if !arr.is_empty() => arr,
             _ => continue,
         };
-        
+
         let event_obj = match event_array[0].as_object_mut() {
             Some(obj) => obj,
             None => continue,
         };
-        
+
         // Error events may have transaction.name field
         if let Some(name_value) = event_obj.get("transaction.name") {
             if let Some(name) = name_value.as_str() {
@@ -977,7 +1032,7 @@ pub(crate) fn normalize_error_event_data(data: &mut Vec<Value>) {
                 }
             }
         }
-        
+
         // Error events may also have transactionName field (alternative naming)
         if let Some(name_value) = event_obj.get("transactionName") {
             if let Some(name) = name_value.as_str() {
@@ -997,23 +1052,23 @@ pub(crate) fn normalize_custom_event_data(data: &mut Vec<Value>) {
     if data.len() < 3 {
         return;
     }
-    
+
     let events_array = match data[2].as_array_mut() {
         Some(arr) => arr,
         None => return,
     };
-    
+
     for event_tuple in events_array.iter_mut() {
         let event_array = match event_tuple.as_array_mut() {
             Some(arr) if !arr.is_empty() => arr,
             _ => continue,
         };
-        
+
         let event_obj = match event_array[0].as_object_mut() {
             Some(obj) => obj,
             None => continue,
         };
-        
+
         // Custom events may have transaction.name field
         if let Some(name_value) = event_obj.get("transaction.name") {
             if let Some(name) = name_value.as_str() {
@@ -1033,18 +1088,18 @@ pub(crate) fn normalize_transaction_sample_data(data: &mut Vec<Value>) {
     if data.len() < 2 {
         return;
     }
-    
+
     let samples_array = match data[1].as_array_mut() {
         Some(arr) => arr,
         None => return,
     };
-    
+
     for sample in samples_array.iter_mut() {
         let sample_array = match sample.as_array_mut() {
             Some(arr) if arr.len() >= 3 => arr,
             _ => continue,
         };
-        
+
         // Transaction sample format: [transaction_id, timestamp, name, duration, encoded_data]
         // Index 2 is the transaction name
         if let Some(name_value) = sample_array.get(2) {

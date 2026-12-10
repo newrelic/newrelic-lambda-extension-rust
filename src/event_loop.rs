@@ -1,38 +1,28 @@
 // Copyright New Relic, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-
-
-use std::sync::{Arc, Mutex};
-use tokio::sync::watch;
-use std::time::Duration;
 use reqwest::Client;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::watch;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::{
-    runtime,
-    config::{self, ExtensionConfig, deployment::DeploymentContext},
+    agent::batch::{
+        add_to_batch, send_all_pending_payloads, send_batched_payloads_with_reports_only,
+        should_send_batch_by_threshold,
+    },
+    config::{self, deployment::DeploymentContext, ExtensionConfig},
+    error_synthesis,
+    logs::processor::LogProcessor,
     newrelic::client::NewRelicClient,
     newrelic::flush::Flush,
-    logs::processor::LogProcessor,
     request::{
-        self,
-        ProcessorFactory,
-        create_request_processing_state,
-        cleanup_request_processing_state_internal,
-        REQUEST_PROCESSORS, REQUEST_DATA,
-        get_agent_buffer, get_request_context, get_pending_report,
-        remove_pending_report, request_data_len,
+        self, cleanup_request_processing_state_internal, create_request_processing_state,
+        get_agent_buffer, get_pending_report, get_request_context, remove_pending_report,
+        request_data_len, ProcessorFactory, REQUEST_DATA, REQUEST_PROCESSORS,
     },
-    agent::batch::{
-        add_to_batch, should_send_batch_by_threshold, 
-        send_batched_payloads_with_reports_only,
-        send_all_pending_payloads,
-    },
-    error_synthesis,
-    trace,
-    version,
-    IS_WARM_START,
+    runtime, trace, version, IS_WARM_START,
 };
 
 const SHUTDOWN_TIMEOUT_MS: u64 = 1800;
@@ -140,15 +130,16 @@ pub static LAST_REQUEST_CONTEXT: once_cell::sync::Lazy<Arc<Mutex<Option<(String,
     once_cell::sync::Lazy::new(|| Arc::new(Mutex::new(None)));
 
 /// Event loop: handles cold start (first invoke) and warm starts (subsequent invokes)
-pub async fn run_infinite_event_loop(
-    mut extension_components: ExtensionComponents,
-) -> u32 {
+pub async fn run_infinite_event_loop(mut extension_components: ExtensionComponents) -> u32 {
     if !extension_components.config.new_relic.extension_enabled
         || extension_components.config.new_relic.license_key.is_none()
     {
         info!("Running in no-op mode");
-        execute_noop_event_loop(&extension_components.client, &extension_components.extension_id)
-            .await;
+        execute_noop_event_loop(
+            &extension_components.client,
+            &extension_components.extension_id,
+        )
+        .await;
         return 0;
     }
 
@@ -192,14 +183,21 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
     loop {
         debug!("APM mode: waiting for next lambda invocation event...");
 
-        let runtime_event = match runtime::fetch_next_event(&components.client, &components.extension_id).await
+        let runtime_event = match runtime::fetch_next_event(
+            &components.client,
+            &components.extension_id,
+        )
+        .await
         {
             Ok(event) => event,
             Err(e) => {
                 let error_msg = e.to_string();
                 // Check if this is a fatal 403 state transition error (AWS shutting down without sending SHUTDOWN event)
                 if error_msg.contains("403") || error_msg.contains("State transition") {
-                    error!("Fatal extension state error (403 - Lambda shutting down): {:?}", e);
+                    error!(
+                        "Fatal extension state error (403 - Lambda shutting down): {:?}",
+                        e
+                    );
                     debug!("Performing emergency shutdown cleanup...");
 
                     let _ = tokio::time::timeout(Duration::from_millis(SHUTDOWN_TIMEOUT_MS), async {
@@ -261,12 +259,19 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                     let (cur_run_id, cur_collector_host) = {
                         let guard = components.apm_app.read().await;
                         match guard.as_ref() {
-                            Some(app) => (Some(app.run_id.clone()), Some(app.collector_host.clone())),
+                            Some(app) => {
+                                (Some(app.run_id.clone()), Some(app.collector_host.clone()))
+                            }
                             None => (None, None),
                         }
                     };
                     let apm_client = components.apm_client.clone();
-                    let license_key = components.config.new_relic.license_key.clone().unwrap_or_default();
+                    let license_key = components
+                        .config
+                        .new_relic
+                        .license_key
+                        .clone()
+                        .unwrap_or_default();
                     tokio::spawn(async move {
                         crate::apm::telemetry_buffer::retry_buffered_telemetry(
                             &apm_client,
@@ -282,7 +287,12 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                     && crate::apm::metric_api_buffer::get_metric_api_buffer_count() > 0
                 {
                     let apm_client = components.apm_client.clone();
-                    let license_key = components.config.new_relic.license_key.clone().unwrap_or_default();
+                    let license_key = components
+                        .config
+                        .new_relic
+                        .license_key
+                        .clone()
+                        .unwrap_or_default();
                     tokio::spawn(async move {
                         crate::apm::metric_api_buffer::retry_buffered_metric_api(
                             &apm_client,
@@ -307,7 +317,10 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                         components.reconnect_in_flight.send_replace(true);
                         let apm_app = components.apm_app.clone();
                         let reconnect_flag = components.reconnect_in_flight.clone();
-                        let license_key = components.config.new_relic.license_key
+                        let license_key = components
+                            .config
+                            .new_relic
+                            .license_key
                             .clone()
                             .unwrap_or_default();
                         let apm_host = components.config.new_relic.apm_host.clone();
@@ -318,7 +331,10 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                             .ok()
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| lambda_function_name.clone());
-                        let function_version = components.config.aws.function_version
+                        let function_version = components
+                            .config
+                            .aws
+                            .function_version
                             .clone()
                             .unwrap_or_else(|| "$LATEST".to_string());
                         let account_id = components.config.aws.account_id.clone();
@@ -367,7 +383,9 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
 
                 if is_cold_start {
                     let mut updated_config = (*components.config).clone();
-                    updated_config.aws.extract_and_update_account_id_from_arn(&invoked_function_arn);
+                    updated_config
+                        .aws
+                        .extract_and_update_account_id_from_arn(&invoked_function_arn);
                     components.config = Arc::new(updated_config);
 
                     // Only present on the Java agent layer; absence is expected for every other runtime.
@@ -384,7 +402,11 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
 
                 error_synthesis::clear_sent_errors_for_request(&request_id);
 
-                error_synthesis::retry_failed_errors(&components.newrelic_client, &components.config).await;
+                error_synthesis::retry_failed_errors(
+                    &components.newrelic_client,
+                    &components.config,
+                )
+                .await;
 
                 if is_cold_start && components.config.new_relic.add_version_detail_tags {
                     tag_lambda_function_once(invoked_function_arn.clone(), &components.config);
@@ -430,14 +452,10 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                     }
                 }
 
-                components
-                    .global_log_processor
-                    .start_invocation_retry();
+                components.global_log_processor.start_invocation_retry();
 
                 // Process pre-invoke logs FIRST (add metadata and move to batch)
-                components
-                    .global_log_processor
-                    .process_pre_invoke_logs();
+                components.global_log_processor.process_pre_invoke_logs();
 
                 // THEN process buffered logs (so they don't trigger auto-flush of incomplete logs)
                 components
@@ -492,8 +510,12 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                 if components.config.extension.pipeline_flush {
                     let combined = tokio::spawn(async move {
                         let (r1, r2) = tokio::join!(current_task, pending_task);
-                        if let Err(e) = r1 { error!("Error in APM request processing: {}", e); }
-                        if let Err(e) = r2 { error!("Error in pending payload processing: {}", e); }
+                        if let Err(e) = r1 {
+                            error!("Error in APM request processing: {}", e);
+                        }
+                        if let Err(e) = r2 {
+                            error!("Error in pending payload processing: {}", e);
+                        }
                     });
                     pending_flush_handles.push(combined);
                 } else {
@@ -510,7 +532,8 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                 // Independent of pipeline_flush — handshake establishes APM connection (one-time
                 // cost on cold start), pipeline_flush defers data send (every-invoke savings).
                 // Once connected, this is a no-op (reconnect_in_flight=false → instant return).
-                if components.apm_mode_enabled && components.config.new_relic.apm_blocking_handshake {
+                if components.apm_mode_enabled && components.config.new_relic.apm_blocking_handshake
+                {
                     wait_for_apm_handshake_within_budget(
                         &components.reconnect_in_flight,
                         deadline_ms,
@@ -557,7 +580,11 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                 // diagnostic is sent directly below as the single NR record.
                 crate::IS_SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::Relaxed);
                 let shutdown_start_time = std::time::Instant::now();
-                info!("APM mode: Extension shutting down with reason: {} (started at {:?})", shutdown_reason, std::time::SystemTime::now());
+                info!(
+                    "APM mode: Extension shutting down with reason: {} (started at {:?})",
+                    shutdown_reason,
+                    std::time::SystemTime::now()
+                );
 
                 // Computed inside the main block, sent AFTER it with reserved budget
                 // so the critical "telemetry dropped" line always reaches New Relic.
@@ -650,10 +677,10 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                     .iter()
                     .map(|entry| entry.key().clone())
                     .collect();
-                
+
                 if !all_request_ids.is_empty() {
                     debug!("APM mode shutdown: Found {} request(s) with potential unsent payloads", all_request_ids.len());
-                    
+
                     for request_id in all_request_ids {
                         if let Some(buffer) = get_agent_buffer(&request_id) {
                             let payloads = {
@@ -663,10 +690,10 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                                     Vec::new()
                                 }
                             };
-                            
+
                             if !payloads.is_empty() {
                                 info!("APM mode shutdown: Sending {} unsent payload(s) for request: {}", payloads.len(), request_id);
-                                
+
                                 let invoked_function_arn = get_request_context(&request_id)
                                     .and_then(|ctx_ref| {
                                         ctx_ref.lock()
@@ -675,7 +702,7 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                                             .filter(|arn| !arn.is_empty())
                                     })
                                     .unwrap_or_else(crate::get_global_fallback_arn);
-                                
+
                                 for payload_bytes in payloads {
                                     // process_and_send_agent_payload always returns Ok and
                                     // logs its own outcome, so we don't branch on Err here.
@@ -872,15 +899,23 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                     .await
                     {
                         Ok(Ok(())) => info!("Forwarded shutdown drop diagnostic to New Relic Logs"),
-                        Ok(Err(e)) => warn!("Could not forward shutdown diagnostic to New Relic: {}", e),
+                        Ok(Err(e)) => {
+                            warn!("Could not forward shutdown diagnostic to New Relic: {}", e)
+                        }
                         Err(_) => warn!("Timed out forwarding shutdown diagnostic to New Relic"),
                     }
                 }
 
                 if shutdown_result.is_err() {
-                    warn!("APM shutdown timed out after {}ms — Lambda will terminate remaining work", shutdown_start_time.elapsed().as_millis());
+                    warn!(
+                        "APM shutdown timed out after {}ms — Lambda will terminate remaining work",
+                        shutdown_start_time.elapsed().as_millis()
+                    );
                 } else {
-                    info!("APM mode shutdown: All data processed and sent in {}ms", shutdown_start_time.elapsed().as_millis());
+                    info!(
+                        "APM mode shutdown: All data processed and sent in {}ms",
+                        shutdown_start_time.elapsed().as_millis()
+                    );
                 }
                 break;
             }
@@ -899,16 +934,23 @@ pub async fn execute_standard_mode_event_loop(components: &mut ExtensionComponen
     loop {
         debug!("Serverless mode: waiting for next lambda invocation event...");
 
-        let runtime_event =
-            match runtime::fetch_next_event(&components.client, &components.extension_id).await {
-                Ok(event) => event,
-                Err(e) => {
-                    let error_msg = e.to_string();
-                    if error_msg.contains("403") || error_msg.contains("State transition") {
-                        error!("Fatal extension state error (403 - Lambda shutting down): {:?}", e);
-                        info!("Performing emergency shutdown cleanup...");
+        let runtime_event = match runtime::fetch_next_event(
+            &components.client,
+            &components.extension_id,
+        )
+        .await
+        {
+            Ok(event) => event,
+            Err(e) => {
+                let error_msg = e.to_string();
+                if error_msg.contains("403") || error_msg.contains("State transition") {
+                    error!(
+                        "Fatal extension state error (403 - Lambda shutting down): {:?}",
+                        e
+                    );
+                    info!("Performing emergency shutdown cleanup...");
 
-                        let _ = tokio::time::timeout(Duration::from_millis(SHUTDOWN_TIMEOUT_MS), async {
+                    let _ = tokio::time::timeout(Duration::from_millis(SHUTDOWN_TIMEOUT_MS), async {
                             if components.config.extension.pipeline_flush {
                                 for handle in pending_flush_handles.drain(..) {
                                     if let Err(e) = handle.await {
@@ -926,13 +968,13 @@ pub async fn execute_standard_mode_event_loop(components: &mut ExtensionComponen
                             let _ = components.global_log_processor.flush().await;
                         }).await;
 
-                        info!("Emergency shutdown cleanup completed. Extension exiting.");
-                        break;
-                    }
-                    error!("Error receiving next event: {:?}. Continuing.", e);
-                    continue;
+                    info!("Emergency shutdown cleanup completed. Extension exiting.");
+                    break;
                 }
-            };
+                error!("Error receiving next event: {:?}. Continuing.", e);
+                continue;
+            }
+        };
 
         event_counter += 1;
         crate::request::increment_invocation_counter();
@@ -949,7 +991,9 @@ pub async fn execute_standard_mode_event_loop(components: &mut ExtensionComponen
                 // Extract real account ID from ARN on first invocation (if not already set)
                 if is_cold_start {
                     let mut updated_config = (*components.config).clone();
-                    updated_config.aws.extract_and_update_account_id_from_arn(&invoked_function_arn);
+                    updated_config
+                        .aws
+                        .extract_and_update_account_id_from_arn(&invoked_function_arn);
                     components.config = Arc::new(updated_config);
                 }
 
@@ -1041,17 +1085,13 @@ pub async fn execute_standard_mode_event_loop(components: &mut ExtensionComponen
                     }
                 }
 
-                components
-                    .global_log_processor
-                    .start_invocation_retry();
+                components.global_log_processor.start_invocation_retry();
 
                 // Process buffered logs and pre-invoke logs using global log processor
                 components
                     .global_log_processor
                     .process_buffered_logs_with_request_id(&request_id);
-                components
-                    .global_log_processor
-                    .process_pre_invoke_logs();
+                components.global_log_processor.process_pre_invoke_logs();
 
                 // Send batch if threshold is reached after processing late payloads (only with report lines)
                 // CRITICAL: Must await to prevent Lambda from freezing network mid-request
@@ -1059,8 +1099,9 @@ pub async fn execute_standard_mode_event_loop(components: &mut ExtensionComponen
                     debug!("Batch threshold reached - sending payloads with report lines only");
                     send_batched_payloads_with_reports_only(
                         components.newrelic_client.clone(),
-                        components.config.clone()
-                    ).await;
+                        components.config.clone(),
+                    )
+                    .await;
                 }
 
                 REQUEST_PROCESSORS.insert(request_id.clone(), request_state);
@@ -1141,7 +1182,11 @@ pub async fn execute_standard_mode_event_loop(components: &mut ExtensionComponen
                 // (set before any shutdown log is emitted).
                 crate::IS_SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::Relaxed);
                 let shutdown_start_time = std::time::Instant::now();
-                info!("Serverless mode: Extension shutting down with reason: {} (started at {:?})", shutdown_reason, std::time::SystemTime::now());
+                info!(
+                    "Serverless mode: Extension shutting down with reason: {} (started at {:?})",
+                    shutdown_reason,
+                    std::time::SystemTime::now()
+                );
 
                 let shutdown_timeout_result = tokio::time::timeout(Duration::from_millis(SHUTDOWN_TIMEOUT_MS), async {
                 if components.config.extension.pipeline_flush {
@@ -1247,7 +1292,10 @@ pub async fn execute_standard_mode_event_loop(components: &mut ExtensionComponen
                 if shutdown_timeout_result.is_err() {
                     warn!("Serverless shutdown timed out after {}ms — Lambda will terminate remaining work", shutdown_start_time.elapsed().as_millis());
                 } else {
-                    info!("Standard mode shutdown: All data processed and sent in {}ms", shutdown_start_time.elapsed().as_millis());
+                    info!(
+                        "Standard mode shutdown: All data processed and sent in {}ms",
+                        shutdown_start_time.elapsed().as_millis()
+                    );
                 }
                 break;
             }
@@ -1281,7 +1329,10 @@ pub async fn execute_noop_event_loop(client: &Arc<Client>, extension_id: &str) {
             Err(e) => {
                 let error_msg = e.to_string();
                 if error_msg.contains("403") || error_msg.contains("State transition") {
-                    error!("Fatal extension state error (403 - Lambda shutting down): {:?}", e);
+                    error!(
+                        "Fatal extension state error (403 - Lambda shutting down): {:?}",
+                        e
+                    );
                     debug!("No-op mode exiting due to Lambda shutdown");
                     break;
                 }
@@ -1403,7 +1454,13 @@ pub async fn process_apm_request(
             // lock across the send below, or it blocks a reconnect from writing.
             let app_owned = apm_app_clone.read().await.clone();
             let all_sent = if let Some(app) = app_owned {
-                let send_result = app.process_merged_agent_payloads(agent_payloads_clone.clone(), &request_id_clone, &invoked_function_arn_clone).await;
+                let send_result = app
+                    .process_merged_agent_payloads(
+                        agent_payloads_clone.clone(),
+                        &request_id_clone,
+                        &invoked_function_arn_clone,
+                    )
+                    .await;
                 send_result.is_ok()
             } else {
                 false
@@ -1415,7 +1472,11 @@ pub async fn process_apm_request(
                 // later invoke / at shutdown. Mirrors process_pending_agent_payloads's
                 // identical fallback when apm_app isn't ready or the merged send errors.
                 for payload_bytes in &agent_payloads_clone {
-                    buffer_failed_agent_payload(payload_bytes, &request_id_clone, &invoked_function_arn_clone);
+                    buffer_failed_agent_payload(
+                        payload_bytes,
+                        &request_id_clone,
+                        &invoked_function_arn_clone,
+                    );
                 }
             }
             (all_sent, agent_payloads_clone)
@@ -1475,7 +1536,10 @@ pub async fn process_apm_request(
     let report_send_fut = async {
         // Check for pending platform.report and send as metrics to Metric API (APM mode)
         if let Some(report_line) = get_pending_report(&request_id) {
-            debug!("APM mode: Found platform.report for request {} - converting to metrics", request_id);
+            debug!(
+                "APM mode: Found platform.report for request {} - converting to metrics",
+                request_id
+            );
 
             // Clone out and drop the guard before the send — same reasoning as
             // process_apm_request's agent-payload send fix: don't hold a read lock
@@ -1485,9 +1549,14 @@ pub async fn process_apm_request(
                 // send_platform_report_metrics always returns Ok (permanent-drop and
                 // buffered-for-retry are Ok too, by design) and already logs its own
                 // accurate outcome internally — don't re-log here.
-                let _ = app.send_platform_report_metrics(&report_line, &invoked_function_arn).await;
+                let _ = app
+                    .send_platform_report_metrics(&report_line, &invoked_function_arn)
+                    .await;
             } else {
-                warn!("APM mode: APM app not ready - cannot send platform metrics for {}", request_id);
+                warn!(
+                    "APM mode: APM app not ready - cannot send platform metrics for {}",
+                    request_id
+                );
             }
 
             // Remove pending report after sending
@@ -1513,10 +1582,7 @@ pub async fn process_apm_request(
         let log_flushing = global_log_processor.flush();
         let platform_flushing = state.platform_processor.flush();
 
-        let (log_result, platform_result) = tokio::join!(
-            log_flushing,
-            platform_flushing,
-        );
+        let (log_result, platform_result) = tokio::join!(log_flushing, platform_flushing,);
 
         if let Err(e) = log_result {
             error!("Failed to flush logs for request {}: {}", request_id, e);
@@ -1533,10 +1599,7 @@ pub async fn process_apm_request(
 
     cleanup_request_processing_state_internal(&request_id, true);
 
-    debug!(
-        "APM mode: Completed processing for request: {}",
-        request_id
-    );
+    debug!("APM mode: Completed processing for request: {}", request_id);
 }
 
 /// Core wait, shared by every caller that needs to know when the handler has actually
@@ -1638,11 +1701,7 @@ async fn wait_for_runtime_done_with_grace(
                         grace_ms, request_id
                     );
                     let grace_start = tokio::time::Instant::now();
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(grace_ms),
-                        notified,
-                    )
-                    .await;
+                    let _ = tokio::time::timeout(Duration::from_millis(grace_ms), notified).await;
                     debug!(
                         "runtime.done: hand-off wait ended after {}ms / {}ms max (request: {}) - actual send completion is awaited separately below",
                         grace_start.elapsed().as_millis(),
@@ -1685,30 +1744,69 @@ pub(crate) async fn send_error_for_shutdown_reason(
     ) {
         let key = class.to_ascii_lowercase();
         if config.extension.ignore_errors.contains(&key) {
-            debug!("{} ignored via NEW_RELIC_EXTENSION_IGNORE_ERRORS - not sending (request: {})", class, request_id);
+            debug!(
+                "{} ignored via NEW_RELIC_EXTENSION_IGNORE_ERRORS - not sending (request: {})",
+                class, request_id
+            );
             return;
         }
         let is_expected = config.extension.expected_errors.contains(&key);
-        if let Err(e) = app.send_shutdown_error_event(class, message, request_id, arn, is_expected).await {
+        if let Err(e) = app
+            .send_shutdown_error_event(class, message, request_id, arn, is_expected)
+            .await
+        {
             error!("Failed to send {} error event to APM: {}", class, e);
         }
     }
 
     match reason {
         runtime::ShutdownReason::Timeout => {
-            info!("Shutdown due to timeout - sending error event to APM for request: {}", request_id);
-            send(app, config, "LambdaTimeout", "Task timed out", request_id, arn).await;
+            info!(
+                "Shutdown due to timeout - sending error event to APM for request: {}",
+                request_id
+            );
+            send(
+                app,
+                config,
+                "LambdaTimeout",
+                "Task timed out",
+                request_id,
+                arn,
+            )
+            .await;
         }
         runtime::ShutdownReason::Failure => {
-            info!("Shutdown due to failure - sending error event to APM for request: {}", request_id);
-            send(app, config, "LambdaPlatformFault", "AWS Lambda platform fault caused a shutdown", request_id, arn).await;
+            info!(
+                "Shutdown due to failure - sending error event to APM for request: {}",
+                request_id
+            );
+            send(
+                app,
+                config,
+                "LambdaPlatformFault",
+                "AWS Lambda platform fault caused a shutdown",
+                request_id,
+                arn,
+            )
+            .await;
         }
         runtime::ShutdownReason::Spindown => {
             debug!("Normal spindown shutdown - no error event needed");
         }
         runtime::ShutdownReason::Unknown => {
-            warn!("Unknown shutdown reason - sending error event to APM for request: {}", request_id);
-            send(app, config, "LambdaShutdown", "Lambda shutdown with unknown reason", request_id, arn).await;
+            warn!(
+                "Unknown shutdown reason - sending error event to APM for request: {}",
+                request_id
+            );
+            send(
+                app,
+                config,
+                "LambdaShutdown",
+                "Lambda shutdown with unknown reason",
+                request_id,
+                arn,
+            )
+            .await;
         }
     }
 }
@@ -1819,7 +1917,8 @@ fn spawn_immediate_agent_payload_sends(
     config: Arc<ExtensionConfig>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let version_info = version::VersionInfo::get_or_detect(config.new_relic.layer_version.clone());
+        let version_info =
+            version::VersionInfo::get_or_detect(config.new_relic.layer_version.clone());
         for payload_bytes in payloads {
             if let Err(e) = crate::agent::payload::send_agent_payload_to_newrelic(
                 &payload_bytes,
@@ -1835,7 +1934,12 @@ fn spawn_immediate_agent_payload_sends(
                     "Serverless mode: immediate send failed for request {} — buffering for retry: {}",
                     request_id, e
                 );
-                add_to_batch(request_id.clone(), payload_bytes, None, invoked_function_arn.clone());
+                add_to_batch(
+                    request_id.clone(),
+                    payload_bytes,
+                    None,
+                    invoked_function_arn.clone(),
+                );
             }
         }
     })
@@ -1877,7 +1981,6 @@ pub async fn process_request_concurrently(
         request_id
     );
 
-
     let state = REQUEST_PROCESSORS.remove(&request_id).map(|(_, v)| v);
 
     let Some(state) = state else {
@@ -1909,23 +2012,30 @@ pub async fn process_request_concurrently(
     if agent_payloads.is_empty() {
         debug!("Serverless mode: No agent payload in buffer for request: {} - will be matched when it arrives", request_id);
     } else {
-        debug!("Serverless mode: {} agent payload(s) in buffer for request: {}", agent_payloads.len(), request_id);
+        debug!(
+            "Serverless mode: {} agent payload(s) in buffer for request: {}",
+            agent_payloads.len(),
+            request_id
+        );
         // Extract this request's trace.id from its payload(s) and stamp + flush its
         // held logs. The trace lives in the payload (independent of the platform.report),
         // so do this as soon as the payload is in hand — even if it gets put back to
         // wait for its report below. Mirrors the APM path's extract_and_coordinate_trace_id.
         if config.new_relic.collect_trace_id {
             for payload_bytes in &agent_payloads {
-                extract_and_coordinate_trace_id(payload_bytes, &request_id, &config, &global_log_processor).await;
+                extract_and_coordinate_trace_id(
+                    payload_bytes,
+                    &request_id,
+                    &config,
+                    &global_log_processor,
+                )
+                .await;
             }
         }
     }
 
     let report_line = remove_pending_report(&request_id).map(|report| {
-        debug!(
-            "Found pending platform.report for request: {}",
-            request_id
-        );
+        debug!("Found pending platform.report for request: {}", request_id);
         report
     });
 
@@ -1971,7 +2081,10 @@ pub async fn process_request_concurrently(
             );
             request::set_pending_report(&request_id, report);
         } else {
-            debug!("Serverless mode: No agent payload for request: {}", request_id);
+            debug!(
+                "Serverless mode: No agent payload for request: {}",
+                request_id
+            );
         }
         None
     } else if config.new_relic.synchronous_flush {
@@ -1999,7 +2112,12 @@ pub async fn process_request_concurrently(
             "Serverless mode: Payload + report both ready for {} - adding to batch",
             request_id
         );
-        batch_all_payloads(&request_id, agent_payloads, Some(report.as_str()), &invoked_function_arn);
+        batch_all_payloads(
+            &request_id,
+            agent_payloads,
+            Some(report.as_str()),
+            &invoked_function_arn,
+        );
         maybe_spawn_batch_send(newrelic_client.clone(), config.clone())
     } else {
         // Only payload, no report yet, flag off (default) - put back in buffer for next invocation
@@ -2007,9 +2125,7 @@ pub async fn process_request_concurrently(
             "Serverless mode: Payload ready but NO report yet for {} - keeping in buffer",
             request_id
         );
-        debug!(
-            "Payload will be sent in next invocation when platform.report arrives"
-        );
+        debug!("Payload will be sent in next invocation when platform.report arrives");
 
         // Put payloads back in buffer (they were taken out with mem::take)
         if let Some(buffer_ref) = get_agent_buffer(&request_id) {
@@ -2026,8 +2142,14 @@ pub async fn process_request_concurrently(
         let sweep_budget_ms = bounded_wait_budget_ms(deadline_ms, u64::MAX);
         if sweep_budget_ms > 0 {
             // Spawned so the timeout only stops waiting: cancelling mid-chunk would lose payloads already taken from the buffers.
-            let (client, cfg, log_processor) = (newrelic_client.clone(), config.clone(), global_log_processor.clone());
-            let sweep = tokio::spawn(async move { send_all_pending_payloads(client, cfg, Some(&log_processor)).await });
+            let (client, cfg, log_processor) = (
+                newrelic_client.clone(),
+                config.clone(),
+                global_log_processor.clone(),
+            );
+            let sweep = tokio::spawn(async move {
+                send_all_pending_payloads(client, cfg, Some(&log_processor)).await
+            });
             match tokio::time::timeout(Duration::from_millis(sweep_budget_ms), sweep).await {
                 Ok(Err(e)) => error!("Pending payload sweep failed: {}", e),
                 Err(_) => warn!("Pending payload sweep still running after {sweep_budget_ms}ms; continuing in the background"),
@@ -2114,7 +2236,6 @@ pub async fn process_request_concurrently(
     // Unified cleanup: Always preserve buffers for late payload handling
     cleanup_request_processing_state_internal(&request_id, true);
 
-
     debug!(
         "Serverless mode: Completed processing for request: {}",
         request_id
@@ -2128,11 +2249,15 @@ pub async fn process_request_concurrently(
 /// `LMI_COLD_START_SEEN` is set by `platform.initReport`.
 /// The internal `Once` guard ensures tagging fires exactly once regardless of
 /// which path gets here first.
-pub(crate) fn tag_lambda_function_once(invoked_function_arn: String, config: &config::ExtensionConfig) {
+pub(crate) fn tag_lambda_function_once(
+    invoked_function_arn: String,
+    config: &config::ExtensionConfig,
+) {
     static TAGGING_DONE: std::sync::Once = std::sync::Once::new();
     TAGGING_DONE.call_once(|| {
         debug!("Spawning background task to tag Lambda function with version information");
-        let version_info = version::VersionInfo::get_or_detect(config.new_relic.layer_version.clone());
+        let version_info =
+            version::VersionInfo::get_or_detect(config.new_relic.layer_version.clone());
         let add_version_detail_tags = config.new_relic.add_version_detail_tags;
         let layer_version_from_config = config.new_relic.layer_version.clone();
         let function_name = config.aws.function_name.clone();
@@ -2185,7 +2310,10 @@ pub(crate) async fn extract_and_coordinate_trace_id(
 
     if let Ok(Some(trace_id)) = trace::extract_trace_id_from_payload(payload_bytes) {
         debug!("Extracted trace ID: {}, coordinating with logs", trace_id);
-        if let Err(e) = log_processor.on_trace_id_extracted(request_id, &trace_id).await {
+        if let Err(e) = log_processor
+            .on_trace_id_extracted(request_id, &trace_id)
+            .await
+        {
             error!("Failed to coordinate logs with trace ID: {}", e);
         }
     }
@@ -2215,7 +2343,11 @@ async fn drain_late_paired_payloads_serverless(
         .filter(|entry| {
             entry.key() != current_request_id
                 && entry.pending_report.is_some()
-                && entry.agent_buffer.lock().map(|b| !b.is_empty()).unwrap_or(false)
+                && entry
+                    .agent_buffer
+                    .lock()
+                    .map(|b| !b.is_empty())
+                    .unwrap_or(false)
         })
         .map(|entry| entry.key().clone())
         .collect();
@@ -2233,7 +2365,9 @@ async fn drain_late_paired_payloads_serverless(
     let mut batched_count = 0;
 
     for req_id in candidates {
-        let Some(mut entry) = REQUEST_DATA.get_mut(&req_id) else { continue };
+        let Some(mut entry) = REQUEST_DATA.get_mut(&req_id) else {
+            continue;
+        };
 
         // Take the report — if gone, someone else raced us (listener matched it already).
         let report = match entry.pending_report.take() {
@@ -2273,9 +2407,20 @@ async fn drain_late_paired_payloads_serverless(
             // Extract this late payload's trace.id and stamp + flush the request's held
             // logs before batching it for send.
             if config.new_relic.collect_trace_id {
-                extract_and_coordinate_trace_id(&payload_bytes, &req_id, config, global_log_processor).await;
+                extract_and_coordinate_trace_id(
+                    &payload_bytes,
+                    &req_id,
+                    config,
+                    global_log_processor,
+                )
+                .await;
             }
-            add_to_batch(req_id.clone(), payload_bytes, Some(report.clone()), arn.clone());
+            add_to_batch(
+                req_id.clone(),
+                payload_bytes,
+                Some(report.clone()),
+                arn.clone(),
+            );
         }
         batched_count += payload_count;
         debug!(
@@ -2370,8 +2515,12 @@ pub(crate) async fn process_pending_agent_payloads(
             // merging) — preserved here before chunks are merged/sent together.
             if config.new_relic.collect_trace_id {
                 for payload_bytes in &payloads {
-                    if let Ok(Some(trace_id)) = trace::extract_trace_id_from_payload(payload_bytes) {
-                        if let Err(e) = global_log_processor.on_trace_id_extracted(&request_id, &trace_id).await {
+                    if let Ok(Some(trace_id)) = trace::extract_trace_id_from_payload(payload_bytes)
+                    {
+                        if let Err(e) = global_log_processor
+                            .on_trace_id_extracted(&request_id, &trace_id)
+                            .await
+                        {
                             error!("Failed to coordinate logs with trace ID: {}", e);
                         }
                     }
@@ -2385,7 +2534,13 @@ pub(crate) async fn process_pending_agent_payloads(
             // identical fix for why a read lock must not span the HTTP POSTs below.
             let app_owned = apm_app.read().await.clone();
             if let Some(app) = app_owned {
-                let send_result = app.process_merged_agent_payloads(payloads.clone(), &request_id, &invoked_function_arn).await;
+                let send_result = app
+                    .process_merged_agent_payloads(
+                        payloads.clone(),
+                        &request_id,
+                        &invoked_function_arn,
+                    )
+                    .await;
                 match send_result {
                     // `sent_count` is how many chunks were actually parsed and
                     // attempted — a chunk that failed to parse is buffered
@@ -2414,7 +2569,11 @@ pub(crate) async fn process_pending_agent_payloads(
                             chunk_count, request_id, format_elapsed_for_log(elapsed_ms), e
                         );
                         for payload_bytes in &payloads {
-                            buffer_failed_agent_payload(payload_bytes, &request_id, &invoked_function_arn);
+                            buffer_failed_agent_payload(
+                                payload_bytes,
+                                &request_id,
+                                &invoked_function_arn,
+                            );
                         }
                     }
                 }
@@ -2440,7 +2599,9 @@ pub(crate) async fn process_pending_agent_payloads(
                 // send_platform_report_metrics always returns Ok (permanent-drop and
                 // buffered-for-retry are Ok too, by design) and already logs its own
                 // accurate outcome internally — don't re-log here.
-                let _ = app.send_platform_report_metrics(&report_line, &invoked_function_arn).await;
+                let _ = app
+                    .send_platform_report_metrics(&report_line, &invoked_function_arn)
+                    .await;
             }
 
             // Remove pending report after sending
@@ -2466,7 +2627,10 @@ async fn process_and_send_agent_payload(
         if let Ok(Some(trace_id)) = trace::extract_trace_id_from_payload(payload_bytes) {
             debug!("Extracted trace ID: {}, coordinating with logs", trace_id);
 
-            if let Err(e) = log_processor.on_trace_id_extracted(request_id, &trace_id).await {
+            if let Err(e) = log_processor
+                .on_trace_id_extracted(request_id, &trace_id)
+                .await
+            {
                 error!("Failed to coordinate logs with trace ID: {}", e);
             }
         } else {
@@ -2483,12 +2647,21 @@ async fn process_and_send_agent_payload(
             request_id,
             payload_bytes.len()
         );
-        match app.process_agent_payload(payload_bytes.to_vec(), request_id).await {
+        match app
+            .process_agent_payload(payload_bytes.to_vec(), request_id)
+            .await
+        {
             Ok(()) => {
-                info!("APM mode: Agent payload sent successfully for request: {}", request_id);
+                info!(
+                    "APM mode: Agent payload sent successfully for request: {}",
+                    request_id
+                );
             }
             Err(e) => {
-                warn!("APM mode: Failed to send agent payload to APM collector: {}", e);
+                warn!(
+                    "APM mode: Failed to send agent payload to APM collector: {}",
+                    e
+                );
                 buffer_failed_agent_payload(payload_bytes, request_id, invoked_function_arn);
                 warn!(
                     "APM mode: Agent payload buffered for retry (size: {} bytes)",
@@ -2586,8 +2759,10 @@ fn build_shutdown_drop_log(diag: &ShutdownDropDiagnostic) -> crate::newrelic::pa
         );
         log.attributes
             .insert("aws".to_string(), serde_json::Value::Object(aws_attrs));
-        log.attributes
-            .insert("faas.execution".to_string(), serde_json::json!(diag.request_id));
+        log.attributes.insert(
+            "faas.execution".to_string(),
+            serde_json::json!(diag.request_id),
+        );
     }
     if !diag.request_ids.is_empty() {
         let joined = if diag.request_ids.len() > MAX_DROPPED_IDS_IN_ATTR {
@@ -2690,7 +2865,9 @@ async fn retry_failed_agent_payloads(apm_app: crate::apm::SharedApmApp) {
 
         debug!(
             "Retrying agent payload for request {} (arn: {}, attempt {}) via APM collector",
-            failed_payload.request_id, failed_payload.invoked_function_arn, failed_payload.retry_count
+            failed_payload.request_id,
+            failed_payload.invoked_function_arn,
+            failed_payload.retry_count
         );
 
         // Send to the APM collector (NOT the serverless endpoint). If APM isn't

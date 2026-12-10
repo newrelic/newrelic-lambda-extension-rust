@@ -90,7 +90,10 @@ pub fn extract_managed_instance_metadata(
 /// remainder of the container lifetime.
 #[must_use]
 pub fn try_read_metadata() -> Option<ManagedInstanceMetadata> {
-    MANAGED_INSTANCE_METADATA.try_read().ok().and_then(|guard| guard.clone())
+    MANAGED_INSTANCE_METADATA
+        .try_read()
+        .ok()
+        .and_then(|guard| guard.clone())
 }
 
 #[cfg(test)]

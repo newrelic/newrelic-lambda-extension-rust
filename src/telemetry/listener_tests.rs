@@ -12,10 +12,10 @@
 
 #[cfg(test)]
 mod tests {
-    use serial_test::serial;
-    use crate::telemetry::listener::TelemetryRecord;
-    use crate::request::TELEMETRY_CURRENT_REQUEST_ID;
     use crate::context::InvocationContext;
+    use crate::request::TELEMETRY_CURRENT_REQUEST_ID;
+    use crate::telemetry::listener::TelemetryRecord;
+    use serial_test::serial;
 
     /// Helper: clear telemetry-related global state
     fn clear_telemetry_state() {
@@ -39,7 +39,9 @@ mod tests {
         let record: TelemetryRecord = serde_json::from_str(json).expect("valid JSON");
         assert_eq!(record.record_type, "platform.start");
 
-        let request_id = record.record.get("requestId")
+        let request_id = record
+            .record
+            .get("requestId")
             .and_then(|v| v.as_str())
             .expect("requestId");
         assert_eq!(request_id, "req-abc-123");
@@ -91,7 +93,9 @@ mod tests {
         let record: TelemetryRecord = serde_json::from_str(json).expect("valid JSON");
         assert_eq!(record.record_type, "platform.runtimeDone");
 
-        let request_id = record.record.get("requestId")
+        let request_id = record
+            .record
+            .get("requestId")
             .and_then(|v| v.as_str())
             .expect("requestId");
         assert_eq!(request_id, "req-done-456");
@@ -209,13 +213,13 @@ mod tests {
     // HTTP listener integration tests
     // ========================================================================
 
-    use std::sync::{Arc, Mutex};
     use crate::config::ExtensionConfig;
     use crate::newrelic::client::NewRelicClient;
     use crate::telemetry::listener::{
-        bind_first_available, candidate_ports, setup_telemetry_listener, setup_telemetry_listener_on_port,
-        start_listener_for_config, start_listener_or_degrade,
+        bind_first_available, candidate_ports, setup_telemetry_listener,
+        setup_telemetry_listener_on_port, start_listener_for_config, start_listener_or_degrade,
     };
+    use std::sync::{Arc, Mutex};
 
     /// Helper: create default processors for listener tests
     fn create_test_processors() -> (
@@ -250,14 +254,9 @@ mod tests {
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener should start");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener should start");
 
         assert_ne!(addr.port(), 0, "Should bind to a real port");
 
@@ -282,9 +281,10 @@ mod tests {
         let (log_processor, platform_processor) = create_test_processors();
         let port = free_port();
 
-        let addr = setup_telemetry_listener_on_port(port, log_processor, platform_processor, false, false)
-            .await
-            .expect("listener should bind the requested port");
+        let addr =
+            setup_telemetry_listener_on_port(port, log_processor, platform_processor, false, false)
+                .await
+                .expect("listener should bind the requested port");
 
         assert_eq!(addr.port(), port);
         clear_telemetry_state();
@@ -298,7 +298,10 @@ mod tests {
     #[test]
     fn test_candidate_ports_skips_lambda_reserved_port() {
         let ports = candidate_ports(8995);
-        assert!(!ports.contains(&9001), "9001 is reserved by Lambda: {ports:?}");
+        assert!(
+            !ports.contains(&9001),
+            "9001 is reserved by Lambda: {ports:?}"
+        );
         assert_eq!(ports.first(), Some(&8995));
         assert_eq!(ports.last(), Some(&9004));
     }
@@ -319,7 +322,9 @@ mod tests {
         let taken_port = taken.local_addr().expect("local address").port();
         let free = free_port();
 
-        let listener = bind_first_available(&[taken_port, free]).await.expect("should fall back");
+        let listener = bind_first_available(&[taken_port, free])
+            .await
+            .expect("should fall back");
 
         assert_eq!(listener.local_addr().expect("local address").port(), free);
         drop(taken);
@@ -330,7 +335,9 @@ mod tests {
         let first = free_port();
         let second = free_port();
 
-        let listener = bind_first_available(&[first, second]).await.expect("should bind");
+        let listener = bind_first_available(&[first, second])
+            .await
+            .expect("should bind");
 
         assert_eq!(listener.local_addr().expect("local address").port(), first);
     }
@@ -339,13 +346,21 @@ mod tests {
     async fn test_bind_first_available_error_names_the_ports_when_all_taken() {
         let a = hold_port();
         let b = hold_port();
-        let (pa, pb) = (a.local_addr().expect("local address").port(), b.local_addr().expect("local address").port());
+        let (pa, pb) = (
+            a.local_addr().expect("local address").port(),
+            b.local_addr().expect("local address").port(),
+        );
 
-        let err = bind_first_available(&[pa, pb]).await.expect_err("all ports are taken");
+        let err = bind_first_available(&[pa, pb])
+            .await
+            .expect_err("all ports are taken");
 
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
         let msg = err.to_string();
-        assert!(msg.contains(&pa.to_string()) && msg.contains(&pb.to_string()), "error should name the ports: {msg}");
+        assert!(
+            msg.contains(&pa.to_string()) && msg.contains(&pb.to_string()),
+            "error should name the ports: {msg}"
+        );
         drop((a, b));
     }
 
@@ -362,9 +377,15 @@ mod tests {
         };
         let taken_port = taken.local_addr().expect("local address").port();
 
-        let addr = setup_telemetry_listener_on_port(taken_port, log_processor, platform_processor, false, false)
-            .await
-            .expect("should fall back to a nearby port");
+        let addr = setup_telemetry_listener_on_port(
+            taken_port,
+            log_processor,
+            platform_processor,
+            false,
+            false,
+        )
+        .await
+        .expect("should fall back to a nearby port");
 
         assert_ne!(addr.port(), taken_port);
         assert!(addr.port() > taken_port && addr.port() < taken_port + 10);
@@ -391,7 +412,11 @@ mod tests {
             .await
             .expect("a port in 4243-4252 should be free in tests");
 
-        assert!((4243..=4252).contains(&addr.port()), "unexpected port {}", addr.port());
+        assert!(
+            (4243..=4252).contains(&addr.port()),
+            "unexpected port {}",
+            addr.port()
+        );
         assert!(!crate::request::telemetry_api_unavailable());
         clear_telemetry_state();
     }
@@ -403,7 +428,8 @@ mod tests {
         crate::request::set_telemetry_api_unavailable(false);
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = start_listener_or_degrade(0, log_processor, platform_processor, false, false).await;
+        let addr =
+            start_listener_or_degrade(0, log_processor, platform_processor, false, false).await;
 
         assert!(addr.is_some());
         assert!(!crate::request::telemetry_api_unavailable());
@@ -419,7 +445,8 @@ mod tests {
         // 65535 has no fallback candidate; the bind fails whether or not we manage to hold it.
         let _held = std::net::TcpListener::bind("0.0.0.0:65535");
 
-        let addr = start_listener_or_degrade(65535, log_processor, platform_processor, false, false).await;
+        let addr =
+            start_listener_or_degrade(65535, log_processor, platform_processor, false, false).await;
 
         assert!(addr.is_none(), "no listener should be reported");
         let degraded = crate::request::telemetry_api_unavailable();
@@ -435,14 +462,9 @@ mod tests {
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         // Send platform.start record
         let body = serde_json::json!([{
@@ -475,14 +497,9 @@ mod tests {
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         let body = serde_json::json!([
             {"time": "2024-01-01T00:00:00Z", "type": "function", "record": "Hello from function"},
@@ -509,14 +526,9 @@ mod tests {
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         let body = serde_json::json!([{
             "time": "2024-01-01T00:00:00Z",
@@ -544,16 +556,19 @@ mod tests {
         clear_telemetry_state();
 
         // Create REQUEST_DATA entry so set_pending_report can store the report
-        crate::request::REQUEST_DATA.insert("report-req-1".to_string(), crate::request::RequestData {
-            context: std::sync::Arc::new(std::sync::Mutex::new(InvocationContext::default())),
-            agent_buffer: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        crate::request::REQUEST_DATA.insert(
+            "report-req-1".to_string(),
+            crate::request::RequestData {
+                context: std::sync::Arc::new(std::sync::Mutex::new(InvocationContext::default())),
+                agent_buffer: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
 
         let (log_processor, platform_processor) = create_test_processors();
 
@@ -619,14 +634,9 @@ mod tests {
             "arn:test".to_string(),
         );
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         let body = serde_json::json!([{
             "time": "2024-01-01T00:00:00Z",
@@ -672,14 +682,9 @@ mod tests {
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         let body = serde_json::json!([{
             "time": "2024-01-01T00:00:00Z",
@@ -707,14 +712,9 @@ mod tests {
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         let body = serde_json::json!([{
             "time": "2024-01-01T00:00:00Z",
@@ -742,14 +742,9 @@ mod tests {
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         // Send invalid JSON
         let client = reqwest::Client::new();
@@ -774,14 +769,9 @@ mod tests {
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         // Send a mixed batch of record types
         let body = serde_json::json!([
@@ -817,16 +807,19 @@ mod tests {
         clear_telemetry_state();
 
         // Create REQUEST_DATA entry so set_pending_report can store the report
-        crate::request::REQUEST_DATA.insert("apm-report-req".to_string(), crate::request::RequestData {
-            context: std::sync::Arc::new(std::sync::Mutex::new(InvocationContext::default())),
-            agent_buffer: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        crate::request::REQUEST_DATA.insert(
+            "apm-report-req".to_string(),
+            crate::request::RequestData {
+                context: std::sync::Arc::new(std::sync::Mutex::new(InvocationContext::default())),
+                agent_buffer: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
 
         let (log_processor, platform_processor) = create_test_processors();
 
@@ -868,7 +861,10 @@ mod tests {
         // In APM mode with no APM_APP, report should be stored as pending
         {
             let pending = crate::request::get_pending_report("apm-report-req");
-            assert!(pending.is_some(), "APM mode: Report should be stored when APM app not ready");
+            assert!(
+                pending.is_some(),
+                "APM mode: Report should be stored when APM app not ready"
+            );
         }
 
         crate::request::REQUEST_DATA.clear();
@@ -882,27 +878,25 @@ mod tests {
 
         // REQUEST_DATA has the request but buffer is EMPTY
         let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
-        crate::request::REQUEST_DATA.insert("empty-buf-req".to_string(), crate::request::RequestData {
-            context: std::sync::Arc::new(std::sync::Mutex::new(InvocationContext::default())),
-            agent_buffer: buffer,
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        crate::request::REQUEST_DATA.insert(
+            "empty-buf-req".to_string(),
+            crate::request::RequestData {
+                context: std::sync::Arc::new(std::sync::Mutex::new(InvocationContext::default())),
+                agent_buffer: buffer,
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         let body = serde_json::json!([{
             "time": "2024-01-01T00:00:00Z",
@@ -933,7 +927,10 @@ mod tests {
         // Report should be stored as pending since buffer was empty
         {
             let pending = crate::request::get_pending_report("empty-buf-req");
-            assert!(pending.is_some(), "Report should be stored as pending when buffer is empty");
+            assert!(
+                pending.is_some(),
+                "Report should be stored as pending when buffer is empty"
+            );
         }
 
         crate::request::REQUEST_DATA.clear();
@@ -947,14 +944,9 @@ mod tests {
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         // Send empty array - exercises "No telemetry records processed" path
         let body = serde_json::json!([]);
@@ -979,14 +971,9 @@ mod tests {
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         // requestId is a number, not a string - should not update TELEMETRY_CURRENT_REQUEST_ID
         let body = serde_json::json!([{
@@ -1008,7 +995,10 @@ mod tests {
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
         let id = TELEMETRY_CURRENT_REQUEST_ID.lock().expect("lock").clone();
-        assert!(id.is_none(), "Non-string requestId should not update telemetry request ID");
+        assert!(
+            id.is_none(),
+            "Non-string requestId should not update telemetry request ID"
+        );
 
         clear_telemetry_state();
     }
@@ -1025,27 +1015,25 @@ mod tests {
             invoked_function_arn: "arn:aws:lambda:us-east-1:123:function:test-fn".to_string(),
             trace_id: None,
         }));
-        crate::request::REQUEST_DATA.insert("buf-report-req".to_string(), crate::request::RequestData {
-            context: ctx,
-            agent_buffer: buffer,
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        crate::request::REQUEST_DATA.insert(
+            "buf-report-req".to_string(),
+            crate::request::RequestData {
+                context: ctx,
+                agent_buffer: buffer,
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         let body = serde_json::json!([{
             "time": "2024-01-01T00:00:00Z",
@@ -1076,7 +1064,10 @@ mod tests {
         // Agent data should have been moved to batch buffer
         {
             let batch_item = crate::agent::batch::AGENT_BATCH_BUFFER.get("buf-report-req");
-            assert!(batch_item.is_some(), "Agent data should be moved to batch buffer");
+            assert!(
+                batch_item.is_some(),
+                "Agent data should be moved to batch buffer"
+            );
             if let Some(item) = batch_item {
                 assert!(item.report_line.is_some(), "Report line should be set");
             }
@@ -1108,14 +1099,9 @@ mod tests {
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         // Send 10 platform.start events in a single batch (simulates rapid freeze/thaw)
         let records: Vec<serde_json::Value> = (0..10)
@@ -1155,14 +1141,9 @@ mod tests {
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         // platform.start FIRST, then function logs — order matters
         let body = serde_json::json!([
@@ -1199,14 +1180,9 @@ mod tests {
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         let body = serde_json::json!([
             {"time": "2024-01-01T00:00:00Z", "type": "platform.runtimeDone", "record": {"requestId": "req-old", "status": "success"}},
@@ -1239,14 +1215,9 @@ mod tests {
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         let client = reqwest::Client::new();
         let url = format!("http://127.0.0.1:{}/", addr.port());
@@ -1292,14 +1263,9 @@ mod tests {
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         let body = serde_json::json!([{
             "time": "2024-01-01T00:00:00Z",
@@ -1336,14 +1302,9 @@ mod tests {
 
         let (log_processor, platform_processor) = create_test_processors();
 
-        let addr = setup_telemetry_listener(
-            log_processor,
-            platform_processor,
-            false,
-            false,
-        )
-        .await
-        .expect("listener");
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
 
         let body = serde_json::json!([{
             "time": "2024-01-01T00:00:00Z",
@@ -1372,8 +1333,9 @@ mod tests {
     /// Helper: clear the LMI metadata global so each test starts from a clean
     /// slate. Tests using this MUST be `#[serial]`.
     async fn clear_managed_instance_metadata() {
-        let mut guard =
-            crate::telemetry::managed_instance::MANAGED_INSTANCE_METADATA.write().await;
+        let mut guard = crate::telemetry::managed_instance::MANAGED_INSTANCE_METADATA
+            .write()
+            .await;
         *guard = None;
     }
 
@@ -1409,8 +1371,9 @@ mod tests {
             .expect("send");
         assert_eq!(resp.status(), 200);
 
-        let guard =
-            crate::telemetry::managed_instance::MANAGED_INSTANCE_METADATA.read().await;
+        let guard = crate::telemetry::managed_instance::MANAGED_INSTANCE_METADATA
+            .read()
+            .await;
         let meta = guard.as_ref().expect("metadata should be populated");
         assert_eq!(meta.instance_id, "2026/05/29/test-fn[$LATEST]abc123");
         assert_eq!(meta.instance_max_memory, Some(2147483648));
@@ -1450,8 +1413,9 @@ mod tests {
             .expect("send");
         assert_eq!(resp.status(), 200);
 
-        let guard =
-            crate::telemetry::managed_instance::MANAGED_INSTANCE_METADATA.read().await;
+        let guard = crate::telemetry::managed_instance::MANAGED_INSTANCE_METADATA
+            .read()
+            .await;
         let meta = guard.as_ref().expect("metadata should be populated");
         assert_eq!(meta.instance_id, "no-host-group-id");
         assert!(
@@ -1496,8 +1460,9 @@ mod tests {
             .expect("send");
         assert_eq!(resp.status(), 200);
 
-        let guard =
-            crate::telemetry::managed_instance::MANAGED_INSTANCE_METADATA.read().await;
+        let guard = crate::telemetry::managed_instance::MANAGED_INSTANCE_METADATA
+            .read()
+            .await;
         assert!(
             guard.is_none(),
             "Standard Lambda initStart must not populate the LMI metadata global"
@@ -1509,7 +1474,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     #[serial]
-    async fn test_init_start_on_standard_lambda_routes_instance_id_to_log_stream_not_managed_instance() {
+    async fn test_init_start_on_standard_lambda_routes_instance_id_to_log_stream_not_managed_instance(
+    ) {
         // Live-traffic regression: once subscribed on the 2025-01-29 schema, a
         // Standard Lambda `platform.initStart` record CAN carry an `instanceId`
         // field too (observed value: the CloudWatch log-stream name, not an
@@ -1521,8 +1487,9 @@ mod tests {
         clear_telemetry_state();
         clear_managed_instance_metadata().await;
         {
-            let mut guard =
-                crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM.write().await;
+            let mut guard = crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM
+                .write()
+                .await;
             *guard = None;
         }
 
@@ -1551,8 +1518,9 @@ mod tests {
             .expect("send");
         assert_eq!(resp.status(), 200);
 
-        let guard =
-            crate::telemetry::managed_instance::MANAGED_INSTANCE_METADATA.read().await;
+        let guard = crate::telemetry::managed_instance::MANAGED_INSTANCE_METADATA
+            .read()
+            .await;
         assert!(
             guard.is_none(),
             "Standard Lambda must not populate the LMI managed-instance global"
@@ -1565,8 +1533,9 @@ mod tests {
             "Standard Lambda must capture instanceId as the best-effort log stream"
         );
 
-        let mut guard =
-            crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM.write().await;
+        let mut guard = crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM
+            .write()
+            .await;
         *guard = None;
         drop(guard);
         clear_telemetry_state();
@@ -1580,8 +1549,9 @@ mod tests {
         clear_telemetry_state();
         clear_managed_instance_metadata().await;
         {
-            let mut guard =
-                crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM.write().await;
+            let mut guard = crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM
+                .write()
+                .await;
             *guard = None;
         }
 
@@ -1627,8 +1597,9 @@ mod tests {
         // its own `.filter(|s| !s.is_empty())` that needs the same coverage.
         clear_telemetry_state();
         {
-            let mut guard =
-                crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM.write().await;
+            let mut guard = crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM
+                .write()
+                .await;
             *guard = None;
         }
 
@@ -1708,8 +1679,9 @@ mod tests {
         let id = TELEMETRY_CURRENT_REQUEST_ID.lock().expect("lock").clone();
         assert_eq!(id, Some("after-init-req".to_string()));
 
-        let guard =
-            crate::telemetry::managed_instance::MANAGED_INSTANCE_METADATA.read().await;
+        let guard = crate::telemetry::managed_instance::MANAGED_INSTANCE_METADATA
+            .read()
+            .await;
         assert_eq!(
             guard.as_ref().map(|m| m.instance_id.as_str()),
             Some("batch-test-id")
@@ -1797,7 +1769,11 @@ mod tests {
             .send()
             .await
             .expect("send");
-        assert_eq!(resp.status(), 200, "LMI platform.report must return 200 even without APM_APP");
+        assert_eq!(
+            resp.status(),
+            200,
+            "LMI platform.report must return 200 even without APM_APP"
+        );
 
         clear_telemetry_state();
     }
@@ -1867,7 +1843,11 @@ mod tests {
             .send()
             .await
             .expect("send");
-        assert_eq!(resp.status(), 200, "Normal Lambda APM platform.report must return 200");
+        assert_eq!(
+            resp.status(),
+            200,
+            "Normal Lambda APM platform.report must return 200"
+        );
 
         clear_telemetry_state();
     }
@@ -1879,11 +1859,11 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial]
     async fn test_lmi_platform_report_drains_agent_buffer_when_app_present() {
+        use crate::config::{deployment::DeploymentContext, ExtensionConfig};
+        use crate::request::{ensure_lmi_request_slot, get_agent_buffer};
         use reqwest::Client as ReqwestClient;
         use std::sync::Arc;
         use std::time::Duration;
-        use crate::config::{ExtensionConfig, deployment::DeploymentContext};
-        use crate::request::{ensure_lmi_request_slot, get_agent_buffer};
 
         clear_telemetry_state();
         crate::request::clear_request_state_for_test();
@@ -1916,7 +1896,9 @@ mod tests {
             guard.push(b"sentinel-payload-2".to_vec());
         }
         assert_eq!(
-            get_agent_buffer(request_id).map(|b| b.lock().unwrap().len()).unwrap_or(0),
+            get_agent_buffer(request_id)
+                .map(|b| b.lock().unwrap().len())
+                .unwrap_or(0),
             2,
             "pre-condition: 2 payloads in buffer before report"
         );
@@ -1928,12 +1910,20 @@ mod tests {
         cfg.deployment = DeploymentContext::Lmi;
         let config = Arc::new(cfg);
         let nr_client = Arc::new(crate::newrelic::client::NewRelicClient::new(&config));
-        let context = Arc::new(std::sync::Mutex::new(crate::context::InvocationContext::default()));
+        let context = Arc::new(std::sync::Mutex::new(
+            crate::context::InvocationContext::default(),
+        ));
         let log_processor = Arc::new(crate::logs::processor::LogProcessor::new(
-            nr_client.clone(), config.clone(), context.clone(), None,
+            nr_client.clone(),
+            config.clone(),
+            context.clone(),
+            None,
         ));
         let platform_processor = Arc::new(crate::platform::processor::PlatformProcessor::new(
-            nr_client, config, context, log_processor.clone(),
+            nr_client,
+            config,
+            context,
+            log_processor.clone(),
         ));
         let addr = setup_telemetry_listener(log_processor, platform_processor, true, true)
             .await
@@ -1954,13 +1944,20 @@ mod tests {
             .send()
             .await
             .expect("send");
-        assert_eq!(resp.status(), 200, "LMI platform.report with APM_APP must return 200");
+        assert_eq!(
+            resp.status(),
+            200,
+            "LMI platform.report with APM_APP must return 200"
+        );
 
         // ── 4. Buffer must now be drained (taken) ──
         let remaining = get_agent_buffer(request_id)
             .map(|b| b.lock().unwrap().len())
             .unwrap_or(0);
-        assert_eq!(remaining, 0, "drain_lmi_request_on_report must empty the buffer slot");
+        assert_eq!(
+            remaining, 0,
+            "drain_lmi_request_on_report must empty the buffer slot"
+        );
 
         // ── 5. Clean up APM_APP ──
         {

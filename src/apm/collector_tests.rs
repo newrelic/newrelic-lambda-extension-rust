@@ -70,13 +70,25 @@ fn known_telemetry_types_complete() {
 }
 
 fn restart_log_level(status_code: u16) -> &'static str {
-    if status_code == 409 { "INFO" } else { "WARN" }
+    if status_code == 409 {
+        "INFO"
+    } else {
+        "WARN"
+    }
 }
 
 #[test]
 fn log_level_409_is_info_401_is_warn() {
-    assert_eq!(restart_log_level(409), "INFO", "409 (routine session refresh) must log at INFO");
-    assert_eq!(restart_log_level(401), "WARN", "401 (auth failure) must log at WARN");
+    assert_eq!(
+        restart_log_level(409),
+        "INFO",
+        "409 (routine session refresh) must log at INFO"
+    );
+    assert_eq!(
+        restart_log_level(401),
+        "WARN",
+        "401 (auth failure) must log at WARN"
+    );
 }
 
 #[test]
@@ -94,33 +106,54 @@ fn disconnect_is_not_restart_exception() {
             .unwrap_or(false)
     };
 
-    assert!(is_restart(&restart), "RestartException (409/401) must be detected");
-    assert!(!is_restart(&disconnect), "Disconnect (410) must NOT be treated as restart");
+    assert!(
+        is_restart(&restart),
+        "RestartException (409/401) must be detected"
+    );
+    assert!(
+        !is_restart(&disconnect),
+        "Disconnect (410) must NOT be treated as restart"
+    );
 }
 
 #[test]
 fn collector_error_display_messages() {
-    assert_eq!(CollectorError::Disconnect.to_string(), "Collector disconnected (410)");
-    assert_eq!(CollectorError::RestartException.to_string(), "Collector restart exception (401/409)");
+    assert_eq!(
+        CollectorError::Disconnect.to_string(),
+        "Collector disconnected (410)"
+    );
+    assert_eq!(
+        CollectorError::RestartException.to_string(),
+        "Collector restart exception (401/409)"
+    );
 }
 
 #[test]
 fn metric_api_error_display_messages() {
-    let retr = MetricApiError::Retryable { status: 503, retry_after: None };
+    let retr = MetricApiError::Retryable {
+        status: 503,
+        retry_after: None,
+    };
     assert_eq!(retr.to_string(), "Metric API transient error (status 503)");
 
     let perm = MetricApiError::Permanent { status: 400 };
     assert_eq!(perm.to_string(), "Metric API permanent error (status 400)");
 
     let net = MetricApiError::Network(anyhow::anyhow!("connection reset"));
-    assert_eq!(net.to_string(), "Metric API network error: connection reset");
+    assert_eq!(
+        net.to_string(),
+        "Metric API network error: connection reset"
+    );
 }
 
 #[test]
 fn parse_retry_after_parses_valid_seconds_header() {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(reqwest::header::RETRY_AFTER, "30".parse().unwrap());
-    assert_eq!(parse_retry_after(&headers), Some(std::time::Duration::from_secs(30)));
+    assert_eq!(
+        parse_retry_after(&headers),
+        Some(std::time::Duration::from_secs(30))
+    );
 }
 
 #[test]
@@ -128,7 +161,10 @@ fn parse_retry_after_ignores_http_date_form() {
     // New Relic only ever emits delta-seconds; the HTTP-date form must be
     // ignored (parsed as u64 fails) rather than panicking or guessing.
     let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(reqwest::header::RETRY_AFTER, "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap());
+    headers.insert(
+        reqwest::header::RETRY_AFTER,
+        "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap(),
+    );
     assert_eq!(parse_retry_after(&headers), None);
 }
 
@@ -168,7 +204,16 @@ async fn send_apm_telemetry_connection_refused_returns_error() {
     let _ = take_reconnect_needed();
     let client = crate::newrelic::tls_fallback::test_client();
     let data = vec![serde_json::json!(null), serde_json::json!({})];
-    let result = send_apm_telemetry(&client, "key", "127.0.0.1:1", "run-1", CMD_METRICS, &data, "req-1").await;
+    let result = send_apm_telemetry(
+        &client,
+        "key",
+        "127.0.0.1:1",
+        "run-1",
+        CMD_METRICS,
+        &data,
+        "req-1",
+    )
+    .await;
     assert!(result.is_err());
     assert!(!take_reconnect_needed());
 }
@@ -194,13 +239,23 @@ async fn send_platform_metrics_success_202() {
     let client = crate::newrelic::tls_fallback::test_client();
     let metrics = vec![serde_json::json!({"name": "apm.lambda.duration", "value": 1.0})];
     let buf = crate::log_hygiene_local_tests::Buf::default();
-    let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_max_level(tracing::Level::TRACE).with_ansi(false).finish();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .finish();
     let _guard = tracing::subscriber::set_default(sub);
     let result = send_platform_metrics(&client, "test-key", &server.uri(), &metrics).await;
     assert!(result.is_ok());
     let logged = String::from_utf8_lossy(&buf.0.lock().unwrap()).to_string();
-    assert!(logged.contains("Metric API host 127.0.0.1:"), "expected the host-only debug line: {logged}");
-    assert!(!logged.contains("/metric/v1") && !logged.contains("http://"), "URL leaked: {logged}");
+    assert!(
+        logged.contains("Metric API host 127.0.0.1:"),
+        "expected the host-only debug line: {logged}"
+    );
+    assert!(
+        !logged.contains("/metric/v1") && !logged.contains("http://"),
+        "URL leaked: {logged}"
+    );
 }
 
 #[tokio::test]
@@ -227,7 +282,9 @@ async fn send_platform_metrics_503_is_retryable() {
 
     let client = crate::newrelic::tls_fallback::test_client();
     let metrics = vec![serde_json::json!({"name": "m", "value": 1.0})];
-    let err = send_platform_metrics(&client, "test-key", &server.uri(), &metrics).await.unwrap_err();
+    let err = send_platform_metrics(&client, "test-key", &server.uri(), &metrics)
+        .await
+        .unwrap_err();
 
     assert!(!err.is_permanent());
     assert!(matches!(err, MetricApiError::Retryable { status: 503, .. }));
@@ -237,16 +294,15 @@ async fn send_platform_metrics_503_is_retryable() {
 async fn send_platform_metrics_429_is_retryable_with_retry_after() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(429)
-                .insert_header("Retry-After", "60"),
-        )
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "60"))
         .mount(&server)
         .await;
 
     let client = crate::newrelic::tls_fallback::test_client();
     let metrics = vec![serde_json::json!({"name": "m", "value": 1.0})];
-    let err = send_platform_metrics(&client, "test-key", &server.uri(), &metrics).await.unwrap_err();
+    let err = send_platform_metrics(&client, "test-key", &server.uri(), &metrics)
+        .await
+        .unwrap_err();
 
     assert!(!err.is_permanent());
     assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(60)));
@@ -262,7 +318,9 @@ async fn send_platform_metrics_400_is_permanent() {
 
     let client = crate::newrelic::tls_fallback::test_client();
     let metrics = vec![serde_json::json!({"name": "m", "value": 1.0})];
-    let err = send_platform_metrics(&client, "test-key", &server.uri(), &metrics).await.unwrap_err();
+    let err = send_platform_metrics(&client, "test-key", &server.uri(), &metrics)
+        .await
+        .unwrap_err();
 
     assert!(err.is_permanent());
     assert!(matches!(err, MetricApiError::Permanent { status: 400 }));
@@ -278,7 +336,9 @@ async fn send_platform_metrics_403_is_permanent() {
 
     let client = crate::newrelic::tls_fallback::test_client();
     let metrics = vec![serde_json::json!({"name": "m", "value": 1.0})];
-    let err = send_platform_metrics(&client, "test-key", &server.uri(), &metrics).await.unwrap_err();
+    let err = send_platform_metrics(&client, "test-key", &server.uri(), &metrics)
+        .await
+        .unwrap_err();
 
     assert!(err.is_permanent());
 }

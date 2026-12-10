@@ -22,8 +22,14 @@ pub fn generate_error_event(
     function_arn: &str,
     is_expected: bool,
 ) -> Vec<Value> {
-    generate_error_event_internal(error_class, error_message, request_id, function_arn, is_expected)
-        .unwrap_or_else(Vec::new)
+    generate_error_event_internal(
+        error_class,
+        error_message,
+        request_id,
+        function_arn,
+        is_expected,
+    )
+    .unwrap_or_else(Vec::new)
 }
 
 /// Internal function to generate error event structure

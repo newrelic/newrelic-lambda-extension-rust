@@ -70,8 +70,11 @@ fn lmi_stripped_report_backfills_memory_size_from_env() {
     let metrics = parse_lambda_report_log(log, LMI).expect("stripped LMI report must parse");
     std::env::remove_var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE");
 
-    assert_eq!(metrics.memory_size, Some(512),
-        "memory_size must be back-filled from AWS_LAMBDA_FUNCTION_MEMORY_SIZE");
+    assert_eq!(
+        metrics.memory_size,
+        Some(512),
+        "memory_size must be back-filled from AWS_LAMBDA_FUNCTION_MEMORY_SIZE"
+    );
 }
 
 /// When `memory_size` IS present in the log (e.g. a test REPORT line that
@@ -84,8 +87,11 @@ fn lmi_report_with_memory_size_field_wins_over_env() {
     let metrics = parse_lambda_report_log(log, LMI).expect("full LMI report must parse");
     std::env::remove_var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE");
 
-    assert_eq!(metrics.memory_size, Some(256),
-        "log value (256) must win over env var (999)");
+    assert_eq!(
+        metrics.memory_size,
+        Some(256),
+        "log value (256) must win over env var (999)"
+    );
 }
 
 /// `billed_duration` must remain `None` on a stripped LMI report.
@@ -95,8 +101,10 @@ fn lmi_stripped_report_leaves_billed_duration_none() {
     let log = "REPORT RequestId: req-3\tDuration: 33.0 ms";
     let metrics = parse_lambda_report_log(log, LMI).expect("stripped LMI report must parse");
 
-    assert_eq!(metrics.billed_duration, None,
-        "billed_duration must be None on LMI — vCPU-hour billing, not per-invocation");
+    assert_eq!(
+        metrics.billed_duration, None,
+        "billed_duration must be None on LMI — vCPU-hour billing, not per-invocation"
+    );
 }
 
 /// The APM metric output for a stripped LMI report back-filled with env memory
@@ -112,8 +120,12 @@ fn lmi_stripped_report_with_env_memory_emits_memory_size_metric() {
     let apm = convert_to_apm_metrics(&metrics, "guid", "fn", "arn");
     let names: Vec<&str> = apm.iter().filter_map(|m| m["name"].as_str()).collect();
 
-    assert!(names.contains(&"apm.lambda.transaction.memory_size"),
-        "memory_size metric must appear when back-filled from env var; got: {names:?}");
-    assert!(!names.iter().any(|n| n.contains("billed_duration")),
-        "billed_duration metric must NOT appear on LMI; got: {names:?}");
+    assert!(
+        names.contains(&"apm.lambda.transaction.memory_size"),
+        "memory_size metric must appear when back-filled from env var; got: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.contains("billed_duration")),
+        "billed_duration metric must NOT appear on LMI; got: {names:?}"
+    );
 }

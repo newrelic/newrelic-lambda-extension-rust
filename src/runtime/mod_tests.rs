@@ -190,5 +190,8 @@ async fn fetch_next_event_timeout_branch_is_retried_then_fails() {
     })
     .await;
 
-    assert!(result.is_err(), "must fail after exhausting retries on timeout");
+    assert!(
+        result.is_err(),
+        "must fail after exhausting retries on timeout"
+    );
 }

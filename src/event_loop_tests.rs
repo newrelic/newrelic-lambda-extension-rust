@@ -76,7 +76,10 @@ fn shutdown_drop_log_carries_ids_and_counts_as_attributes() {
         log.attributes["aws"]["lambda_request_id"],
         serde_json::json!("last-req")
     );
-    assert_eq!(log.attributes["faas.execution"], serde_json::json!("last-req"));
+    assert_eq!(
+        log.attributes["faas.execution"],
+        serde_json::json!("last-req")
+    );
     assert!(
         !log.message.contains("request_ids"),
         "ids belong in attributes, not the message"
@@ -357,7 +360,10 @@ async fn test_send_error_unknown_swallows_network_error() {
 async fn test_send_error_ignored_class_no_network_call() {
     let app = make_test_apm_app();
     let mut config = crate::config::ExtensionConfig::default();
-    config.extension.ignore_errors.insert("lambdatimeout".to_string());
+    config
+        .extension
+        .ignore_errors
+        .insert("lambdatimeout".to_string());
     let t0 = std::time::Instant::now();
     send_error_for_shutdown_reason(
         &app,
@@ -384,10 +390,16 @@ async fn test_send_error_ignored_class_no_network_call() {
 #[tokio::test]
 #[serial]
 async fn test_send_error_expected_class_still_attempts_send() {
-    crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER.lock().unwrap().clear();
+    crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER
+        .lock()
+        .unwrap()
+        .clear();
     let app = make_test_apm_app();
     let mut config = crate::config::ExtensionConfig::default();
-    config.extension.expected_errors.insert("lambdatimeout".to_string());
+    config
+        .extension
+        .expected_errors
+        .insert("lambdatimeout".to_string());
     send_error_for_shutdown_reason(
         &app,
         crate::runtime::ShutdownReason::Timeout,
@@ -401,7 +413,10 @@ async fn test_send_error_expected_class_still_attempts_send() {
         1,
         "expected-but-not-ignored class must still attempt the send (and get buffered on failure)"
     );
-    crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER.lock().unwrap().clear();
+    crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER
+        .lock()
+        .unwrap()
+        .clear();
 }
 
 // NR-616580: README states ignore_errors takes precedence over expected_errors
@@ -411,11 +426,20 @@ async fn test_send_error_expected_class_still_attempts_send() {
 #[tokio::test]
 #[serial]
 async fn test_send_error_ignore_takes_precedence_over_expected_for_same_class() {
-    crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER.lock().unwrap().clear();
+    crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER
+        .lock()
+        .unwrap()
+        .clear();
     let app = make_test_apm_app();
     let mut config = crate::config::ExtensionConfig::default();
-    config.extension.ignore_errors.insert("lambdatimeout".to_string());
-    config.extension.expected_errors.insert("lambdatimeout".to_string());
+    config
+        .extension
+        .ignore_errors
+        .insert("lambdatimeout".to_string());
+    config
+        .extension
+        .expected_errors
+        .insert("lambdatimeout".to_string());
     let t0 = std::time::Instant::now();
     send_error_for_shutdown_reason(
         &app,
@@ -525,11 +549,16 @@ async fn flow1_merged_send_failure_buffers_payload_for_retry() {
     let state = create_request_processing_state(request_id, "arn:test", &factory);
     // Invalid UTF-8 — parse_agent_payload fails immediately (std::str::from_utf8),
     // deterministically exercising the Err path without depending on a real send.
-    state.agent_buffer.lock().unwrap().push(vec![0xFF, 0xFE, 0xFD]);
+    state
+        .agent_buffer
+        .lock()
+        .unwrap()
+        .push(vec![0xFF, 0xFE, 0xFD]);
     REQUEST_PROCESSORS.insert(request_id.to_string(), state);
 
     let log_processor = make_noop_log_processor_serverless(config.clone());
-    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(Some(make_test_apm_app()))); // has_run_id=true
+    let apm_app: crate::apm::SharedApmApp =
+        Arc::new(tokio::sync::RwLock::new(Some(make_test_apm_app()))); // has_run_id=true
 
     process_apm_request(
         request_id.to_string(),
@@ -620,7 +649,10 @@ fn test_bounded_wait_budget_ms_uses_configured_timeout_when_smaller() {
 fn test_bounded_wait_budget_ms_uses_deadline_budget_when_smaller() {
     // deadline budget = 600 - 500 = 100ms, configured timeout (2000ms) is larger.
     let budget = bounded_wait_budget_ms(deadline_ms_from_now(600), 2000);
-    assert!(budget <= 100, "expected deadline-bounded budget <= 100ms, got {budget}");
+    assert!(
+        budget <= 100,
+        "expected deadline-bounded budget <= 100ms, got {budget}"
+    );
 }
 
 #[test]
@@ -640,7 +672,10 @@ fn test_bounded_wait_budget_ms_u64_max_configured_falls_back_to_deadline_budget(
     // Mirrors wait_for_apm_handshake_within_budget's usage: no separate configured
     // timeout of its own, bounded purely by the deadline.
     let budget = bounded_wait_budget_ms(deadline_ms_from_now(600), u64::MAX);
-    assert!(budget <= 100, "expected deadline-bounded budget <= 100ms, got {budget}");
+    assert!(
+        budget <= 100,
+        "expected deadline-bounded budget <= 100ms, got {budget}"
+    );
 }
 
 // ── should_defer_via_pipeline_flush precedence (serverless-mode mirror of the ──
@@ -683,10 +718,7 @@ fn make_serverless_processor_factory(
     Arc::new(request::ProcessorFactory::new(client, config, apm_app))
 }
 
-fn register_request_for_serverless(
-    request_id: &str,
-    config: Arc<config::ExtensionConfig>,
-) {
+fn register_request_for_serverless(request_id: &str, config: Arc<config::ExtensionConfig>) {
     let factory = make_serverless_processor_factory(config);
     let state = create_request_processing_state(
         request_id,
@@ -725,12 +757,17 @@ async fn process_request_concurrently_no_payload_no_report_is_a_no_op_sync_flush
     .await;
 
     assert!(get_pending_report(request_id).is_none());
-    assert!(crate::agent::batch::AGENT_BATCH_BUFFER.get(request_id).is_none());
+    assert!(crate::agent::batch::AGENT_BATCH_BUFFER
+        .get(request_id)
+        .is_none());
 
     REQUEST_DATA.remove(request_id);
 }
 
-fn buffer_payload_for_previous_request(previous_id: &str, config: Arc<config::ExtensionConfig>) -> Arc<Mutex<Vec<Vec<u8>>>> {
+fn buffer_payload_for_previous_request(
+    previous_id: &str,
+    config: Arc<config::ExtensionConfig>,
+) -> Arc<Mutex<Vec<Vec<u8>>>> {
     register_request_for_serverless(previous_id, config);
     REQUEST_PROCESSORS.remove(previous_id);
     let buffer = request::get_agent_buffer(previous_id).expect("registered request has a buffer");
@@ -738,7 +775,11 @@ fn buffer_payload_for_previous_request(previous_id: &str, config: Arc<config::Ex
     buffer
 }
 
-async fn process_serverless_request(request_id: &str, config: Arc<config::ExtensionConfig>, deadline_ms: i64) {
+async fn process_serverless_request(
+    request_id: &str,
+    config: Arc<config::ExtensionConfig>,
+    deadline_ms: i64,
+) {
     process_request_concurrently(
         request_id.to_string(),
         "arn:aws:lambda:us-east-1:123:function:test".to_string(),
@@ -769,7 +810,10 @@ async fn process_request_concurrently_sends_previous_payloads_when_telemetry_api
 
     run_serverless_request("prc-degraded-current", config).await;
 
-    assert!(previous.lock().expect("lock buffer").is_empty(), "the previous invocation's payload must have been taken for sending");
+    assert!(
+        previous.lock().expect("lock buffer").is_empty(),
+        "the previous invocation's payload must have been taken for sending"
+    );
     REQUEST_DATA.remove("prc-degraded-previous");
     REQUEST_DATA.remove("prc-degraded-current");
 }
@@ -777,11 +821,13 @@ async fn process_request_concurrently_sends_previous_payloads_when_telemetry_api
 // The current request's own payload is handled first; the sweep only picks up what is left.
 #[tokio::test]
 #[serial]
-async fn process_request_concurrently_also_sends_the_current_requests_unpaired_payload_when_degraded() {
+async fn process_request_concurrently_also_sends_the_current_requests_unpaired_payload_when_degraded(
+) {
     let config = make_config_for_serverless(false);
     let _degraded = request::TelemetryUnavailableGuard::new();
     register_request_for_serverless("prc-degraded-own", config.clone());
-    let own = request::get_agent_buffer("prc-degraded-own").expect("registered request has a buffer");
+    let own =
+        request::get_agent_buffer("prc-degraded-own").expect("registered request has a buffer");
     own.lock().expect("lock buffer").push(vec![4, 5, 6]);
 
     process_serverless_request("prc-degraded-own", config, deadline_ms_from_now(5_000)).await;
@@ -797,7 +843,11 @@ fn config_pointing_at(server: &wiremock::MockServer) -> Arc<config::ExtensionCon
     Arc::new(cfg)
 }
 
-async fn process_with_real_client(request_id: &str, config: Arc<config::ExtensionConfig>, deadline_ms: i64) {
+async fn process_with_real_client(
+    request_id: &str,
+    config: Arc<config::ExtensionConfig>,
+    deadline_ms: i64,
+) {
     process_request_concurrently(
         request_id.to_string(),
         "arn:aws:lambda:us-east-1:123:function:test".to_string(),
@@ -820,7 +870,10 @@ async fn process_request_concurrently_posts_the_previous_payload_when_degraded()
         .await;
     let config = config_pointing_at(&server);
     let previous = buffer_payload_for_previous_request("prc-posts-previous", config.clone());
-    previous.lock().expect("lock buffer").push(b"previous-payload-marker".to_vec());
+    previous
+        .lock()
+        .expect("lock buffer")
+        .push(b"previous-payload-marker".to_vec());
     let _degraded = request::TelemetryUnavailableGuard::new();
     register_request_for_serverless("prc-posts-current", config.clone());
 
@@ -829,7 +882,10 @@ async fn process_request_concurrently_posts_the_previous_payload_when_degraded()
     let requests = server.received_requests().await.expect("recorded requests");
     assert_eq!(requests.len(), 1, "one sweep, one POST");
     let body = String::from_utf8_lossy(&requests[0].body).into_owned();
-    assert!(body.contains("previous-payload-marker"), "the POST must carry the payload: {body}");
+    assert!(
+        body.contains("previous-payload-marker"),
+        "the POST must carry the payload: {body}"
+    );
     REQUEST_DATA.remove("prc-posts-previous");
     REQUEST_DATA.remove("prc-posts-current");
 }
@@ -851,7 +907,11 @@ async fn process_request_concurrently_stops_waiting_for_a_slow_endpoint_when_deg
     let start = std::time::Instant::now();
     process_with_real_client("prc-slow-current", config, deadline_ms_from_now(1_300)).await;
 
-    assert!(start.elapsed() < Duration::from_secs(3), "waited {:?} for a 5 s endpoint", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "waited {:?} for a 5 s endpoint",
+        start.elapsed()
+    );
     REQUEST_DATA.remove("prc-slow-previous");
     REQUEST_DATA.remove("prc-slow-current");
 }
@@ -859,7 +919,8 @@ async fn process_request_concurrently_stops_waiting_for_a_slow_endpoint_when_deg
 // No time left before the deadline: sending now would be frozen mid-POST, so leave payloads buffered.
 #[tokio::test]
 #[serial]
-async fn process_request_concurrently_leaves_previous_payloads_buffered_when_no_deadline_budget_is_left() {
+async fn process_request_concurrently_leaves_previous_payloads_buffered_when_no_deadline_budget_is_left(
+) {
     let config = make_config_for_serverless(false);
     let previous = buffer_payload_for_previous_request("prc-nobudget-previous", config.clone());
     let _degraded = request::TelemetryUnavailableGuard::new();
@@ -874,14 +935,19 @@ async fn process_request_concurrently_leaves_previous_payloads_buffered_when_no_
 
 #[tokio::test]
 #[serial]
-async fn process_request_concurrently_keeps_previous_payloads_for_pairing_when_telemetry_api_available() {
+async fn process_request_concurrently_keeps_previous_payloads_for_pairing_when_telemetry_api_available(
+) {
     let config = make_config_for_serverless(false);
     let previous = buffer_payload_for_previous_request("prc-normal-previous", config.clone());
     request::set_telemetry_api_unavailable(false);
 
     run_serverless_request("prc-normal-current", config).await;
 
-    assert_eq!(previous.lock().expect("lock buffer").len(), 1, "with a report to come, the payload waits to be paired");
+    assert_eq!(
+        previous.lock().expect("lock buffer").len(),
+        1,
+        "with a report to come, the payload waits to be paired"
+    );
     REQUEST_DATA.remove("prc-normal-previous");
     REQUEST_DATA.remove("prc-normal-current");
 }
@@ -918,7 +984,9 @@ async fn process_request_concurrently_restores_report_when_no_payload_sync_flush
         "report must be restored, not lost, when there's no payload to send it with"
     );
     assert!(
-        crate::agent::batch::AGENT_BATCH_BUFFER.get(request_id).is_none(),
+        crate::agent::batch::AGENT_BATCH_BUFFER
+            .get(request_id)
+            .is_none(),
         "nothing should have been batched since there was never a payload"
     );
 
@@ -965,7 +1033,8 @@ async fn process_request_concurrently_restores_report_when_no_payload_sync_flush
 // platform.report handling are independent features under this flag.
 #[tokio::test]
 #[serial]
-async fn process_request_concurrently_sends_payload_immediately_and_decouples_report_when_sync_flush_on() {
+async fn process_request_concurrently_sends_payload_immediately_and_decouples_report_when_sync_flush_on(
+) {
     let request_id = "prc-payload-sends-immediately-with-report-test";
     let config = make_config_for_serverless(true);
     register_request_for_serverless(request_id, config.clone());
@@ -990,7 +1059,9 @@ async fn process_request_concurrently_sends_payload_immediately_and_decouples_re
     .await;
 
     assert!(
-        crate::agent::batch::AGENT_BATCH_BUFFER.get(request_id).is_none(),
+        crate::agent::batch::AGENT_BATCH_BUFFER
+            .get(request_id)
+            .is_none(),
         "the payload must be sent immediately, not batched"
     );
     assert_eq!(
@@ -1007,7 +1078,8 @@ async fn process_request_concurrently_sends_payload_immediately_and_decouples_re
 // the orphaned-buffer case in practice. The payload must still send immediately.
 #[tokio::test]
 #[serial]
-async fn process_request_concurrently_sends_payload_immediately_without_report_when_sync_flush_on() {
+async fn process_request_concurrently_sends_payload_immediately_without_report_when_sync_flush_on()
+{
     let request_id = "prc-payload-sends-immediately-no-report-test";
     let config = make_config_for_serverless(true);
     register_request_for_serverless(request_id, config.clone());
@@ -1031,7 +1103,9 @@ async fn process_request_concurrently_sends_payload_immediately_without_report_w
     .await;
 
     assert!(
-        crate::agent::batch::AGENT_BATCH_BUFFER.get(request_id).is_none(),
+        crate::agent::batch::AGENT_BATCH_BUFFER
+            .get(request_id)
+            .is_none(),
         "the payload must be sent immediately, not batched"
     );
     assert!(get_pending_report(request_id).is_none());
@@ -1069,7 +1143,10 @@ async fn process_request_concurrently_batches_when_both_ready_sync_flush_off() {
     .await;
 
     let batched = crate::agent::batch::AGENT_BATCH_BUFFER.get(request_id);
-    assert!(batched.is_some(), "flag off: must still batch immediately-ready payload+report");
+    assert!(
+        batched.is_some(),
+        "flag off: must still batch immediately-ready payload+report"
+    );
     assert_eq!(
         batched.expect("checked is_some above").report_line,
         Some("REPORT both-ready-flag-off".to_string())
@@ -1108,14 +1185,23 @@ async fn process_request_concurrently_rebuffers_payload_when_no_report_sync_flus
     let elapsed = t0.elapsed().as_millis();
 
     assert!(
-        crate::agent::batch::AGENT_BATCH_BUFFER.get(request_id).is_none(),
+        crate::agent::batch::AGENT_BATCH_BUFFER
+            .get(request_id)
+            .is_none(),
         "nothing should be batched when the flag is off and there's no report yet"
     );
-    assert!(elapsed < 200, "flag off: must return near-instantly, no wait engaged (got {elapsed}ms)");
+    assert!(
+        elapsed < 200,
+        "flag off: must return near-instantly, no wait engaged (got {elapsed}ms)"
+    );
 
     // The payload must have been put back into the buffer for the next invocation.
     let remaining = get_agent_buffer(request_id).and_then(|b| b.lock().ok().map(|g| g.len()));
-    assert_eq!(remaining, Some(1), "payload must be re-buffered, not dropped, when the flag is off");
+    assert_eq!(
+        remaining,
+        Some(1),
+        "payload must be re-buffered, not dropped, when the flag is off"
+    );
 
     REQUEST_DATA.remove(request_id);
 }
@@ -1282,23 +1368,35 @@ fn cleanup_old_failed_payloads_is_a_no_op_when_all_fresh() {
 #[test]
 #[serial]
 fn update_global_invocation_context_sets_request_id_and_arn() {
-    update_global_invocation_context("req-ctx-1", "arn:aws:lambda:us-east-1:123:function:ctx-test");
+    update_global_invocation_context(
+        "req-ctx-1",
+        "arn:aws:lambda:us-east-1:123:function:ctx-test",
+    );
 
     let ctx = crate::CURRENT_INVOCATION_CONTEXT.read().unwrap();
     assert_eq!(ctx.request_id, "req-ctx-1");
-    assert_eq!(ctx.invoked_function_arn, "arn:aws:lambda:us-east-1:123:function:ctx-test");
+    assert_eq!(
+        ctx.invoked_function_arn,
+        "arn:aws:lambda:us-east-1:123:function:ctx-test"
+    );
     assert_eq!(ctx.trace_id, None);
 }
 
 #[test]
 #[serial]
 fn update_global_invocation_context_keeps_previous_arn_when_new_arn_is_empty() {
-    update_global_invocation_context("req-ctx-prev", "arn:aws:lambda:us-east-1:123:function:keep-me");
+    update_global_invocation_context(
+        "req-ctx-prev",
+        "arn:aws:lambda:us-east-1:123:function:keep-me",
+    );
     update_global_invocation_context("req-ctx-2", "");
 
     let ctx = crate::CURRENT_INVOCATION_CONTEXT.read().unwrap();
     // ARN must be retained from the previous call; only request_id/trace_id update.
-    assert_eq!(ctx.invoked_function_arn, "arn:aws:lambda:us-east-1:123:function:keep-me");
+    assert_eq!(
+        ctx.invoked_function_arn,
+        "arn:aws:lambda:us-east-1:123:function:keep-me"
+    );
     assert_eq!(ctx.request_id, "req-ctx-2");
 }
 
@@ -1371,7 +1469,9 @@ async fn execute_noop_event_loop_returns_on_immediate_shutdown() {
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -1406,7 +1506,9 @@ async fn run_infinite_event_loop_takes_noop_path_when_extension_disabled() {
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -1417,9 +1519,15 @@ async fn run_infinite_event_loop_takes_noop_path_when_extension_disabled() {
     let client = Arc::new(Client::new());
     let components = make_test_extension_components(config, client, false);
 
-    let count = with_runtime_api_el(&server, || async { run_infinite_event_loop(components).await }).await;
+    let count = with_runtime_api_el(&server, || async {
+        run_infinite_event_loop(components).await
+    })
+    .await;
 
-    assert_eq!(count, 0, "no-op dispatch must return 0 without counting events");
+    assert_eq!(
+        count, 0,
+        "no-op dispatch must return 0 without counting events"
+    );
 }
 
 #[tokio::test]
@@ -1428,7 +1536,9 @@ async fn run_infinite_event_loop_takes_noop_path_when_no_license_key() {
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -1439,9 +1549,15 @@ async fn run_infinite_event_loop_takes_noop_path_when_no_license_key() {
     let client = Arc::new(Client::new());
     let components = make_test_extension_components(config, client, false);
 
-    let count = with_runtime_api_el(&server, || async { run_infinite_event_loop(components).await }).await;
+    let count = with_runtime_api_el(&server, || async {
+        run_infinite_event_loop(components).await
+    })
+    .await;
 
-    assert_eq!(count, 0, "no-op dispatch must return 0 without counting events");
+    assert_eq!(
+        count, 0,
+        "no-op dispatch must return 0 without counting events"
+    );
 }
 
 #[tokio::test]
@@ -1464,7 +1580,9 @@ async fn execute_standard_mode_event_loop_processes_invoke_then_shutdown() {
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -1494,7 +1612,9 @@ async fn execute_main_telemetry_processing_loop_routes_normal_serverless_to_stan
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -1510,7 +1630,10 @@ async fn execute_main_telemetry_processing_loop_routes_normal_serverless_to_stan
     })
     .await;
 
-    assert_eq!(count, 1, "single immediate SHUTDOWN must count as one event via the standard-mode loop");
+    assert_eq!(
+        count, 1,
+        "single immediate SHUTDOWN must count as one event via the standard-mode loop"
+    );
 }
 
 // ── drain_late_paired_payloads_serverless ──────────────────────────────────────────
@@ -1531,9 +1654,14 @@ async fn drain_late_paired_payloads_batches_previous_request_with_report_and_pay
     let log_processor = make_noop_log_processor_serverless(config.clone());
     let paired = drain_late_paired_payloads_serverless(current_id, &config, &log_processor).await;
 
-    assert_eq!(paired, 1, "the one buffered payload must be counted as paired");
+    assert_eq!(
+        paired, 1,
+        "the one buffered payload must be counted as paired"
+    );
     assert!(
-        crate::agent::batch::AGENT_BATCH_BUFFER.get(prev_id).is_some(),
+        crate::agent::batch::AGENT_BATCH_BUFFER
+            .get(prev_id)
+            .is_some(),
         "paired payload must be batched for send under the previous request's id"
     );
     assert!(
@@ -1559,7 +1687,10 @@ async fn drain_late_paired_payloads_skips_request_with_report_but_no_payload() {
     let log_processor = make_noop_log_processor_serverless(config.clone());
     let paired = drain_late_paired_payloads_serverless(current_id, &config, &log_processor).await;
 
-    assert_eq!(paired, 0, "a report with no buffered payload is not a candidate");
+    assert_eq!(
+        paired, 0,
+        "a report with no buffered payload is not a candidate"
+    );
 
     REQUEST_DATA.remove(prev_id);
 }
@@ -1579,7 +1710,10 @@ async fn drain_late_paired_payloads_ignores_the_current_request_itself() {
     let log_processor = make_noop_log_processor_serverless(config.clone());
     let paired = drain_late_paired_payloads_serverless(current_id, &config, &log_processor).await;
 
-    assert_eq!(paired, 0, "the current request must never be paired against itself");
+    assert_eq!(
+        paired, 0,
+        "the current request must never be paired against itself"
+    );
 
     REQUEST_DATA.remove(current_id);
 }
@@ -1589,7 +1723,8 @@ async fn drain_late_paired_payloads_ignores_the_current_request_itself() {
 async fn drain_late_paired_payloads_returns_zero_when_no_candidates_exist() {
     let config = make_config_for_serverless(false);
     let log_processor = make_noop_log_processor_serverless(config.clone());
-    let paired = drain_late_paired_payloads_serverless("no-such-current-req", &config, &log_processor).await;
+    let paired =
+        drain_late_paired_payloads_serverless("no-such-current-req", &config, &log_processor).await;
     assert_eq!(paired, 0);
 }
 
@@ -1612,7 +1747,8 @@ fn format_elapsed_for_log_renders_none_as_unknown() {
 #[serial]
 async fn wait_for_runtime_done_returns_false_immediately_when_request_has_no_notify() {
     let start = std::time::Instant::now();
-    let signaled = wait_for_runtime_done("wfrd-unregistered-request", deadline_ms_from_now(5_000)).await;
+    let signaled =
+        wait_for_runtime_done("wfrd-unregistered-request", deadline_ms_from_now(5_000)).await;
     assert!(
         !signaled,
         "an unregistered request has no notify handle, so this must return false"
@@ -1650,7 +1786,8 @@ async fn wait_for_runtime_done_returns_true_when_pre_fired() {
     let config = make_config_for_serverless(false);
     register_request_for_serverless(request_id, config.clone());
 
-    let notify = request::get_runtime_done_notify(request_id).expect("notify must exist after registration");
+    let notify =
+        request::get_runtime_done_notify(request_id).expect("notify must exist after registration");
     notify.notify_one(); // pre-fire: notified() below resolves immediately
 
     let start = std::time::Instant::now();
@@ -1679,7 +1816,10 @@ async fn wait_for_runtime_done_returns_false_when_deadline_expires_before_signal
     let start = std::time::Instant::now();
     let signaled = wait_for_runtime_done(request_id, deadline_ms_from_now(600)).await;
     let elapsed = start.elapsed();
-    assert!(!signaled, "an unfired notify must fall through as false, not true");
+    assert!(
+        !signaled,
+        "an unfired notify must fall through as false, not true"
+    );
     assert!(
         elapsed >= Duration::from_millis(50) && elapsed < Duration::from_millis(1_000),
         "must wait roughly until the deadline budget minus the safety margin, then return (elapsed: {:?})",
@@ -1704,7 +1844,10 @@ async fn wait_for_runtime_done_returns_immediately_when_margin_exceeds_remaining
     // Only 100ms left before the deadline — entirely consumed by the 500ms margin.
     let signaled = wait_for_runtime_done(request_id, deadline_ms_from_now(100)).await;
     let elapsed = start.elapsed();
-    assert!(!signaled, "an unfired notify must fall through as false, not true");
+    assert!(
+        !signaled,
+        "an unfired notify must fall through as false, not true"
+    );
     assert!(
         elapsed < Duration::from_millis(50),
         "must return near-instantly once the safety margin saturates the remaining budget to 0 (elapsed: {:?})",
@@ -1725,13 +1868,8 @@ async fn wait_for_runtime_done_with_grace_returns_immediately_when_function_logs
     let log_processor = make_noop_log_processor_serverless(config.clone());
 
     let start = std::time::Instant::now();
-    wait_for_runtime_done_with_grace(
-        "wfrd-grace-no-such-request",
-        true,
-        &config,
-        &log_processor,
-    )
-    .await;
+    wait_for_runtime_done_with_grace("wfrd-grace-no-such-request", true, &config, &log_processor)
+        .await;
     assert!(
         start.elapsed() < Duration::from_millis(200),
         "must short-circuit before touching the log processor at all"
@@ -1747,16 +1885,13 @@ async fn wait_for_runtime_done_with_grace_skips_grace_when_signalled_and_already
     let config = Arc::new(cfg);
 
     let log_processor = make_noop_log_processor_serverless(config.clone());
-    assert!(log_processor.is_drained(), "a fresh noop log processor starts drained");
+    assert!(
+        log_processor.is_drained(),
+        "a fresh noop log processor starts drained"
+    );
 
     let start = std::time::Instant::now();
-    wait_for_runtime_done_with_grace(
-        request_id,
-        true,
-        &config,
-        &log_processor,
-    )
-    .await;
+    wait_for_runtime_done_with_grace(request_id, true, &config, &log_processor).await;
     assert!(
         start.elapsed() < Duration::from_millis(200),
         "already-drained batch must skip the grace-period wait entirely"
@@ -1773,13 +1908,7 @@ async fn wait_for_runtime_done_with_grace_is_a_no_op_when_signaled_is_false() {
     let log_processor = make_noop_log_processor_serverless(config.clone());
 
     let start = std::time::Instant::now();
-    wait_for_runtime_done_with_grace(
-        request_id,
-        false,
-        &config,
-        &log_processor,
-    )
-    .await;
+    wait_for_runtime_done_with_grace(request_id, false, &config, &log_processor).await;
     assert!(
         start.elapsed() < Duration::from_millis(200),
         "signaled=false (deadline already expired upstream) must not wait again"
@@ -1801,7 +1930,9 @@ fn batch_all_payloads_adds_each_payload_with_shared_report() {
         "arn:aws:lambda:us-east-1:123:function:test",
     );
 
-    assert!(crate::agent::batch::AGENT_BATCH_BUFFER.get(request_id).is_some());
+    assert!(crate::agent::batch::AGENT_BATCH_BUFFER
+        .get(request_id)
+        .is_some());
     crate::agent::batch::AGENT_BATCH_BUFFER.remove(request_id);
 }
 
@@ -1811,9 +1942,16 @@ fn batch_all_payloads_is_a_no_op_for_empty_payload_list() {
     let request_id = "batch-all-req-empty";
     crate::agent::batch::AGENT_BATCH_BUFFER.remove(request_id);
 
-    batch_all_payloads(request_id, vec![], None, "arn:aws:lambda:us-east-1:123:function:test");
+    batch_all_payloads(
+        request_id,
+        vec![],
+        None,
+        "arn:aws:lambda:us-east-1:123:function:test",
+    );
 
-    assert!(crate::agent::batch::AGENT_BATCH_BUFFER.get(request_id).is_none());
+    assert!(crate::agent::batch::AGENT_BATCH_BUFFER
+        .get(request_id)
+        .is_none());
 }
 
 #[tokio::test]
@@ -1836,7 +1974,9 @@ async fn spawn_immediate_agent_payload_sends_succeeds_silently_with_no_license_k
     handle.await.expect("spawned task must not panic");
 
     assert!(
-        crate::agent::batch::AGENT_BATCH_BUFFER.get(&request_id).is_none(),
+        crate::agent::batch::AGENT_BATCH_BUFFER
+            .get(&request_id)
+            .is_none(),
         "noop send (no license key) must not buffer anything"
     );
 }
@@ -1866,7 +2006,9 @@ async fn spawn_immediate_agent_payload_sends_buffers_on_send_failure() {
     handle.await.expect("spawned task must not panic");
 
     assert!(
-        crate::agent::batch::AGENT_BATCH_BUFFER.get(&request_id).is_some(),
+        crate::agent::batch::AGENT_BATCH_BUFFER
+            .get(&request_id)
+            .is_some(),
         "a failed send must fall back to the batch buffer"
     );
     crate::agent::batch::AGENT_BATCH_BUFFER.remove(&request_id);
@@ -1878,8 +2020,14 @@ async fn maybe_spawn_batch_send_spawns_when_synchronous_flush_enabled() {
     let config = make_config_for_serverless(true);
     let newrelic_client = Arc::new(crate::newrelic::client::NewRelicClient::new_noop());
     let handle = maybe_spawn_batch_send(newrelic_client, config);
-    assert!(handle.is_some(), "synchronous_flush=true must always trigger a send");
-    handle.unwrap().await.expect("spawned batch send must not panic");
+    assert!(
+        handle.is_some(),
+        "synchronous_flush=true must always trigger a send"
+    );
+    handle
+        .unwrap()
+        .await
+        .expect("spawned batch send must not panic");
 }
 
 // ── tag_lambda_function_once ────────────────────────────────────────────────────────
@@ -1909,7 +2057,11 @@ fn buffer_failed_agent_payload_appends_to_failed_buffer() {
     if let Ok(mut b) = FAILED_AGENT_PAYLOADS.lock() {
         b.clear();
     }
-    buffer_failed_agent_payload(&[1, 2, 3], "buf-fail-req", "arn:aws:lambda:us-east-1:123:function:test");
+    buffer_failed_agent_payload(
+        &[1, 2, 3],
+        "buf-fail-req",
+        "arn:aws:lambda:us-east-1:123:function:test",
+    );
     let len = FAILED_AGENT_PAYLOADS.lock().map(|b| b.len()).unwrap_or(0);
     assert_eq!(len, 1);
     if let Ok(mut b) = FAILED_AGENT_PAYLOADS.lock() {
@@ -1944,7 +2096,10 @@ async fn process_and_send_agent_payload_buffers_when_apm_not_connected() {
         .lock()
         .map(|b| b.iter().any(|p| p.request_id == "pasap-req-1"))
         .unwrap_or(false);
-    assert!(buffered, "payload must be buffered when APM isn't connected");
+    assert!(
+        buffered,
+        "payload must be buffered when APM isn't connected"
+    );
 
     if let Ok(mut b) = FAILED_AGENT_PAYLOADS.lock() {
         b.clear();
@@ -1962,7 +2117,13 @@ async fn process_pending_agent_payloads_is_a_no_op_when_nothing_buffered() {
 
     // No other REQUEST_DATA entries exist for this made-up current id — must return
     // immediately without panicking or touching FAILED_AGENT_PAYLOADS.
-    process_pending_agent_payloads(&config, &log_processor, &apm_app, "ppap-current-nonexistent").await;
+    process_pending_agent_payloads(
+        &config,
+        &log_processor,
+        &apm_app,
+        "ppap-current-nonexistent",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1988,7 +2149,10 @@ async fn process_pending_agent_payloads_buffers_late_payload_when_apm_not_connec
         .lock()
         .map(|b| b.iter().any(|p| p.request_id == prev_id))
         .unwrap_or(false);
-    assert!(buffered, "late payload must be buffered for retry when APM isn't connected");
+    assert!(
+        buffered,
+        "late payload must be buffered for retry when APM isn't connected"
+    );
 
     if let Ok(mut b) = FAILED_AGENT_PAYLOADS.lock() {
         b.clear();
@@ -2007,9 +2171,13 @@ async fn process_pending_agent_payloads_keeps_empty_previous_entry_when_degraded
     let log_processor = make_noop_log_processor_serverless(config.clone());
     let apm_app = empty_apm_app();
 
-    process_pending_agent_payloads(&config, &log_processor, &apm_app, "ppap-degraded-current").await;
+    process_pending_agent_payloads(&config, &log_processor, &apm_app, "ppap-degraded-current")
+        .await;
 
-    assert!(REQUEST_DATA.contains_key(prev_id), "an empty previous entry must be kept while degraded");
+    assert!(
+        REQUEST_DATA.contains_key(prev_id),
+        "an empty previous entry must be kept while degraded"
+    );
     REQUEST_DATA.remove(prev_id);
 }
 
@@ -2035,15 +2203,26 @@ async fn process_pending_agent_payloads_removes_empty_previous_entry_on_lmi_even
 // Only an EMPTY entry is kept while degraded; one whose payload was just handled is removed as usual.
 #[tokio::test]
 #[serial]
-async fn process_pending_agent_payloads_removes_previous_entry_that_had_payloads_even_when_degraded() {
+async fn process_pending_agent_payloads_removes_previous_entry_that_had_payloads_even_when_degraded(
+) {
     let prev_id = "ppap-degraded-prev-with-payload";
     let config = make_config_for_serverless(false);
     register_request_for_serverless(prev_id, config.clone());
-    request::get_agent_buffer(prev_id).expect("registered request has a buffer").lock().expect("lock buffer").push(vec![7, 7, 7]);
+    request::get_agent_buffer(prev_id)
+        .expect("registered request has a buffer")
+        .lock()
+        .expect("lock buffer")
+        .push(vec![7, 7, 7]);
     let _degraded = request::TelemetryUnavailableGuard::new();
     let log_processor = make_noop_log_processor_serverless(config.clone());
 
-    process_pending_agent_payloads(&config, &log_processor, &empty_apm_app(), "ppap-degraded-current").await;
+    process_pending_agent_payloads(
+        &config,
+        &log_processor,
+        &empty_apm_app(),
+        "ppap-degraded-current",
+    )
+    .await;
 
     assert!(!REQUEST_DATA.contains_key(prev_id));
     if let Ok(mut failed) = FAILED_AGENT_PAYLOADS.lock() {
@@ -2053,7 +2232,8 @@ async fn process_pending_agent_payloads_removes_previous_entry_that_had_payloads
 
 #[tokio::test]
 #[serial]
-async fn process_pending_agent_payloads_removes_empty_previous_entry_when_telemetry_api_available() {
+async fn process_pending_agent_payloads_removes_empty_previous_entry_when_telemetry_api_available()
+{
     let prev_id = "ppap-normal-prev-empty";
     let config = make_config_for_serverless(false);
     register_request_for_serverless(prev_id, config.clone());
@@ -2074,7 +2254,8 @@ async fn process_apm_request_returns_without_waiting_for_runtime_done_when_degra
     let state = create_request_processing_state(request_id, "arn:test", &factory);
     REQUEST_PROCESSORS.insert(request_id.to_string(), state);
     let _degraded = request::TelemetryUnavailableGuard::new();
-    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(Some(make_test_apm_app())));
+    let apm_app: crate::apm::SharedApmApp =
+        Arc::new(tokio::sync::RwLock::new(Some(make_test_apm_app())));
 
     let start = std::time::Instant::now();
     process_apm_request(
@@ -2087,7 +2268,10 @@ async fn process_apm_request_returns_without_waiting_for_runtime_done_when_degra
     )
     .await;
 
-    assert!(start.elapsed() < Duration::from_millis(1_000), "waiting for runtimeDone would take ~4.5s");
+    assert!(
+        start.elapsed() < Duration::from_millis(1_000),
+        "waiting for runtimeDone would take ~4.5s"
+    );
     REQUEST_DATA.remove(request_id);
 }
 
@@ -2132,7 +2316,10 @@ async fn retry_failed_agent_payloads_keeps_buffered_when_apm_not_connected() {
         .lock()
         .map(|b| b.iter().any(|p| p.request_id == "retry-req-1"))
         .unwrap_or(false);
-    assert!(retained, "payload must stay buffered when APM still isn't connected");
+    assert!(
+        retained,
+        "payload must stay buffered when APM still isn't connected"
+    );
     if let Ok(mut b) = FAILED_AGENT_PAYLOADS.lock() {
         b.clear();
     }
@@ -2210,11 +2397,16 @@ async fn process_apm_request_flow1_sends_immediately_when_run_id_and_payload_pre
     let config = make_config_for_serverless(false);
     let factory = make_serverless_processor_factory(config.clone());
     let state = create_request_processing_state(request_id, "arn:test", &factory);
-    state.agent_buffer.lock().unwrap().push(vec![0xAB, 0xCD, 0xEF]); // got_payload=true
+    state
+        .agent_buffer
+        .lock()
+        .unwrap()
+        .push(vec![0xAB, 0xCD, 0xEF]); // got_payload=true
     REQUEST_PROCESSORS.insert(request_id.to_string(), state);
 
     let log_processor = make_noop_log_processor_serverless(config.clone());
-    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(Some(make_test_apm_app()))); // has_run_id=true
+    let apm_app: crate::apm::SharedApmApp =
+        Arc::new(tokio::sync::RwLock::new(Some(make_test_apm_app()))); // has_run_id=true
 
     process_apm_request(
         request_id.to_string(),
@@ -2251,7 +2443,8 @@ async fn process_apm_request_catches_payload_that_arrives_after_runtime_done_wai
     }
 
     let log_processor = make_noop_log_processor_serverless(config.clone());
-    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(Some(make_test_apm_app()))); // has_run_id=true from the start
+    let apm_app: crate::apm::SharedApmApp =
+        Arc::new(tokio::sync::RwLock::new(Some(make_test_apm_app()))); // has_run_id=true from the start
 
     // Run process_apm_request and the late arrival concurrently via join! (not
     // tokio::spawn — spawning a task that owns a real ApmApp hung this test
@@ -2297,7 +2490,10 @@ async fn process_apm_request_catches_payload_that_arrives_after_runtime_done_wai
     let agent_buffer_now_empty = get_agent_buffer(request_id)
         .map(|b| b.lock().unwrap().is_empty())
         .unwrap_or(true);
-    assert!(agent_buffer_now_empty, "the payload must have been taken out of agent_buffer by Flow 1");
+    assert!(
+        agent_buffer_now_empty,
+        "the payload must have been taken out of agent_buffer by Flow 1"
+    );
 
     REQUEST_DATA.remove(request_id);
     if let Ok(mut b) = FAILED_AGENT_PAYLOADS.lock() {
@@ -2332,7 +2528,9 @@ async fn execute_apm_mode_event_loop_processes_invoke_then_shutdown() {
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -2348,7 +2546,10 @@ async fn execute_apm_mode_event_loop_processes_invoke_then_shutdown() {
     })
     .await;
 
-    assert_eq!(event_count, 2, "must count both the INVOKE and the terminating SHUTDOWN event");
+    assert_eq!(
+        event_count, 2,
+        "must count both the INVOKE and the terminating SHUTDOWN event"
+    );
 
     REQUEST_DATA.remove("req-apm-loop-1");
 }
@@ -2359,7 +2560,9 @@ async fn execute_apm_mode_event_loop_returns_on_immediate_shutdown() {
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("timeout")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("timeout")),
+        )
         .mount(&server)
         .await;
 
@@ -2386,7 +2589,9 @@ async fn execute_main_telemetry_processing_loop_routes_normal_apm_to_apm_loop() 
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -2405,7 +2610,10 @@ async fn execute_main_telemetry_processing_loop_routes_normal_apm_to_apm_loop() 
     })
     .await;
 
-    assert_eq!(count, 1, "single SHUTDOWN must count as one event via the APM loop");
+    assert_eq!(
+        count, 1,
+        "single SHUTDOWN must count as one event via the APM loop"
+    );
 }
 
 // ── execute_noop_event_loop — non-fatal error continues ───────────────────────────────
@@ -2422,7 +2630,9 @@ async fn execute_noop_event_loop_continues_on_non_fatal_error() {
         .await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -2470,7 +2680,9 @@ async fn execute_apm_mode_event_loop_continues_on_non_fatal_error() {
         .await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -2485,7 +2697,10 @@ async fn execute_apm_mode_event_loop_continues_on_non_fatal_error() {
         execute_apm_mode_event_loop(&mut components).await
     })
     .await;
-    assert_eq!(event_count, 1, "must count the SHUTDOWN after recovering from transient error");
+    assert_eq!(
+        event_count, 1,
+        "must count the SHUTDOWN after recovering from transient error"
+    );
 }
 
 // ── execute_standard_mode_event_loop — 403 and non-fatal error paths ─────────────────
@@ -2525,7 +2740,9 @@ async fn execute_standard_mode_event_loop_continues_on_non_fatal_error() {
         .await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -2540,7 +2757,10 @@ async fn execute_standard_mode_event_loop_continues_on_non_fatal_error() {
         execute_standard_mode_event_loop(&mut components).await
     })
     .await;
-    assert_eq!(event_count, 1, "must count the SHUTDOWN after recovering from transient error");
+    assert_eq!(
+        event_count, 1,
+        "must count the SHUTDOWN after recovering from transient error"
+    );
 }
 
 // ── maybe_spawn_batch_send — threshold path ───────────────────────────────────────────
@@ -2557,13 +2777,22 @@ async fn maybe_spawn_batch_send_spawns_when_threshold_reached_without_synchronou
             "arn:aws:lambda:us-east-1:123:function:test".to_string(),
         );
     }
-    assert!(crate::agent::batch::should_send_batch_by_threshold(), "precondition: threshold must be met");
+    assert!(
+        crate::agent::batch::should_send_batch_by_threshold(),
+        "precondition: threshold must be met"
+    );
 
     let config = make_config_for_serverless(false); // synchronous_flush OFF
     let newrelic_client = Arc::new(crate::newrelic::client::NewRelicClient::new_noop());
     let handle = maybe_spawn_batch_send(newrelic_client, config);
-    assert!(handle.is_some(), "threshold met: must spawn even when synchronous_flush is off");
-    handle.unwrap().await.expect("batch send task must not panic");
+    assert!(
+        handle.is_some(),
+        "threshold met: must spawn even when synchronous_flush is off"
+    );
+    handle
+        .unwrap()
+        .await
+        .expect("batch send task must not panic");
 
     crate::agent::batch::AGENT_BATCH_BUFFER.clear();
 }
@@ -2572,12 +2801,18 @@ async fn maybe_spawn_batch_send_spawns_when_threshold_reached_without_synchronou
 #[serial]
 async fn maybe_spawn_batch_send_returns_none_below_threshold_with_flag_off() {
     crate::agent::batch::AGENT_BATCH_BUFFER.clear();
-    assert!(!crate::agent::batch::should_send_batch_by_threshold(), "precondition: threshold must not be met");
+    assert!(
+        !crate::agent::batch::should_send_batch_by_threshold(),
+        "precondition: threshold must not be met"
+    );
 
     let config = make_config_for_serverless(false);
     let newrelic_client = Arc::new(crate::newrelic::client::NewRelicClient::new_noop());
     let handle = maybe_spawn_batch_send(newrelic_client, config);
-    assert!(handle.is_none(), "below threshold + flag off: must not spawn");
+    assert!(
+        handle.is_none(),
+        "below threshold + flag off: must not spawn"
+    );
 }
 
 // ── build_shutdown_drop_log — >100 request_ids truncation ─────────────────────────────
@@ -2599,8 +2834,14 @@ fn build_shutdown_drop_log_truncates_ids_beyond_100() {
         ids_attr.contains("(+1 more)"),
         "must note truncated overflow, got: {ids_attr}"
     );
-    let listed = ids_attr.split(',').filter(|s| !s.ends_with("more)")).count();
-    assert_eq!(listed, 100, "must list exactly 100 ids before the overflow note");
+    let listed = ids_attr
+        .split(',')
+        .filter(|s| !s.ends_with("more)"))
+        .count();
+    assert_eq!(
+        listed, 100,
+        "must list exactly 100 ids before the overflow note"
+    );
 }
 
 // ── extract_and_coordinate_trace_id ──────────────────────────────────────────────────
@@ -2614,7 +2855,10 @@ async fn extract_and_coordinate_trace_id_is_noop_when_disabled() {
 
     let t0 = std::time::Instant::now();
     extract_and_coordinate_trace_id(b"any bytes", "req-ectid-1", &config, &log_processor).await;
-    assert!(t0.elapsed() < Duration::from_millis(50), "disabled path must return immediately");
+    assert!(
+        t0.elapsed() < Duration::from_millis(50),
+        "disabled path must return immediately"
+    );
 }
 
 #[tokio::test]
@@ -2656,16 +2900,13 @@ async fn wait_for_runtime_done_waits_grace_when_signalled_and_batch_not_drained(
         "INFO",
         "pending log".to_string(),
     ));
-    assert!(!log_processor.is_drained(), "precondition: batch must not be drained");
+    assert!(
+        !log_processor.is_drained(),
+        "precondition: batch must not be drained"
+    );
 
     let start = std::time::Instant::now();
-    wait_for_runtime_done_with_grace(
-        request_id,
-        true,
-        &config,
-        &log_processor,
-    )
-    .await;
+    wait_for_runtime_done_with_grace(request_id, true, &config, &log_processor).await;
     let elapsed = start.elapsed();
 
     // Grace period (150ms) must have been entered; function returns after grace expires.
@@ -2695,16 +2936,13 @@ async fn wait_for_runtime_done_with_grace_skips_grace_when_grace_ms_is_zero() {
         "INFO",
         "pending log for grace-zero test".to_string(),
     ));
-    assert!(!log_processor.is_drained(), "precondition: batch must be undrained");
+    assert!(
+        !log_processor.is_drained(),
+        "precondition: batch must be undrained"
+    );
 
     let start = std::time::Instant::now();
-    wait_for_runtime_done_with_grace(
-        request_id,
-        true,
-        &config,
-        &log_processor,
-    )
-    .await;
+    wait_for_runtime_done_with_grace(request_id, true, &config, &log_processor).await;
     let elapsed = start.elapsed();
 
     // grace_ms=0 means the inner if-block is skipped → returns immediately after receiving signal
@@ -2739,7 +2977,9 @@ async fn run_infinite_event_loop_routes_to_standard_mode_when_enabled_with_licen
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -2755,7 +2995,10 @@ async fn run_infinite_event_loop_routes_to_standard_mode_when_enabled_with_licen
     })
     .await;
 
-    assert_eq!(count, 2, "enabled+key path must count both INVOKE and SHUTDOWN");
+    assert_eq!(
+        count, 2,
+        "enabled+key path must count both INVOKE and SHUTDOWN"
+    );
     REQUEST_DATA.remove("req-riel-enabled-1");
 }
 
@@ -2796,7 +3039,9 @@ async fn execute_standard_mode_warm_start_covers_second_invoke_path() {
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -2839,7 +3084,9 @@ async fn execute_standard_mode_shutdown_timeout_synthesizes_error() {
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("timeout")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("timeout")),
+        )
         .mount(&server)
         .await;
 
@@ -2879,7 +3126,9 @@ async fn execute_standard_mode_shutdown_failure_synthesizes_error() {
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("failure")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("failure")),
+        )
         .mount(&server)
         .await;
 
@@ -2919,7 +3168,9 @@ async fn execute_standard_mode_shutdown_unknown_reason_synthesizes_generic_error
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("catastrophic")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("catastrophic")),
+        )
         .mount(&server)
         .await;
 
@@ -2961,7 +3212,9 @@ async fn execute_standard_mode_pipeline_flush_defers_processing_handle() {
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -2979,7 +3232,10 @@ async fn execute_standard_mode_pipeline_flush_defers_processing_handle() {
     })
     .await;
 
-    assert_eq!(event_count, 2, "pipeline_flush path: INVOKE + SHUTDOWN = 2 events");
+    assert_eq!(
+        event_count, 2,
+        "pipeline_flush path: INVOKE + SHUTDOWN = 2 events"
+    );
     REQUEST_DATA.remove("req-std-pf-1");
 }
 
@@ -3006,7 +3262,9 @@ async fn execute_standard_mode_cleanup_counter_fires_after_10_invocations() {
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -3023,7 +3281,10 @@ async fn execute_standard_mode_cleanup_counter_fires_after_10_invocations() {
     .await;
 
     // 10 INVOKEs + 1 SHUTDOWN = 11 events; cleanup fires (spawned as background task) on 10th invoke
-    assert_eq!(event_count, 11, "10 INVOKEs + SHUTDOWN = 11 events; cleanup_counter >= 10 fires on 10th");
+    assert_eq!(
+        event_count, 11,
+        "10 INVOKEs + SHUTDOWN = 11 events; cleanup_counter >= 10 fires on 10th"
+    );
     REQUEST_DATA.remove("req-std-cleanup");
 }
 
@@ -3064,7 +3325,9 @@ async fn execute_apm_mode_warm_start_covers_second_invoke_path() {
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -3107,7 +3370,9 @@ async fn execute_apm_mode_pipeline_flush_defers_combined_task() {
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -3124,7 +3389,10 @@ async fn execute_apm_mode_pipeline_flush_defers_combined_task() {
     })
     .await;
 
-    assert_eq!(event_count, 2, "APM pipeline_flush: INVOKE + SHUTDOWN = 2 events");
+    assert_eq!(
+        event_count, 2,
+        "APM pipeline_flush: INVOKE + SHUTDOWN = 2 events"
+    );
     REQUEST_DATA.remove("req-apm-pf-1");
 }
 
@@ -3150,7 +3418,9 @@ async fn execute_apm_mode_blocking_handshake_waits_within_budget_then_continues(
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -3169,7 +3439,10 @@ async fn execute_apm_mode_blocking_handshake_waits_within_budget_then_continues(
     })
     .await;
 
-    assert_eq!(event_count, 2, "APM blocking_handshake: INVOKE + SHUTDOWN = 2 events");
+    assert_eq!(
+        event_count, 2,
+        "APM blocking_handshake: INVOKE + SHUTDOWN = 2 events"
+    );
     REQUEST_DATA.remove("req-apm-bh-1");
 }
 
@@ -3195,7 +3468,9 @@ async fn execute_apm_mode_cleanup_counter_fires_after_10_invocations() {
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -3211,7 +3486,10 @@ async fn execute_apm_mode_cleanup_counter_fires_after_10_invocations() {
     })
     .await;
 
-    assert_eq!(event_count, 11, "10 APM INVOKEs + SHUTDOWN = 11 events; cleanup fires on 10th");
+    assert_eq!(
+        event_count, 11,
+        "10 APM INVOKEs + SHUTDOWN = 11 events; cleanup fires on 10th"
+    );
     REQUEST_DATA.remove("req-apm-cleanup");
 }
 
@@ -3237,7 +3515,9 @@ async fn execute_apm_mode_shutdown_timeout_with_last_request_context_set() {
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("timeout")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("timeout")),
+        )
         .mount(&server)
         .await;
 
@@ -3277,7 +3557,9 @@ async fn execute_apm_mode_shutdown_failure_with_last_request_context_set() {
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("failure")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("failure")),
+        )
         .mount(&server)
         .await;
 
@@ -3317,7 +3599,9 @@ async fn execute_apm_mode_shutdown_unknown_reason_with_last_request_context_set(
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("weird_reason")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("weird_reason")),
+        )
         .mount(&server)
         .await;
 
@@ -3464,8 +3748,7 @@ async fn execute_apm_mode_shutdown_drains_buffered_request_data_and_emits_drop_d
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
         .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .set_body_json(shutdown_event_body("spindown")),
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
         )
         .mount(&server)
         .await;
@@ -3503,7 +3786,11 @@ async fn process_apm_request_flow2_rebuffers_payload_when_no_run_id() {
     let factory = make_serverless_processor_factory(config.clone());
     let state = create_request_processing_state(req_id, "arn:test", &factory);
     // Pre-load one payload: got_payload=true.  apm_app=None → has_run_id=false → Flow-2.
-    state.agent_buffer.lock().unwrap().push(vec![0xAB, 0xCD, 0xEF]);
+    state
+        .agent_buffer
+        .lock()
+        .unwrap()
+        .push(vec![0xAB, 0xCD, 0xEF]);
     REQUEST_PROCESSORS.insert(req_id.to_string(), state);
 
     let log_processor = make_noop_log_processor_serverless(config.clone());
@@ -3523,7 +3810,10 @@ async fn process_apm_request_flow2_rebuffers_payload_when_no_run_id() {
     let buf_len = get_agent_buffer(req_id)
         .map(|b| b.lock().unwrap().len())
         .unwrap_or(0);
-    assert_eq!(buf_len, 1, "Flow-2: payload must be rebuffered when APM run_id is unavailable");
+    assert_eq!(
+        buf_len, 1,
+        "Flow-2: payload must be rebuffered when APM run_id is unavailable"
+    );
 
     REQUEST_DATA.remove(req_id);
 }
@@ -3542,12 +3832,16 @@ async fn wait_for_runtime_done_uses_fallback_when_deadline_is_past() {
     register_request_for_serverless(request_id, config.clone());
 
     // Pre-fire the notify so notified() resolves instantly even via the fallback path.
-    let notify = request::get_runtime_done_notify(request_id).expect("notify must exist after registration");
+    let notify =
+        request::get_runtime_done_notify(request_id).expect("notify must exist after registration");
     notify.notify_one();
 
     let start = std::time::Instant::now();
     let signaled = wait_for_runtime_done(request_id, deadline_ms_from_now(-1_000)).await; // already expired → stale-deadline fallback branch
-    assert!(signaled, "pre-fired notify must still be observed on the expired-deadline fallback path");
+    assert!(
+        signaled,
+        "pre-fired notify must still be observed on the expired-deadline fallback path"
+    );
     assert!(
         start.elapsed() < Duration::from_millis(500),
         "pre-fired notify must resolve fast even on the expired-deadline fallback path"
@@ -3568,18 +3862,22 @@ async fn execute_noop_event_loop_processes_invoke_before_shutdown() {
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(invoke_event_body(
-            "req-noop-invoke-1",
-            "arn:aws:lambda:us-east-1:123:function:noop",
-            deadline_ms_from_now(5_000),
-        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(invoke_event_body(
+                "req-noop-invoke-1",
+                "arn:aws:lambda:us-east-1:123:function:noop",
+                deadline_ms_from_now(5_000),
+            )),
+        )
         .up_to_n_times(1)
         .mount(&server)
         .await;
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -3602,18 +3900,22 @@ async fn execute_standard_mode_event_loop_tags_function_on_cold_start_with_versi
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(invoke_event_body(
-            "req-svl-vtags-1",
-            "arn:aws:lambda:us-east-1:123:function:vtags",
-            deadline_ms_from_now(5_000),
-        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(invoke_event_body(
+                "req-svl-vtags-1",
+                "arn:aws:lambda:us-east-1:123:function:vtags",
+                deadline_ms_from_now(5_000),
+            )),
+        )
         .up_to_n_times(1)
         .mount(&server)
         .await;
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -3644,23 +3946,27 @@ async fn execute_apm_mode_event_loop_tags_function_on_cold_start_with_version_ta
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(invoke_event_body(
-            "req-apm-vtags-1",
-            "arn:aws:lambda:us-east-1:123:function:apm-vtags",
-            // This mock never emits platform.runtimeDone, so
-            // process_apm_request's wait_for_runtime_done falls through on the
-            // deadline — 2s comfortably survives the wiremock round trip without
-            // the deadline going stale (which would trip the 5s fallback branch
-            // instead), while still being far faster than the real 5s fallback.
-            deadline_ms_from_now(2_000),
-        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(invoke_event_body(
+                "req-apm-vtags-1",
+                "arn:aws:lambda:us-east-1:123:function:apm-vtags",
+                // This mock never emits platform.runtimeDone, so
+                // process_apm_request's wait_for_runtime_done falls through on the
+                // deadline — 2s comfortably survives the wiremock round trip without
+                // the deadline going stale (which would trip the 5s fallback branch
+                // instead), while still being far faster than the real 5s fallback.
+                deadline_ms_from_now(2_000),
+            )),
+        )
         .up_to_n_times(1)
         .mount(&server)
         .await;
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -3697,7 +4003,8 @@ async fn process_apm_request_pending_report_warns_when_apm_app_not_ready() {
 
     request::set_pending_report(
         req_id,
-        "Duration: 50.00 ms Billed Duration: 100 ms Memory Size: 128 MB Max Memory Used: 64 MB".to_string(),
+        "Duration: 50.00 ms Billed Duration: 100 ms Memory Size: 128 MB Max Memory Used: 64 MB"
+            .to_string(),
     );
 
     let log_processor = make_noop_log_processor_serverless(config.clone());
@@ -3819,7 +4126,10 @@ fn buffer_failed_agent_payload_evicts_oldest_when_full() {
     let buf = FAILED_AGENT_PAYLOADS.lock().unwrap();
     assert_eq!(buf.len(), 500);
     assert_eq!(buf.last().unwrap().request_id, "req-evict");
-    assert!(buf.iter().all(|p| p.request_id != "req-fill-0"), "oldest must be evicted");
+    assert!(
+        buf.iter().all(|p| p.request_id != "req-fill-0"),
+        "oldest must be evicted"
+    );
     drop(buf);
     FAILED_AGENT_PAYLOADS.lock().unwrap().clear();
 }
@@ -3842,9 +4152,9 @@ fn bounded_wait_budget_ms_caps_result_to_configured_timeout() {
 
 #[test]
 fn should_defer_via_pipeline_flush_all_cases() {
-    assert!( super::should_defer_via_pipeline_flush(true,  false));
+    assert!(super::should_defer_via_pipeline_flush(true, false));
     assert!(!super::should_defer_via_pipeline_flush(false, false));
-    assert!(!super::should_defer_via_pipeline_flush(true,  true));
+    assert!(!super::should_defer_via_pipeline_flush(true, true));
     assert!(!super::should_defer_via_pipeline_flush(false, true));
 }
 
@@ -3928,14 +4238,18 @@ async fn send_batched_payloads_with_reports_only_clears_paired_entries_leaves_un
     // Paired entries must be cleared after a successful (noop) send
     for i in 0..3u8 {
         assert!(
-            crate::agent::batch::AGENT_BATCH_BUFFER.get(&format!("req-threshold-{i}")).is_none(),
+            crate::agent::batch::AGENT_BATCH_BUFFER
+                .get(&format!("req-threshold-{i}"))
+                .is_none(),
             "paired entry req-threshold-{i} must be removed after send"
         );
     }
 
     // Unpaired entry must remain in the buffer for the next cycle
     assert!(
-        crate::agent::batch::AGENT_BATCH_BUFFER.get("req-threshold-unpaired").is_some(),
+        crate::agent::batch::AGENT_BATCH_BUFFER
+            .get("req-threshold-unpaired")
+            .is_some(),
         "unpaired entry must NOT be removed by send_batched_payloads_with_reports_only"
     );
 
@@ -3957,18 +4271,22 @@ async fn execute_standard_mode_event_loop_awaits_oldest_handle_when_pipeline_flu
     for i in 0..9u32 {
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(invoke_event_body(
-                &format!("req-cap-{i}"),
-                "arn:aws:lambda:us-east-1:123:function:cap-test",
-                deadline_ms_from_now(5_000),
-            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(invoke_event_body(
+                    &format!("req-cap-{i}"),
+                    "arn:aws:lambda:us-east-1:123:function:cap-test",
+                    deadline_ms_from_now(5_000),
+                )),
+            )
             .up_to_n_times(1)
             .mount(&server)
             .await;
     }
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 
@@ -4005,7 +4323,9 @@ async fn execute_standard_mode_event_loop_handles_shutdown_flush_failure_gracefu
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(shutdown_event_body("spindown")),
+        )
         .mount(&server)
         .await;
 

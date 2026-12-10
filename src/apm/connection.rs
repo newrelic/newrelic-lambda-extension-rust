@@ -6,15 +6,15 @@
 //! Based on connect.go PreConnect() and Connect()
 
 use crate::newrelic::tls_fallback::DualTlsClient;
-use anyhow::{Result, anyhow};
-use serde::{Deserialize, Serialize};
-use std::io::Write;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
-use tracing::{debug, info};
+use anyhow::{anyhow, Result};
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+use tracing::{debug, info};
 
 use crate::config::deployment::DeploymentContext;
 
@@ -146,7 +146,9 @@ pub(crate) fn http_failure_reason(code: u16, body: &str) -> String {
 pub(crate) fn compress_inline(data: &[u8]) -> Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
     encoder.write_all(data)?;
-    encoder.finish().map_err(|e| anyhow!("Compression failed: {}", e))
+    encoder
+        .finish()
+        .map_err(|e| anyhow!("Compression failed: {}", e))
 }
 
 /// PreConnect request payload
@@ -203,10 +205,16 @@ pub struct AwsLambdaInfo {
     #[serde(rename = "aws.functionName")]
     pub function_name: String,
     /// LMI instance identifier from `platform.initStart`. Absent on Standard Lambda.
-    #[serde(rename = "aws.lambda.managedInstance.instanceId", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "aws.lambda.managedInstance.instanceId",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub managed_instance_id: Option<String>,
     /// LMI maximum memory (raw AWS uint64, bytes). Absent on Standard Lambda or when AWS omits it.
-    #[serde(rename = "aws.lambda.managedInstance.instanceMaxMemory", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "aws.lambda.managedInstance.instanceMaxMemory",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub managed_instance_max_memory: Option<u64>,
 }
 
@@ -258,7 +266,11 @@ pub async fn preconnect(
     let compressed_body = compress_inline(&body)?;
 
     // Log only the redacted endpoint (the URL query carries the license key).
-    debug!("PreConnect request to {} (timeout: {}s)", crate::newrelic::client::bare_host(base_host), timeout_secs);
+    debug!(
+        "PreConnect request to {} (timeout: {}s)",
+        crate::newrelic::client::bare_host(base_host),
+        timeout_secs
+    );
 
     let response = client
         .active()
@@ -284,7 +296,11 @@ pub async fn preconnect(
             } else {
                 "network error".to_string()
             };
-            debug!("PreConnect {} - cannot reach collector at {}", reason, crate::newrelic::client::bare_host(base_host));
+            debug!(
+                "PreConnect {} - cannot reach collector at {}",
+                reason,
+                crate::newrelic::client::bare_host(base_host)
+            );
             record_failure_reason(format!("PreConnect {reason}"));
             sanitized
         })?;
@@ -293,7 +309,10 @@ pub async fn preconnect(
     if !status.is_success() {
         let code = status.as_u16();
         let error_body = crate::newrelic::client::redact_secrets(
-            &response.text().await.unwrap_or_else(|_| "Unable to read response body".to_string()),
+            &response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unable to read response body".to_string()),
             &[license_key],
         );
         // Record the collector's actual error response (not a hardcoded phrase).
@@ -303,7 +322,11 @@ pub async fn preconnect(
             return Err(anyhow::Error::new(PermanentAuthError { status: code }));
         }
         debug!("PreConnect failed - HTTP {}: {}", code, error_body);
-        return Err(anyhow!("PreConnect failed with HTTP {} - {}", code, error_body));
+        return Err(anyhow!(
+            "PreConnect failed with HTTP {} - {}",
+            code,
+            error_body
+        ));
     }
 
     let preconnect_resp: PreconnectResponse = decode_json(response).await?;
@@ -368,7 +391,11 @@ pub async fn connect(
     let compressed_body = compress_inline(&body)?;
 
     // Log only the redacted endpoint (the URL query carries the license key).
-    debug!("Connect request to {} (timeout: {}s)", crate::newrelic::client::bare_host(collector_host), timeout_secs);
+    debug!(
+        "Connect request to {} (timeout: {}s)",
+        crate::newrelic::client::bare_host(collector_host),
+        timeout_secs
+    );
 
     let response = client
         .active()
@@ -393,7 +420,11 @@ pub async fn connect(
             } else {
                 "network error".to_string()
             };
-            debug!("Connect {} - cannot reach collector at {}", reason, crate::newrelic::client::bare_host(collector_host));
+            debug!(
+                "Connect {} - cannot reach collector at {}",
+                reason,
+                crate::newrelic::client::bare_host(collector_host)
+            );
             record_failure_reason(format!("Connect {reason}"));
             sanitized
         })?;
@@ -402,7 +433,10 @@ pub async fn connect(
     if !status.is_success() {
         let code = status.as_u16();
         let error_body = crate::newrelic::client::redact_secrets(
-            &response.text().await.unwrap_or_else(|_| "Unable to read response body".to_string()),
+            &response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unable to read response body".to_string()),
             &[license_key],
         );
         // Record the collector's actual error response (not a hardcoded phrase).
@@ -412,12 +446,19 @@ pub async fn connect(
             return Err(anyhow::Error::new(PermanentAuthError { status: code }));
         }
         debug!("Connect failed - HTTP {}: {}", code, error_body);
-        return Err(anyhow!("Connect failed with HTTP {} - {}", code, error_body));
+        return Err(anyhow!(
+            "Connect failed with HTTP {} - {}",
+            code,
+            error_body
+        ));
     }
 
     let connect_resp: ConnectResponse = decode_json(response).await?;
 
-    info!("Connect successful, Entity GUID: {:?}", connect_resp.return_value.entity_guid);
+    info!(
+        "Connect successful, Entity GUID: {:?}",
+        connect_resp.return_value.entity_guid
+    );
 
     Ok(connect_resp)
 }

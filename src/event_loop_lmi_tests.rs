@@ -39,7 +39,7 @@ fn build_lmi_flush_handles(
     apm_app: crate::apm::SharedApmApp,
     reconnect_in_flight: Arc<AtomicBool>,
 ) -> LmiFlushHandles {
-    use crate::config::{ExtensionConfig, deployment::DeploymentContext};
+    use crate::config::{deployment::DeploymentContext, ExtensionConfig};
     use crate::context::InvocationContext;
 
     let mut config = ExtensionConfig::default();
@@ -71,7 +71,10 @@ fn lmi_reconnect_guard_clears_flag_on_drop() {
     let flag = Arc::new(AtomicBool::new(true));
     {
         let _guard = LmiReconnectGuard(Arc::clone(&flag));
-        assert!(flag.load(Ordering::Acquire), "flag must still be true inside guard scope");
+        assert!(
+            flag.load(Ordering::Acquire),
+            "flag must still be true inside guard scope"
+        );
     }
     assert!(
         !flag.load(Ordering::Acquire),
@@ -90,12 +93,18 @@ fn lmi_reconnect_in_flight_prevents_double_spawn() {
 
     // Second claim must fail while flag is held.
     let second = flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire);
-    assert!(second.is_err(), "second compare_exchange must fail while in-flight");
+    assert!(
+        second.is_err(),
+        "second compare_exchange must fail while in-flight"
+    );
 
     // After guard drops the flag, a new claim must succeed.
     flag.store(false, Ordering::Release);
     let third = flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire);
-    assert!(third.is_ok(), "compare_exchange must succeed after flag cleared");
+    assert!(
+        third.is_ok(),
+        "compare_exchange must succeed after flag cleared"
+    );
 }
 
 /// When `apm_app` is `None` the payloads are restored to `FAILED_AGENT_PAYLOADS`
@@ -176,8 +185,14 @@ async fn retry_lmi_drops_payload_after_24h_ttl() {
     let apm_app: crate::apm::SharedApmApp = Arc::new(RwLock::new(Some(fake_app)));
     retry_lmi_failed_agent_payloads(&apm_app).await;
 
-    let len = crate::event_loop::FAILED_AGENT_PAYLOADS.lock().unwrap().len();
-    assert_eq!(len, 0, "payload older than 24h must be dropped (TTL exceeded)");
+    let len = crate::event_loop::FAILED_AGENT_PAYLOADS
+        .lock()
+        .unwrap()
+        .len();
+    assert_eq!(
+        len, 0,
+        "payload older than 24h must be dropped (TTL exceeded)"
+    );
     clear_failed_agent_payloads();
 }
 
@@ -203,7 +218,10 @@ async fn retry_lmi_drops_payload_after_max_retries() {
     let apm_app: crate::apm::SharedApmApp = Arc::new(RwLock::new(Some(fake_app)));
     retry_lmi_failed_agent_payloads(&apm_app).await;
 
-    let len = crate::event_loop::FAILED_AGENT_PAYLOADS.lock().unwrap().len();
+    let len = crate::event_loop::FAILED_AGENT_PAYLOADS
+        .lock()
+        .unwrap()
+        .len();
     assert_eq!(len, 0, "payload at max retry limit must be dropped");
     clear_failed_agent_payloads();
 }
@@ -289,9 +307,20 @@ async fn retry_lmi_merge_back_partial_success() {
         let retry_count = guard.first().map(|p| p.retry_count);
         (len, request_id, retry_count)
     };
-    assert_eq!(len, 1, "only the fresh failed payload must survive (expired dropped)");
-    assert_eq!(request_id.as_deref(), Some("req-fresh"), "surviving payload must be req-fresh");
-    assert_eq!(retry_count, Some(3), "retry_count must be incremented from 2 to 3");
+    assert_eq!(
+        len, 1,
+        "only the fresh failed payload must survive (expired dropped)"
+    );
+    assert_eq!(
+        request_id.as_deref(),
+        Some("req-fresh"),
+        "surviving payload must be req-fresh"
+    );
+    assert_eq!(
+        retry_count,
+        Some(3),
+        "retry_count must be incremented from 2 to 3"
+    );
     clear_failed_agent_payloads();
 }
 
@@ -465,12 +494,9 @@ async fn flush_lmi_final_drain_completes_when_no_app_and_empty_buffers() {
     let h = build_lmi_flush_handles(apm_app, reconnect_in_flight);
 
     // Must not panic; must complete promptly (no real network traffic)
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        flush_lmi_telemetry(&h, true),
-    )
-    .await
-    .expect("flush_lmi_telemetry(final_drain=true) must complete within 2s with empty buffers");
+    tokio::time::timeout(Duration::from_secs(2), flush_lmi_telemetry(&h, true))
+        .await
+        .expect("flush_lmi_telemetry(final_drain=true) must complete within 2s with empty buffers");
 
     clear_failed_agent_payloads();
 }
@@ -490,12 +516,11 @@ async fn flush_lmi_final_drain_completes_with_app_present() {
     let reconnect_in_flight = Arc::new(AtomicBool::new(true));
     let h = build_lmi_flush_handles(Arc::clone(&apm_app), reconnect_in_flight);
 
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        flush_lmi_telemetry(&h, true),
-    )
-    .await
-    .expect("flush_lmi_telemetry(final_drain=true) must complete within 2s even with an APM app");
+    tokio::time::timeout(Duration::from_secs(2), flush_lmi_telemetry(&h, true))
+        .await
+        .expect(
+            "flush_lmi_telemetry(final_drain=true) must complete within 2s even with an APM app",
+        );
 
     clear_failed_agent_payloads();
 }
@@ -505,7 +530,7 @@ async fn flush_lmi_final_drain_completes_with_app_present() {
 /// `from_components` must clone all shared Arcs and set `reconnect_in_flight = false`.
 #[test]
 fn from_components_initializes_correctly() {
-    use crate::config::{ExtensionConfig, deployment::DeploymentContext};
+    use crate::config::{deployment::DeploymentContext, ExtensionConfig};
     use crate::context::InvocationContext;
     use crate::request::ProcessorFactory;
 
@@ -513,8 +538,7 @@ fn from_components_initializes_correctly() {
     cfg.deployment = DeploymentContext::Lmi;
     let config = Arc::new(cfg);
 
-    let apm_app: crate::apm::SharedApmApp =
-        Arc::new(tokio::sync::RwLock::new(None));
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
     let nr_client = Arc::new(crate::newrelic::client::NewRelicClient::new_noop());
 
     let log_processor = Arc::new(crate::logs::processor::LogProcessor::new(
@@ -600,7 +624,10 @@ fn last_request_context_write_read_clear() {
         .lock()
         .unwrap()
         .clone();
-    assert_eq!(cleared, None, "LAST_REQUEST_CONTEXT must be None after clearing");
+    assert_eq!(
+        cleared, None,
+        "LAST_REQUEST_CONTEXT must be None after clearing"
+    );
 }
 
 // ── drain_on_shutdown_with_timeout — helpers ──────────────────────────────
@@ -616,7 +643,7 @@ fn clear_last_request_context() {
 fn build_test_extension_components(
     apm_app: crate::apm::SharedApmApp,
 ) -> crate::event_loop::ExtensionComponents {
-    use crate::config::{ExtensionConfig, deployment::DeploymentContext};
+    use crate::config::{deployment::DeploymentContext, ExtensionConfig};
     use crate::context::InvocationContext;
     use crate::request::ProcessorFactory;
 
@@ -697,10 +724,7 @@ async fn drain_on_shutdown_with_reason_no_context() {
 
     tokio::time::timeout(
         Duration::from_secs(2),
-        drain_on_shutdown_with_timeout(
-            &components,
-            Some(crate::runtime::ShutdownReason::Timeout),
-        ),
+        drain_on_shutdown_with_timeout(&components, Some(crate::runtime::ShutdownReason::Timeout)),
     )
     .await
     .expect("drain_on_shutdown_with_timeout(Timeout, no context) must complete within 2s");
@@ -729,10 +753,7 @@ async fn drain_on_shutdown_with_reason_context_but_no_app() {
 
     tokio::time::timeout(
         Duration::from_secs(2),
-        drain_on_shutdown_with_timeout(
-            &components,
-            Some(crate::runtime::ShutdownReason::Failure),
-        ),
+        drain_on_shutdown_with_timeout(&components, Some(crate::runtime::ShutdownReason::Failure)),
     )
     .await
     .expect("drain_on_shutdown_with_timeout(Failure, no app) must complete within 2s");
@@ -765,10 +786,7 @@ async fn drain_on_shutdown_with_reason_context_and_app_timeout_reason() {
     // Generous outer timeout — the fake client's 50ms network timeout is the bottleneck.
     tokio::time::timeout(
         Duration::from_secs(3),
-        drain_on_shutdown_with_timeout(
-            &components,
-            Some(crate::runtime::ShutdownReason::Timeout),
-        ),
+        drain_on_shutdown_with_timeout(&components, Some(crate::runtime::ShutdownReason::Timeout)),
     )
     .await
     .expect("drain_on_shutdown_with_timeout(Timeout, with app) must complete within 3s");
@@ -788,7 +806,10 @@ async fn drain_on_shutdown_with_reason_context_and_app_failure_reason() {
 
     {
         let mut g = crate::event_loop::LAST_REQUEST_CONTEXT.lock().unwrap();
-        *g = Some(("req-shutdown-failure".to_string(), "arn:test:fn".to_string()));
+        *g = Some((
+            "req-shutdown-failure".to_string(),
+            "arn:test:fn".to_string(),
+        ));
     }
 
     let fake_app = build_fake_apm_app();
@@ -797,10 +818,7 @@ async fn drain_on_shutdown_with_reason_context_and_app_failure_reason() {
 
     tokio::time::timeout(
         Duration::from_secs(3),
-        drain_on_shutdown_with_timeout(
-            &components,
-            Some(crate::runtime::ShutdownReason::Failure),
-        ),
+        drain_on_shutdown_with_timeout(&components, Some(crate::runtime::ShutdownReason::Failure)),
     )
     .await
     .expect("drain_on_shutdown_with_timeout(Failure, with app) must complete within 3s");
@@ -830,10 +848,7 @@ async fn drain_on_shutdown_spindown_skips_error_event() {
 
     tokio::time::timeout(
         Duration::from_secs(2),
-        drain_on_shutdown_with_timeout(
-            &components,
-            Some(crate::runtime::ShutdownReason::Spindown),
-        ),
+        drain_on_shutdown_with_timeout(&components, Some(crate::runtime::ShutdownReason::Spindown)),
     )
     .await
     .expect("drain_on_shutdown_with_timeout(Spindown) must complete within 2s without sending");
@@ -853,7 +868,10 @@ async fn drain_on_shutdown_with_reason_unknown() {
 
     {
         let mut g = crate::event_loop::LAST_REQUEST_CONTEXT.lock().unwrap();
-        *g = Some(("req-unknown-shutdown".to_string(), "arn:test:fn".to_string()));
+        *g = Some((
+            "req-unknown-shutdown".to_string(),
+            "arn:test:fn".to_string(),
+        ));
     }
 
     let fake_app = build_fake_apm_app();
@@ -862,10 +880,7 @@ async fn drain_on_shutdown_with_reason_unknown() {
 
     tokio::time::timeout(
         Duration::from_secs(3),
-        drain_on_shutdown_with_timeout(
-            &components,
-            Some(crate::runtime::ShutdownReason::Unknown),
-        ),
+        drain_on_shutdown_with_timeout(&components, Some(crate::runtime::ShutdownReason::Unknown)),
     )
     .await
     .expect("drain_on_shutdown_with_timeout(Unknown, with app) must complete within 3s");
@@ -915,7 +930,7 @@ async fn heartbeat_fires_at_least_one_tick_before_cancel() {
     let reconnect_in_flight = Arc::new(AtomicBool::new(true)); // block reconnect spawn
 
     let h = {
-        use crate::config::{ExtensionConfig, deployment::DeploymentContext};
+        use crate::config::{deployment::DeploymentContext, ExtensionConfig};
         use crate::context::InvocationContext;
 
         let mut config = ExtensionConfig::default();
@@ -936,8 +951,8 @@ async fn heartbeat_fires_at_least_one_tick_before_cancel() {
             global_log_processor: log_processor,
             apm_app: Arc::clone(&apm_app),
             apm_client: crate::newrelic::tls_fallback::DualTlsClient::build(|| {
-            Client::builder().timeout(Duration::from_millis(50))
-        }),
+                Client::builder().timeout(Duration::from_millis(50))
+            }),
             reconnect_in_flight: Arc::clone(&reconnect_in_flight),
         }
     };
@@ -973,7 +988,7 @@ async fn heartbeat_continues_when_cancel_rx_fires_with_false() {
     let reconnect_in_flight = Arc::new(AtomicBool::new(true)); // block reconnect spawn
 
     let h = {
-        use crate::config::{ExtensionConfig, deployment::DeploymentContext};
+        use crate::config::{deployment::DeploymentContext, ExtensionConfig};
         use crate::context::InvocationContext;
 
         let mut config = ExtensionConfig::default();
@@ -994,8 +1009,8 @@ async fn heartbeat_continues_when_cancel_rx_fires_with_false() {
             global_log_processor: log_processor,
             apm_app: Arc::clone(&apm_app),
             apm_client: crate::newrelic::tls_fallback::DualTlsClient::build(|| {
-            Client::builder().timeout(Duration::from_millis(50))
-        }),
+                Client::builder().timeout(Duration::from_millis(50))
+            }),
             reconnect_in_flight: Arc::clone(&reconnect_in_flight),
         }
     };
@@ -1039,7 +1054,7 @@ async fn flush_lmi_spawns_reconnect_and_task_fails_on_bad_host() {
     let reconnect_in_flight = Arc::new(AtomicBool::new(false));
 
     let h = {
-        use crate::config::{ExtensionConfig, deployment::DeploymentContext};
+        use crate::config::{deployment::DeploymentContext, ExtensionConfig};
         use crate::context::InvocationContext;
 
         let mut config = ExtensionConfig::default();
@@ -1062,8 +1077,8 @@ async fn flush_lmi_spawns_reconnect_and_task_fails_on_bad_host() {
             apm_app: Arc::clone(&apm_app),
             // 50 ms timeout — irrelevant for port 1 (ECONNREFUSED is instant)
             apm_client: crate::newrelic::tls_fallback::DualTlsClient::build(|| {
-            Client::builder().timeout(Duration::from_millis(50))
-        }),
+                Client::builder().timeout(Duration::from_millis(50))
+            }),
             reconnect_in_flight: Arc::clone(&reconnect_in_flight),
         }
     };
@@ -1137,7 +1152,10 @@ async fn retry_lmi_ok_branch_covered_with_valid_payload() {
         retry_count: 0,
         failed_at: chrono::Utc::now(),
     };
-    crate::event_loop::FAILED_AGENT_PAYLOADS.lock().unwrap().push(entry);
+    crate::event_loop::FAILED_AGENT_PAYLOADS
+        .lock()
+        .unwrap()
+        .push(entry);
 
     // ApmApp with port 1 — process_agent_payload returns Ok even though network
     // sends fail (errors go to telemetry buffer, not propagated as Err).
@@ -1158,7 +1176,10 @@ async fn retry_lmi_ok_branch_covered_with_valid_payload() {
     retry_lmi_failed_agent_payloads(&apm_app).await;
 
     // Ok path: payload was "sent" (buffered internally) — must NOT be re-queued.
-    let remaining = crate::event_loop::FAILED_AGENT_PAYLOADS.lock().unwrap().len();
+    let remaining = crate::event_loop::FAILED_AGENT_PAYLOADS
+        .lock()
+        .unwrap()
+        .len();
     assert_eq!(
         remaining, 0,
         "valid payload must take Ok branch and not be re-queued in FAILED_AGENT_PAYLOADS"

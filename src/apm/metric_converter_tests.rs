@@ -3,10 +3,12 @@
 
 use super::*;
 use crate::config::deployment::{DeploymentContext, TelemetryMode};
-use crate::telemetry::managed_instance::{MANAGED_INSTANCE_METADATA, ManagedInstanceMetadata};
+use crate::telemetry::managed_instance::{ManagedInstanceMetadata, MANAGED_INSTANCE_METADATA};
 use serial_test::serial;
 
-const NORMAL: DeploymentContext = DeploymentContext::Normal { mode: TelemetryMode::Apm };
+const NORMAL: DeploymentContext = DeploymentContext::Normal {
+    mode: TelemetryMode::Apm,
+};
 const LMI: DeploymentContext = DeploymentContext::Lmi;
 
 #[test]
@@ -87,13 +89,19 @@ fn test_normal_rejects_stripped_report() {
 #[serial]
 fn test_lmi_stripped_report_yields_duration_metric_only() {
     std::env::remove_var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE");
-    let metrics = parse_lambda_report_log("REPORT RequestId: abc123\tDuration: 21.33 ms", LMI).unwrap();
+    let metrics =
+        parse_lambda_report_log("REPORT RequestId: abc123\tDuration: 21.33 ms", LMI).unwrap();
     let apm = convert_to_apm_metrics(&metrics, "guid", "fn", "arn");
     let names: Vec<&str> = apm.iter().filter_map(|m| m["name"].as_str()).collect();
 
-    assert!(names.contains(&"apm.lambda.transaction.duration"), "duration metric expected");
     assert!(
-        !names.iter().any(|n| n.contains("billed_duration") || n.contains("memory")),
+        names.contains(&"apm.lambda.transaction.duration"),
+        "duration metric expected"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("billed_duration") || n.contains("memory")),
         "no billed/memory metrics when env var absent: {names:?}"
     );
 }
@@ -126,7 +134,12 @@ fn test_convert_to_apm_metrics() {
         error_type: None,
     };
 
-    let apm_metrics = convert_to_apm_metrics(&metrics, "entity-guid-123", "my-function", "arn:aws:lambda:us-east-1:123456789012:function:my-function");
+    let apm_metrics = convert_to_apm_metrics(
+        &metrics,
+        "entity-guid-123",
+        "my-function",
+        "arn:aws:lambda:us-east-1:123456789012:function:my-function",
+    );
 
     assert_eq!(apm_metrics.len(), 5);
 
@@ -181,7 +194,9 @@ fn convert_to_apm_metrics_error_without_error_type_omits_error_type_attr() {
     let apm = convert_to_apm_metrics(&metrics, "guid", "fn", "arn");
     assert_eq!(apm.len(), 1);
     assert_eq!(apm[0]["name"], "apm.lambda.transaction.error");
-    let attrs = apm[0]["attributes"].as_object().expect("attributes must be an object");
+    let attrs = apm[0]["attributes"]
+        .as_object()
+        .expect("attributes must be an object");
     assert!(
         !attrs.contains_key("Error Type"),
         "Error Type must be absent when error_type is None"
@@ -202,7 +217,9 @@ fn convert_to_apm_metrics_empty_arn_omits_arn_attribute() {
     };
     let apm = convert_to_apm_metrics(&metrics, "guid", "fn", "");
     assert_eq!(apm.len(), 1);
-    let attrs = apm[0]["attributes"].as_object().expect("attributes must be an object");
+    let attrs = apm[0]["attributes"]
+        .as_object()
+        .expect("attributes must be an object");
     assert!(
         !attrs.contains_key("aws.lambda.arn"),
         "empty ARN must not produce an aws.lambda.arn attribute"
@@ -235,9 +252,17 @@ async fn convert_to_apm_metrics_attaches_lmi_metadata_when_present() {
     };
     let apm = convert_to_apm_metrics(&metrics, "guid", "fn", "arn");
 
-    let attrs = apm[0]["attributes"].as_object().expect("attributes must be an object");
-    assert_eq!(attrs["aws.lambda.managedInstance.instanceId"], "i-lmi-host-abc");
-    assert_eq!(attrs["aws.lambda.managedInstance.instanceMaxMemory"], 2147483648u64);
+    let attrs = apm[0]["attributes"]
+        .as_object()
+        .expect("attributes must be an object");
+    assert_eq!(
+        attrs["aws.lambda.managedInstance.instanceId"],
+        "i-lmi-host-abc"
+    );
+    assert_eq!(
+        attrs["aws.lambda.managedInstance.instanceMaxMemory"],
+        2147483648u64
+    );
 
     // Cleanup so other tests see None.
     {

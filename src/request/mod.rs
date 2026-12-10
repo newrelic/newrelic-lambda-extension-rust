@@ -7,20 +7,17 @@
 //! Uses CURRENT_ACTIVE_REQUEST_ID (2.4.1 approach) for agent payload routing.
 //! Each request gets isolated processors with their own InvocationContext.
 
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use once_cell::sync::Lazy;
 use dashmap::DashMap;
+use once_cell::sync::Lazy;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    context::InvocationContext,
+    agent::payload::send_agent_payload_to_newrelic, config::deployment::DeploymentContext,
+    config::ExtensionConfig, context::InvocationContext, newrelic::client::NewRelicClient,
     platform::processor::PlatformProcessor,
-    config::ExtensionConfig,
-    config::deployment::DeploymentContext,
-    newrelic::client::NewRelicClient,
-    agent::payload::send_agent_payload_to_newrelic,
 };
 
 #[derive(Debug)]
@@ -125,17 +122,23 @@ pub static REQUEST_DATA: Lazy<Arc<DashMap<String, RequestData>>> =
 
 /// Get the invocation context for a request.
 pub fn get_request_context(request_id: &str) -> Option<Arc<Mutex<InvocationContext>>> {
-    REQUEST_DATA.get(request_id).map(|entry| entry.context.clone())
+    REQUEST_DATA
+        .get(request_id)
+        .map(|entry| entry.context.clone())
 }
 
 /// Get the agent payload buffer for a request.
 pub fn get_agent_buffer(request_id: &str) -> Option<Arc<Mutex<Vec<Vec<u8>>>>> {
-    REQUEST_DATA.get(request_id).map(|entry| entry.agent_buffer.clone())
+    REQUEST_DATA
+        .get(request_id)
+        .map(|entry| entry.agent_buffer.clone())
 }
 
 /// Get the pending platform.report for a request.
 pub fn get_pending_report(request_id: &str) -> Option<String> {
-    REQUEST_DATA.get(request_id).and_then(|entry| entry.pending_report.clone())
+    REQUEST_DATA
+        .get(request_id)
+        .and_then(|entry| entry.pending_report.clone())
 }
 
 /// Set the pending platform.report for a request.
@@ -147,14 +150,18 @@ pub fn set_pending_report(request_id: &str, report: String) {
 
 /// Remove and return the pending platform.report for a request.
 pub fn remove_pending_report(request_id: &str) -> Option<String> {
-    REQUEST_DATA.get_mut(request_id).and_then(|mut entry| entry.pending_report.take())
+    REQUEST_DATA
+        .get_mut(request_id)
+        .and_then(|mut entry| entry.pending_report.take())
 }
 
 /// Get the runtime-done notify for a request (used by the event loop to wait, and by the
 /// telemetry listener to signal). Returns None if the request is not registered yet —
 /// callers must then record the pre-fire in PREFIRED_RUNTIME_DONE.
 pub fn get_runtime_done_notify(request_id: &str) -> Option<Arc<Notify>> {
-    REQUEST_DATA.get(request_id).map(|entry| entry.runtime_done_notify.clone())
+    REQUEST_DATA
+        .get(request_id)
+        .map(|entry| entry.runtime_done_notify.clone())
 }
 
 /// Push an immediate-send task handle for a request under
@@ -174,7 +181,13 @@ pub fn push_pending_send_handle(request_id: &str, handle: tokio::task::JoinHandl
 pub fn take_pending_send_handles(request_id: &str) -> Vec<tokio::task::JoinHandle<()>> {
     REQUEST_DATA
         .get(request_id)
-        .and_then(|entry| entry.pending_send_handles.lock().ok().map(|mut h| std::mem::take(&mut *h)))
+        .and_then(|entry| {
+            entry
+                .pending_send_handles
+                .lock()
+                .ok()
+                .map(|mut h| std::mem::take(&mut *h))
+        })
         .unwrap_or_default()
 }
 
@@ -190,7 +203,10 @@ pub fn take_pending_send_handles(request_id: &str) -> Vec<tokio::task::JoinHandl
 /// send in flight when the sandbox is torn down is waited for rather than silently
 /// abandoned.
 pub async fn drain_and_await_all_pending_send_handles() {
-    let request_ids: Vec<String> = REQUEST_DATA.iter().map(|entry| entry.key().clone()).collect();
+    let request_ids: Vec<String> = REQUEST_DATA
+        .iter()
+        .map(|entry| entry.key().clone())
+        .collect();
 
     let mut handles = Vec::new();
     for request_id in request_ids {
@@ -207,7 +223,10 @@ pub async fn drain_and_await_all_pending_send_handles() {
     );
     for handle in handles {
         if let Err(e) = handle.await {
-            error!("Immediate agent-payload send task panicked during shutdown: {}", e);
+            error!(
+                "Immediate agent-payload send task panicked during shutdown: {}",
+                e
+            );
         }
     }
 }
@@ -274,8 +293,7 @@ pub static ORPHANED_PAYLOADS: Lazy<Arc<std::sync::Mutex<Vec<Vec<u8>>>>> =
 /// Fix: record the pre-fired request_id (+ timestamp) here; create_request_processing_state()
 /// checks this map and calls notify_one() immediately on the fresh Notify, carrying the
 /// timestamp forward onto runtime_done_at_ms rather than losing it.
-pub static PREFIRED_RUNTIME_DONE: Lazy<DashMap<String, i64>> =
-    Lazy::new(DashMap::new);
+pub static PREFIRED_RUNTIME_DONE: Lazy<DashMap<String, i64>> = Lazy::new(DashMap::new);
 
 /// Record that `platform.runtimeDone` fired for `request_id`, whether or not its
 /// `RequestData` exists yet. The single call site for both: the telemetry listener
@@ -387,16 +405,18 @@ pub fn ensure_lmi_request_slot(request_id: &str) {
     }));
     // Insert before checking PREFIRED_RUNTIME_DONE — same ordering fix as
     // create_request_processing_state (see there for why).
-    let entry = REQUEST_DATA.entry(request_id.to_string()).or_insert_with(|| RequestData {
-        context,
-        agent_buffer: Arc::new(Mutex::new(Vec::new())),
-        pending_report: None,
-        creation_invocation: current_invocation_count(),
-        runtime_done_notify: Arc::new(Notify::new()),
-        runtime_done_at_ms: Arc::new(AtomicI64::new(0)),
-        invoked_function_arn: arn,
-        pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-    });
+    let entry = REQUEST_DATA
+        .entry(request_id.to_string())
+        .or_insert_with(|| RequestData {
+            context,
+            agent_buffer: Arc::new(Mutex::new(Vec::new())),
+            pending_report: None,
+            creation_invocation: current_invocation_count(),
+            runtime_done_notify: Arc::new(Notify::new()),
+            runtime_done_at_ms: Arc::new(AtomicI64::new(0)),
+            invoked_function_arn: arn,
+            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        });
     // Read back from `entry`, not a local variable, in case another concurrent
     // call already won the insert race.
     if let Some((_, ts)) = PREFIRED_RUNTIME_DONE.remove(request_id) {
@@ -434,7 +454,8 @@ pub fn create_request_processing_state(
     // Create per-request processors - each request gets isolated processors with their own context
     // This prevents race conditions in concurrent executions
     let log_processor = processor_factory.create_log_processor(context.clone());
-    let platform_processor = processor_factory.create_platform_processor(context.clone(), log_processor.clone());
+    let platform_processor =
+        processor_factory.create_platform_processor(context.clone(), log_processor.clone());
 
     let agent_buffer = Arc::new(Mutex::new(Vec::new()));
 
@@ -460,16 +481,19 @@ pub fn create_request_processing_state(
     // Insert into REQUEST_DATA BEFORE checking PREFIRED_RUNTIME_DONE below, not
     // after — otherwise a runtimeDone arriving in between would be missed by both
     // and never signalled.
-    REQUEST_DATA.insert(request_id.to_string(), RequestData {
-        context: context.clone(),
-        agent_buffer: agent_buffer.clone(),
-        pending_report: None,
-        creation_invocation: current_invocation_count(),
-        runtime_done_notify: runtime_done_notify.clone(),
-        runtime_done_at_ms: runtime_done_at_ms.clone(),
-        pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-        invoked_function_arn: invoked_function_arn.to_string(),
-    });
+    REQUEST_DATA.insert(
+        request_id.to_string(),
+        RequestData {
+            context: context.clone(),
+            agent_buffer: agent_buffer.clone(),
+            pending_report: None,
+            creation_invocation: current_invocation_count(),
+            runtime_done_notify: runtime_done_notify.clone(),
+            runtime_done_at_ms: runtime_done_at_ms.clone(),
+            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+            invoked_function_arn: invoked_function_arn.to_string(),
+        },
+    );
 
     // If platform.runtimeDone already fired for this request before the insert
     // above (fast functions where runtimeDone races the event loop setup), fire
@@ -480,7 +504,8 @@ pub fn create_request_processing_state(
     if let Some((_, ts)) = PREFIRED_RUNTIME_DONE.remove(request_id) {
         tracing::debug!(
             "runtime.done pre-fire detected for {} (fired at {}) — signalling notify immediately",
-            request_id, ts
+            request_id,
+            ts
         );
         runtime_done_at_ms.store(ts, Ordering::Relaxed);
         runtime_done_notify.notify_one();
@@ -648,7 +673,10 @@ pub async fn cleanup_old_request_buffers(
 ///   it** (NR-579361). The LMI path never reads `CURRENT_ACTIVE_REQUEST_ID`, and
 ///   NEW_RELIC_EXTENSION_SYNCHRONOUS_FLUSH never applies here — that flag is gated on
 ///   `!apm_lambda_mode` and LMI always forces APM mode.
-pub async fn route_payload_to_request_buffer(payload_bytes: Vec<u8>, deployment: DeploymentContext) {
+pub async fn route_payload_to_request_buffer(
+    payload_bytes: Vec<u8>,
+    deployment: DeploymentContext,
+) {
     match deployment {
         DeploymentContext::Normal { .. } => route_payload_to_active_request(payload_bytes).await,
         DeploymentContext::Lmi => route_payload_by_embedded_request_id(payload_bytes),
@@ -679,9 +707,12 @@ async fn route_payload_to_active_request(payload_bytes: Vec<u8>) {
     // target when it disagrees with the global AND names a request we actually have
     // a buffer for (a disagreement against an unknown/not-yet-created request is not
     // actionable — fall back to the global in that case, same as before).
-    let embedded_request_id = crate::apm::payload_parser::extract_request_id_from_payload_bytes(&payload_bytes);
+    let embedded_request_id =
+        crate::apm::payload_parser::extract_request_id_from_payload_bytes(&payload_bytes);
     let current_request_id = match (&current_request_id, &embedded_request_id) {
-        (Some(active), Some(embedded)) if active != embedded && REQUEST_DATA.contains_key(embedded) => {
+        (Some(active), Some(embedded))
+            if active != embedded && REQUEST_DATA.contains_key(embedded) =>
+        {
             warn!(
                 "Agent payload's embedded request_id ({}) disagrees with the active request ({}) — routing to the embedded id to avoid misattributing it",
                 embedded, active
@@ -740,7 +771,8 @@ async fn route_payload_to_active_request(payload_bytes: Vec<u8>) {
                     buffer.push(payload_bytes);
                     info!(
                         "Agent payload received for request {} (buffer size: {})",
-                        request_id, buffer.len()
+                        request_id,
+                        buffer.len()
                     );
                 }
                 Err(e) => {
@@ -751,7 +783,10 @@ async fn route_payload_to_active_request(payload_bytes: Vec<u8>) {
                 }
             }
         } else {
-            error!("No buffer found for request: {} - payload lost!", request_id);
+            error!(
+                "No buffer found for request: {} - payload lost!",
+                request_id
+            );
         }
     } else {
         // No active request - try to route to any existing buffer (late payload scenario)
@@ -780,7 +815,8 @@ async fn route_payload_to_active_request(payload_bytes: Vec<u8>) {
                     buffer.push(payload_bytes);
                     debug!(
                         "Stored late agent payload in buffer for {} (buffer size: {})",
-                        request_id, buffer.len()
+                        request_id,
+                        buffer.len()
                     );
                 }
             }
@@ -875,7 +911,8 @@ fn spawn_immediate_agent_payload_send(
     let handle = tokio::spawn(async move {
         // Trace-id extraction already ran in route_payload_to_request_buffer, before
         // this task was spawned — no need to repeat it here.
-        let version_info = crate::version::VersionInfo::get_or_detect(config.new_relic.layer_version.clone());
+        let version_info =
+            crate::version::VersionInfo::get_or_detect(config.new_relic.layer_version.clone());
 
         if let Err(e) = send_agent_payload_to_newrelic(
             &payload_bytes,
@@ -903,9 +940,15 @@ fn spawn_immediate_agent_payload_send(
 pub fn clear_request_state_for_test() {
     REQUEST_PROCESSORS.clear();
     REQUEST_DATA.clear();
-    if let Ok(mut g) = ORPHANED_PAYLOADS.lock() { g.clear(); }
-    if let Ok(mut g) = CURRENT_ACTIVE_REQUEST_ID.lock() { *g = None; }
-    if let Ok(mut g) = TELEMETRY_CURRENT_REQUEST_ID.lock() { *g = None; }
+    if let Ok(mut g) = ORPHANED_PAYLOADS.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = CURRENT_ACTIVE_REQUEST_ID.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = TELEMETRY_CURRENT_REQUEST_ID.lock() {
+        *g = None;
+    }
 }
 
 #[cfg(test)]

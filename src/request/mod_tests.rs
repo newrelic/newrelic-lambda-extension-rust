@@ -16,12 +16,14 @@ mod tests {
     use serial_test::serial;
     use std::sync::{Arc, Mutex};
 
-    use crate::request::*;
-    use crate::context::InvocationContext;
     use crate::config::deployment::{DeploymentContext, TelemetryMode};
+    use crate::context::InvocationContext;
+    use crate::request::*;
 
     /// Normal-Lambda context for routing tests (mode is irrelevant to routing).
-    const NORMAL: DeploymentContext = DeploymentContext::Normal { mode: TelemetryMode::Serverless };
+    const NORMAL: DeploymentContext = DeploymentContext::Normal {
+        mode: TelemetryMode::Serverless,
+    };
     /// LMI context — routes agent payloads by their embedded aws.requestId.
     const LMI: DeploymentContext = DeploymentContext::Lmi;
 
@@ -195,16 +197,19 @@ mod tests {
         clear_request_state();
 
         let buffer = Arc::new(Mutex::new(Vec::new()));
-        REQUEST_DATA.insert("req-1".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: buffer.clone(),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        REQUEST_DATA.insert(
+            "req-1".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: buffer.clone(),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
 
         {
             let mut active = CURRENT_ACTIVE_REQUEST_ID.lock().unwrap();
@@ -229,16 +234,19 @@ mod tests {
 
         // No active request, but a buffer exists
         let buffer = Arc::new(Mutex::new(Vec::new()));
-        REQUEST_DATA.insert("some-req".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: buffer.clone(),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        REQUEST_DATA.insert(
+            "some-req".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: buffer.clone(),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
 
         route_payload_to_request_buffer(vec![99], NORMAL).await;
 
@@ -312,8 +320,13 @@ mod tests {
         route_payload_to_request_buffer(lmi_wire_payload(Some("req-A")), LMI).await;
 
         // It landed in req-A's slot (auto-created), NOT the global's req-B.
-        let a_len = get_agent_buffer("req-A").map(|b| b.lock().unwrap().len()).unwrap_or(0);
-        assert_eq!(a_len, 1, "payload must be attributed to its own request req-A");
+        let a_len = get_agent_buffer("req-A")
+            .map(|b| b.lock().unwrap().len())
+            .unwrap_or(0);
+        assert_eq!(
+            a_len, 1,
+            "payload must be attributed to its own request req-A"
+        );
         assert!(
             REQUEST_DATA.get("req-B").is_none(),
             "the CURRENT_ACTIVE_REQUEST_ID global must not be used under LMI"
@@ -331,8 +344,18 @@ mod tests {
         route_payload_to_request_buffer(lmi_wire_payload(Some("req-A")), LMI).await;
         route_payload_to_request_buffer(lmi_wire_payload(Some("req-C")), LMI).await;
 
-        assert_eq!(get_agent_buffer("req-A").map(|b| b.lock().unwrap().len()).unwrap_or(0), 1);
-        assert_eq!(get_agent_buffer("req-C").map(|b| b.lock().unwrap().len()).unwrap_or(0), 1);
+        assert_eq!(
+            get_agent_buffer("req-A")
+                .map(|b| b.lock().unwrap().len())
+                .unwrap_or(0),
+            1
+        );
+        assert_eq!(
+            get_agent_buffer("req-C")
+                .map(|b| b.lock().unwrap().len())
+                .unwrap_or(0),
+            1
+        );
 
         clear_request_state();
     }
@@ -352,7 +375,11 @@ mod tests {
 
         {
             let orphaned = ORPHANED_PAYLOADS.lock().unwrap();
-            assert_eq!(orphaned.len(), 1, "id-less harvest is parked in the orphaned buffer");
+            assert_eq!(
+                orphaned.len(),
+                1,
+                "id-less harvest is parked in the orphaned buffer"
+            );
         }
         assert!(
             REQUEST_DATA.get("req-Z").is_none(),
@@ -371,16 +398,19 @@ mod tests {
         clear_request_state();
 
         let buffer = Arc::new(Mutex::new(Vec::new()));
-        REQUEST_DATA.insert("req-B".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: buffer.clone(),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-            invoked_function_arn: String::new(),
-        });
+        REQUEST_DATA.insert(
+            "req-B".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: buffer.clone(),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+                invoked_function_arn: String::new(),
+            },
+        );
         {
             let mut active = CURRENT_ACTIVE_REQUEST_ID.lock().unwrap();
             *active = Some("req-B".to_string());
@@ -390,7 +420,11 @@ mod tests {
         // back to the active global (req-B).
         route_payload_to_request_buffer(lmi_wire_payload(Some("req-A")), NORMAL).await;
 
-        assert_eq!(buffer.lock().unwrap().len(), 1, "Normal falls back to active req-B");
+        assert_eq!(
+            buffer.lock().unwrap().len(),
+            1,
+            "Normal falls back to active req-B"
+        );
         assert!(
             REQUEST_DATA.get("req-A").is_none(),
             "Normal must not auto-create a buffer for an unknown embedded id"
@@ -412,27 +446,33 @@ mod tests {
         clear_request_state();
 
         let buffer_a = Arc::new(Mutex::new(Vec::new()));
-        REQUEST_DATA.insert("req-A".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: buffer_a.clone(),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-            invoked_function_arn: String::new(),
-        });
+        REQUEST_DATA.insert(
+            "req-A".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: buffer_a.clone(),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+                invoked_function_arn: String::new(),
+            },
+        );
         let buffer_b = Arc::new(Mutex::new(Vec::new()));
-        REQUEST_DATA.insert("req-B".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: buffer_b.clone(),
-            pending_report: None,
-            creation_invocation: 1,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-            invoked_function_arn: String::new(),
-        });
+        REQUEST_DATA.insert(
+            "req-B".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: buffer_b.clone(),
+                pending_report: None,
+                creation_invocation: 1,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+                invoked_function_arn: String::new(),
+            },
+        );
 
         // The global has already moved on to req-B (the NEXT invocation)...
         {
@@ -466,16 +506,19 @@ mod tests {
         clear_request_state();
 
         let buffer = Arc::new(Mutex::new(Vec::new()));
-        REQUEST_DATA.insert("req-A".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: buffer.clone(),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-            invoked_function_arn: String::new(),
-        });
+        REQUEST_DATA.insert(
+            "req-A".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: buffer.clone(),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+                invoked_function_arn: String::new(),
+            },
+        );
         {
             let mut active = CURRENT_ACTIVE_REQUEST_ID.lock().unwrap();
             *active = Some("req-A".to_string());
@@ -487,8 +530,6 @@ mod tests {
 
         clear_request_state();
     }
-
-
 
     // ========================================================================
     // cleanup_request_processing_state tests
@@ -504,16 +545,19 @@ mod tests {
             invoked_function_arn: "arn".to_string(),
             trace_id: None,
         }));
-        REQUEST_DATA.insert("req-1".to_string(), RequestData {
-            context: ctx,
-            agent_buffer: Arc::new(Mutex::new(Vec::new())),
-            pending_report: Some("report".to_string()),
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        REQUEST_DATA.insert(
+            "req-1".to_string(),
+            RequestData {
+                context: ctx,
+                agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                pending_report: Some("report".to_string()),
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
 
         cleanup_request_processing_state("req-1");
 
@@ -528,16 +572,19 @@ mod tests {
         clear_request_state();
 
         let ctx = Arc::new(Mutex::new(InvocationContext::default()));
-        REQUEST_DATA.insert("req-1".to_string(), RequestData {
-            context: ctx,
-            agent_buffer: Arc::new(Mutex::new(Vec::new())),
-            pending_report: Some("r".to_string()),
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        REQUEST_DATA.insert(
+            "req-1".to_string(),
+            RequestData {
+                context: ctx,
+                agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                pending_report: Some("r".to_string()),
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
 
         cleanup_request_processing_state_internal("req-1", true);
 
@@ -578,8 +625,6 @@ mod tests {
     // ProcessorFactory and create_request_processing_state tests
     // ========================================================================
 
-
-
     #[test]
     #[serial]
     fn test_create_request_processing_state_basic() {
@@ -600,7 +645,10 @@ mod tests {
         {
             let ctx = state.context.lock().expect("lock");
             assert_eq!(ctx.request_id, "req-create-1");
-            assert_eq!(ctx.invoked_function_arn, "arn:aws:lambda:us-east-1:123:function:test-fn");
+            assert_eq!(
+                ctx.invoked_function_arn,
+                "arn:aws:lambda:us-east-1:123:function:test-fn"
+            );
         }
 
         // Verify buffer is empty
@@ -632,11 +680,7 @@ mod tests {
         let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
         let factory = Arc::new(ProcessorFactory::new(newrelic_client, config, apm_app));
 
-        let state = create_request_processing_state(
-            "req-drain-1",
-            "arn:test",
-            &factory,
-        );
+        let state = create_request_processing_state("req-drain-1", "arn:test", &factory);
 
         // Orphaned payloads should be drained into the request's buffer
         {
@@ -660,7 +704,10 @@ mod tests {
     // ========================================================================
 
     /// Helper: create a noop newrelic client + config for cleanup tests
-    fn make_test_client_and_config() -> (Arc<crate::newrelic::client::NewRelicClient>, Arc<crate::config::ExtensionConfig>) {
+    fn make_test_client_and_config() -> (
+        Arc<crate::newrelic::client::NewRelicClient>,
+        Arc<crate::config::ExtensionConfig>,
+    ) {
         let config = Arc::new(crate::config::ExtensionConfig::default());
         let client = Arc::new(crate::newrelic::client::NewRelicClient::new_noop());
         (client, config)
@@ -672,16 +719,19 @@ mod tests {
         clear_request_state();
 
         // Buffer created at current invocation (0) — not stale
-        REQUEST_DATA.insert("recent-req".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: Arc::new(Mutex::new(Vec::new())),
-            pending_report: None,
-            creation_invocation: current_invocation_count(),
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        REQUEST_DATA.insert(
+            "recent-req".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                pending_report: None,
+                creation_invocation: current_invocation_count(),
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
 
         let (client, config) = make_test_client_and_config();
         cleanup_old_request_buffers(client, config).await;
@@ -703,16 +753,19 @@ mod tests {
             invoked_function_arn: "arn:test".to_string(),
             trace_id: None,
         }));
-        REQUEST_DATA.insert("old-req".to_string(), RequestData {
-            context: ctx,
-            agent_buffer: Arc::new(Mutex::new(vec![vec![1, 2, 3]])),
-            pending_report: Some("REPORT old".to_string()),
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        REQUEST_DATA.insert(
+            "old-req".to_string(),
+            RequestData {
+                context: ctx,
+                agent_buffer: Arc::new(Mutex::new(vec![vec![1, 2, 3]])),
+                pending_report: Some("REPORT old".to_string()),
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
         // Advance counter to invocation 10
         for _ in 0..10 {
             increment_invocation_counter();
@@ -743,16 +796,19 @@ mod tests {
             invoked_function_arn: "arn:test".to_string(),
             trace_id: None,
         }));
-        REQUEST_DATA.insert("old-req-with-pending-send".to_string(), RequestData {
-            context: ctx,
-            agent_buffer: Arc::new(Mutex::new(Vec::new())),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-            invoked_function_arn: String::new(),
-        });
+        REQUEST_DATA.insert(
+            "old-req-with-pending-send".to_string(),
+            RequestData {
+                context: ctx,
+                agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+                invoked_function_arn: String::new(),
+            },
+        );
         for _ in 0..10 {
             increment_invocation_counter();
         }
@@ -783,16 +839,19 @@ mod tests {
         clear_request_state();
 
         // Buffer created 10 invocations ago but empty
-        REQUEST_DATA.insert("old-empty".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: Arc::new(Mutex::new(Vec::<Vec<u8>>::new())),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        REQUEST_DATA.insert(
+            "old-empty".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: Arc::new(Mutex::new(Vec::<Vec<u8>>::new())),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
         for _ in 0..10 {
             increment_invocation_counter();
         }
@@ -819,20 +878,23 @@ mod tests {
         }
 
         // Stale request (created 10 invocations ago) holding an un-drained payload.
-        REQUEST_DATA.insert("apm-old-req".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext {
-                request_id: "apm-old-req".to_string(),
+        REQUEST_DATA.insert(
+            "apm-old-req".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext {
+                    request_id: "apm-old-req".to_string(),
+                    invoked_function_arn: "arn:test".to_string(),
+                    trace_id: None,
+                })),
+                agent_buffer: Arc::new(Mutex::new(vec![vec![9, 9, 9]])),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: "arn:test".to_string(),
-                trace_id: None,
-            })),
-            agent_buffer: Arc::new(Mutex::new(vec![vec![9, 9, 9]])),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-            invoked_function_arn: "arn:test".to_string(),
-        });
+            },
+        );
         for _ in 0..10 {
             increment_invocation_counter();
         }
@@ -873,27 +935,33 @@ mod tests {
         }
 
         // "recent" created at invocation 10 (current) — not stale
-        REQUEST_DATA.insert("recent".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: Arc::new(Mutex::new(vec![vec![1]])),
-            pending_report: None,
-            creation_invocation: current_invocation_count(),
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        REQUEST_DATA.insert(
+            "recent".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: Arc::new(Mutex::new(vec![vec![1]])),
+                pending_report: None,
+                creation_invocation: current_invocation_count(),
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
         // "old" created at invocation 0 — stale (10 invocations ago >= 5)
-        REQUEST_DATA.insert("old".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: Arc::new(Mutex::new(vec![vec![2]])),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        REQUEST_DATA.insert(
+            "old".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: Arc::new(Mutex::new(vec![vec![2]])),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
 
         let (client, config) = make_test_client_and_config();
         cleanup_old_request_buffers(client, config).await;
@@ -941,16 +1009,19 @@ mod tests {
             let mut guard = CURRENT_ACTIVE_REQUEST_ID.lock().unwrap();
             *guard = Some("req-old".to_string());
         }
-        REQUEST_DATA.insert("req-old".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: Arc::new(Mutex::new(Vec::new())),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        REQUEST_DATA.insert(
+            "req-old".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
 
         // Now clear active (simulating cleanup between invocations)
         {
@@ -1092,26 +1163,32 @@ mod tests {
             trace_id: None,
         }));
 
-        REQUEST_DATA.insert("req-A".to_string(), RequestData {
-            context: ctx_a,
-            agent_buffer: Arc::new(Mutex::new(vec![vec![1]])),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        REQUEST_DATA.insert(
+            "req-A".to_string(),
+            RequestData {
+                context: ctx_a,
+                agent_buffer: Arc::new(Mutex::new(vec![vec![1]])),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
-        REQUEST_DATA.insert("req-B".to_string(), RequestData {
-            context: ctx_b,
-            agent_buffer: Arc::new(Mutex::new(vec![vec![2]])),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+            },
+        );
+        REQUEST_DATA.insert(
+            "req-B".to_string(),
+            RequestData {
+                context: ctx_b,
+                agent_buffer: Arc::new(Mutex::new(vec![vec![2]])),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
 
         // Clean only A
         cleanup_request_processing_state("req-A");
@@ -1127,42 +1204,38 @@ mod tests {
         clear_request_state();
     }
 
-
-
-
-
-
-
-
-
-
-
     /// pending_report should be isolated per request_id
     #[test]
     #[serial]
     fn test_pending_reports_per_request_id() {
         clear_request_state();
 
-        REQUEST_DATA.insert("req-X".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: Arc::new(Mutex::new(Vec::new())),
-            pending_report: Some("REPORT for X".to_string()),
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+        REQUEST_DATA.insert(
+            "req-X".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                pending_report: Some("REPORT for X".to_string()),
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
-        REQUEST_DATA.insert("req-Y".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: Arc::new(Mutex::new(Vec::new())),
-            pending_report: Some("REPORT for Y".to_string()),
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+            },
+        );
+        REQUEST_DATA.insert(
+            "req-Y".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                pending_report: Some("REPORT for Y".to_string()),
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-        });
+            },
+        );
 
         // Each request has its own report
         assert_eq!(get_pending_report("req-X").unwrap(), "REPORT for X");
@@ -1207,8 +1280,14 @@ mod tests {
 
     #[test]
     fn record_request_id_none_when_absent_or_empty() {
-        assert_eq!(record_request_id(&serde_json::json!({ "message": "hi" })), None);
-        assert_eq!(record_request_id(&serde_json::json!({ "requestId": "" })), None);
+        assert_eq!(
+            record_request_id(&serde_json::json!({ "message": "hi" })),
+            None
+        );
+        assert_eq!(
+            record_request_id(&serde_json::json!({ "requestId": "" })),
+            None
+        );
     }
 
     // ── Phase 3: concurrent LMI routing — no cross-contamination ─────────────
@@ -1232,7 +1311,9 @@ mod tests {
                 })
             })
             .collect();
-        for t in tasks { t.await.unwrap(); }
+        for t in tasks {
+            t.await.unwrap();
+        }
 
         // Each slot must exist and be empty (no cross-write)
         for id in &ids {
@@ -1247,7 +1328,10 @@ mod tests {
         }
         // No orphaned payloads must have leaked
         let orphan_count = ORPHANED_PAYLOADS.lock().unwrap().len();
-        assert_eq!(orphan_count, 0, "no payloads must reach the orphan buffer during slot creation");
+        assert_eq!(
+            orphan_count, 0,
+            "no payloads must reach the orphan buffer during slot creation"
+        );
 
         clear_request_state();
     }
@@ -1271,15 +1355,22 @@ mod tests {
         let tasks: Vec<_> = (0..10)
             .map(|_| {
                 let id = id.to_string();
-                tokio::spawn(async move { ensure_lmi_request_slot(&id); })
+                tokio::spawn(async move {
+                    ensure_lmi_request_slot(&id);
+                })
             })
             .collect();
-        for t in tasks { t.await.unwrap(); }
+        for t in tasks {
+            t.await.unwrap();
+        }
 
         let buf_len = get_agent_buffer(id)
             .map(|b| b.lock().unwrap().len())
             .unwrap_or(0);
-        assert_eq!(buf_len, 1, "idempotent slot creation must preserve existing buffer contents");
+        assert_eq!(
+            buf_len, 1,
+            "idempotent slot creation must preserve existing buffer contents"
+        );
 
         clear_request_state();
     }
@@ -1305,7 +1396,9 @@ mod tests {
                 })
             })
             .collect();
-        for t in tasks { t.await.unwrap(); }
+        for t in tasks {
+            t.await.unwrap();
+        }
 
         let orphan_count = ORPHANED_PAYLOADS.lock().unwrap().len();
         assert_eq!(
@@ -1334,14 +1427,20 @@ mod tests {
         let writes: Vec<_> = (0..10u8)
             .map(|i| {
                 tokio::spawn(async move {
-                    let id = if i % 2 == 0 { "lmi-invoc-a" } else { "lmi-invoc-b" };
+                    let id = if i % 2 == 0 {
+                        "lmi-invoc-a"
+                    } else {
+                        "lmi-invoc-b"
+                    };
                     if let Some(buf) = get_agent_buffer(id) {
                         buf.lock().unwrap().push(vec![i]);
                     }
                 })
             })
             .collect();
-        for w in writes { w.await.unwrap(); }
+        for w in writes {
+            w.await.unwrap();
+        }
 
         let a_len = get_agent_buffer(id_a)
             .map(|b| b.lock().unwrap().len())
@@ -1352,7 +1451,11 @@ mod tests {
 
         assert_eq!(a_len, 5, "slot A must have exactly 5 payloads");
         assert_eq!(b_len, 5, "slot B must have exactly 5 payloads");
-        assert_eq!(a_len + b_len, 10, "total payloads must be 10 (no duplication or loss)");
+        assert_eq!(
+            a_len + b_len,
+            10,
+            "total payloads must be 10 (no duplication or loss)"
+        );
 
         clear_request_state();
     }
@@ -1391,12 +1494,19 @@ mod tests {
             })
             .collect();
 
-        for w in writers { w.await.unwrap(); }
-        for r in readers { r.await.unwrap(); }
+        for w in writers {
+            w.await.unwrap();
+        }
+        for r in readers {
+            r.await.unwrap();
+        }
 
         // All 10 orphaned payloads must be present (no loss under concurrent writes)
         let orphan_count = ORPHANED_PAYLOADS.lock().unwrap().len();
-        assert_eq!(orphan_count, 10, "all 10 orphan payloads must be written without loss");
+        assert_eq!(
+            orphan_count, 10,
+            "all 10 orphan payloads must be written without loss"
+        );
 
         clear_request_state();
     }
@@ -1424,12 +1534,17 @@ mod tests {
                 })
             })
             .collect();
-        for t in tasks { t.await.unwrap(); }
+        for t in tasks {
+            t.await.unwrap();
+        }
 
         let slot_len = get_agent_buffer(slot)
             .map(|b| b.lock().unwrap().len())
             .unwrap_or(0);
-        assert_eq!(slot_len, 20, "all 20 concurrent writes to the same slot must succeed without loss or deadlock");
+        assert_eq!(
+            slot_len, 20,
+            "all 20 concurrent writes to the same slot must succeed without loss or deadlock"
+        );
 
         clear_request_state();
     }
@@ -1458,30 +1573,28 @@ mod tests {
         crate::agent::batch::AGENT_BATCH_BUFFER.clear();
 
         let request_id = "req-immediate-send-noop";
-        REQUEST_DATA.insert(request_id.to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext {
-                request_id: request_id.to_string(),
+        REQUEST_DATA.insert(
+            request_id.to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext {
+                    request_id: request_id.to_string(),
+                    invoked_function_arn: "arn:aws:lambda:us-east-1:123:function:test".to_string(),
+                    trace_id: None,
+                })),
+                agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: "arn:aws:lambda:us-east-1:123:function:test".to_string(),
-                trace_id: None,
-            })),
-            agent_buffer: Arc::new(Mutex::new(Vec::new())),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-            invoked_function_arn: "arn:aws:lambda:us-east-1:123:function:test".to_string(),
-        });
+            },
+        );
 
         let config = Arc::new(crate::config::ExtensionConfig::default()); // no license key
         let newrelic_client = Arc::new(crate::newrelic::client::NewRelicClient::new_noop());
 
-        spawn_immediate_agent_payload_send(
-            request_id,
-            vec![1, 2, 3],
-            newrelic_client,
-            config,
-        );
+        spawn_immediate_agent_payload_send(request_id, vec![1, 2, 3], newrelic_client, config);
 
         let handles = take_pending_send_handles(request_id);
         assert_eq!(handles.len(), 1, "exactly one send task must be registered");
@@ -1490,7 +1603,9 @@ mod tests {
         }
 
         assert!(
-            crate::agent::batch::AGENT_BATCH_BUFFER.get(request_id).is_none(),
+            crate::agent::batch::AGENT_BATCH_BUFFER
+                .get(request_id)
+                .is_none(),
             "a successful (short-circuited) send must not fall back to buffering"
         );
 
@@ -1506,20 +1621,23 @@ mod tests {
 
         let request_id = "req-immediate-send-failure";
         let arn = "arn:aws:lambda:us-east-1:123:function:test-fn".to_string();
-        REQUEST_DATA.insert(request_id.to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext {
-                request_id: request_id.to_string(),
+        REQUEST_DATA.insert(
+            request_id.to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext {
+                    request_id: request_id.to_string(),
+                    invoked_function_arn: arn.clone(),
+                    trace_id: None,
+                })),
+                agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: arn.clone(),
-                trace_id: None,
-            })),
-            agent_buffer: Arc::new(Mutex::new(Vec::new())),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-            invoked_function_arn: arn.clone(),
-        });
+            },
+        );
 
         let mut cfg = crate::config::ExtensionConfig::default();
         // A license key is required so send_agent_payload doesn't take its no-key
@@ -1534,12 +1652,7 @@ mod tests {
         // of refusing it.
         let newrelic_client = Arc::new(crate::newrelic::client::NewRelicClient::new_noop());
 
-        spawn_immediate_agent_payload_send(
-            request_id,
-            vec![9, 9, 9],
-            newrelic_client,
-            config,
-        );
+        spawn_immediate_agent_payload_send(request_id, vec![9, 9, 9], newrelic_client, config);
 
         let handles = take_pending_send_handles(request_id);
         assert_eq!(handles.len(), 1);
@@ -1570,16 +1683,19 @@ mod tests {
         clear_request_state();
 
         for request_id in ["req-shutdown-sweep-a", "req-shutdown-sweep-b"] {
-            REQUEST_DATA.insert(request_id.to_string(), RequestData {
-                context: Arc::new(Mutex::new(InvocationContext::default())),
-                agent_buffer: Arc::new(Mutex::new(Vec::new())),
-                pending_report: None,
-                creation_invocation: 0,
-                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-                invoked_function_arn: String::new(),
-            });
+            REQUEST_DATA.insert(
+                request_id.to_string(),
+                RequestData {
+                    context: Arc::new(Mutex::new(InvocationContext::default())),
+                    agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                    pending_report: None,
+                    creation_invocation: 0,
+                    runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                    runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                    pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+                    invoked_function_arn: String::new(),
+                },
+            );
         }
 
         let completed_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1631,16 +1747,19 @@ mod tests {
     #[serial]
     fn set_pending_report_stores_value() {
         clear_request_state();
-        REQUEST_DATA.insert("req-set-report".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: Arc::new(Mutex::new(Vec::new())),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-            invoked_function_arn: String::new(),
-        });
+        REQUEST_DATA.insert(
+            "req-set-report".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+                invoked_function_arn: String::new(),
+            },
+        );
 
         set_pending_report("req-set-report", "REPORT Duration: 123ms".to_string());
 
@@ -1668,16 +1787,19 @@ mod tests {
     #[serial]
     fn get_runtime_done_notify_returns_some_for_known_request_and_none_for_unknown() {
         clear_request_state();
-        REQUEST_DATA.insert("req-notify".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: Arc::new(Mutex::new(Vec::new())),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-            invoked_function_arn: String::new(),
-        });
+        REQUEST_DATA.insert(
+            "req-notify".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+                invoked_function_arn: String::new(),
+            },
+        );
 
         assert!(get_runtime_done_notify("req-notify").is_some());
         assert!(get_runtime_done_notify("no-such-req").is_none());
@@ -1708,16 +1830,19 @@ mod tests {
         clear_request_state();
         assert_eq!(request_data_len(), 0);
 
-        REQUEST_DATA.insert("req-len-a".to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: Arc::new(Mutex::new(Vec::new())),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-            invoked_function_arn: String::new(),
-        });
+        REQUEST_DATA.insert(
+            "req-len-a".to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+                invoked_function_arn: String::new(),
+            },
+        );
         assert_eq!(request_data_len(), 1);
 
         clear_request_state();
@@ -1836,7 +1961,9 @@ mod tests {
         let compressed = gz.finish().unwrap();
         let b64 = general_purpose::STANDARD.encode(&compressed);
         let payload_array = format!(r#"[2,"NR_LAMBDA_MONITORING","","{b64}"]"#);
-        general_purpose::STANDARD.encode(payload_array.as_bytes()).into_bytes()
+        general_purpose::STANDARD
+            .encode(payload_array.as_bytes())
+            .into_bytes()
     }
 
     #[tokio::test]
@@ -1865,18 +1992,25 @@ mod tests {
         assert_eq!(log_processor.test_log_batch_len(), 0);
 
         // Only ever set once for the whole test binary — see the module comment above.
-        let _ = crate::event_loop::SERVERLESS_SEND_CONTEXT.set((newrelic_client, config, log_processor.clone()));
+        let _ = crate::event_loop::SERVERLESS_SEND_CONTEXT.set((
+            newrelic_client,
+            config,
+            log_processor.clone(),
+        ));
 
-        REQUEST_DATA.insert(request_id.to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: Arc::new(Mutex::new(Vec::new())),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-            invoked_function_arn: String::new(),
-        });
+        REQUEST_DATA.insert(
+            request_id.to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+                invoked_function_arn: String::new(),
+            },
+        );
         {
             let mut active = CURRENT_ACTIVE_REQUEST_ID.lock().unwrap();
             *active = Some(request_id.to_string());
@@ -1910,31 +2044,36 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn test_spawn_immediate_agent_payload_send_uses_global_fallback_arn_when_request_arn_is_empty() {
+    async fn test_spawn_immediate_agent_payload_send_uses_global_fallback_arn_when_request_arn_is_empty(
+    ) {
         clear_request_state();
         crate::agent::batch::AGENT_BATCH_BUFFER.clear();
 
         // Set a known global fallback ARN in the process-wide context
         if let Ok(mut ctx) = crate::CURRENT_INVOCATION_CONTEXT.write() {
-            ctx.invoked_function_arn = "arn:aws:lambda:us-east-1:999:function:global-fallback".to_string();
+            ctx.invoked_function_arn =
+                "arn:aws:lambda:us-east-1:999:function:global-fallback".to_string();
         }
 
         let request_id = "req-arn-fallback-test";
         // Empty per-request ARN — spawn_immediate_agent_payload_send must fall back to the global
-        REQUEST_DATA.insert(request_id.to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext {
-                request_id: request_id.to_string(),
+        REQUEST_DATA.insert(
+            request_id.to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext {
+                    request_id: request_id.to_string(),
+                    invoked_function_arn: String::new(),
+                    trace_id: None,
+                })),
+                agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
                 invoked_function_arn: String::new(),
-                trace_id: None,
-            })),
-            agent_buffer: Arc::new(Mutex::new(Vec::new())),
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-            invoked_function_arn: String::new(),
-        });
+            },
+        );
 
         // License key + unreachable endpoint so the send fails and buffers the payload
         let mut cfg = crate::config::ExtensionConfig::default();
@@ -1958,8 +2097,7 @@ mod tests {
             .expect("failed send must buffer the payload");
 
         assert_eq!(
-            buffered_arn,
-            "arn:aws:lambda:us-east-1:999:function:global-fallback",
+            buffered_arn, "arn:aws:lambda:us-east-1:999:function:global-fallback",
             "must use the global fallback ARN when per-request ARN is empty"
         );
 
@@ -1982,20 +2120,23 @@ mod tests {
         let request_id = "stale-req-send-failure";
         let arn = "arn:aws:lambda:us-east-1:123:function:stale-fn".to_string();
 
-        REQUEST_DATA.insert(request_id.to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext {
-                request_id: request_id.to_string(),
-                invoked_function_arn: arn.clone(),
-                trace_id: None,
-            })),
-            agent_buffer: Arc::new(Mutex::new(vec![vec![9, 8, 7]])), // non-empty so send is attempted
-            pending_report: None,
-            creation_invocation: 0,
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-            invoked_function_arn: arn,
-        });
+        REQUEST_DATA.insert(
+            request_id.to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext {
+                    request_id: request_id.to_string(),
+                    invoked_function_arn: arn.clone(),
+                    trace_id: None,
+                })),
+                agent_buffer: Arc::new(Mutex::new(vec![vec![9, 8, 7]])), // non-empty so send is attempted
+                pending_report: None,
+                creation_invocation: 0,
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+                invoked_function_arn: arn,
+            },
+        );
 
         // Advance counter to make the entry stale (>= 5 invocations old)
         for _ in 0..5 {
@@ -2029,16 +2170,19 @@ mod tests {
     fn get_runtime_done_elapsed_ms_is_none_before_runtime_done_fires() {
         clear_request_state();
         let request_id = "rtd-elapsed-not-fired";
-        REQUEST_DATA.insert(request_id.to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: Arc::new(Mutex::new(Vec::new())),
-            pending_report: None,
-            creation_invocation: current_invocation_count(),
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-            invoked_function_arn: String::new(),
-        });
+        REQUEST_DATA.insert(
+            request_id.to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                pending_report: None,
+                creation_invocation: current_invocation_count(),
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+                invoked_function_arn: String::new(),
+            },
+        );
 
         assert!(
             get_runtime_done_elapsed_ms(request_id).is_none(),
@@ -2060,16 +2204,19 @@ mod tests {
     fn record_runtime_done_sets_timestamp_and_notifies_existing_request() {
         clear_request_state();
         let request_id = "rtd-record-existing";
-        REQUEST_DATA.insert(request_id.to_string(), RequestData {
-            context: Arc::new(Mutex::new(InvocationContext::default())),
-            agent_buffer: Arc::new(Mutex::new(Vec::new())),
-            pending_report: None,
-            creation_invocation: current_invocation_count(),
-            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
-            invoked_function_arn: String::new(),
-        });
+        REQUEST_DATA.insert(
+            request_id.to_string(),
+            RequestData {
+                context: Arc::new(Mutex::new(InvocationContext::default())),
+                agent_buffer: Arc::new(Mutex::new(Vec::new())),
+                pending_report: None,
+                creation_invocation: current_invocation_count(),
+                runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+                runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+                invoked_function_arn: String::new(),
+            },
+        );
 
         record_runtime_done(request_id);
 
@@ -2135,7 +2282,9 @@ mod degraded_mode_questions_tests {
     use crate::config::deployment::{DeploymentContext, TelemetryMode};
     use crate::request::*;
 
-    const NORMAL: DeploymentContext = DeploymentContext::Normal { mode: TelemetryMode::Serverless };
+    const NORMAL: DeploymentContext = DeploymentContext::Normal {
+        mode: TelemetryMode::Serverless,
+    };
     const LMI: DeploymentContext = DeploymentContext::Lmi;
 
     #[test]

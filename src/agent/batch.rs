@@ -14,16 +14,12 @@
 //! - `AGENT_BATCH_BUFFER`: Stores batched agent payloads with optional `platform.report`
 //! - `BATCH_META`: Tracks batch metadata (count, oldest timestamp)
 
-use std::sync::{Arc, Mutex};
-use once_cell::sync::Lazy;
 use dashmap::DashMap;
+use once_cell::sync::Lazy;
+use std::sync::{Arc, Mutex};
 use tracing::{debug, error, info, warn};
 
-use crate::{
-    config::ExtensionConfig,
-    newrelic::client::NewRelicClient,
-    EXTENSION_VERSION,
-};
+use crate::{config::ExtensionConfig, newrelic::client::NewRelicClient, EXTENSION_VERSION};
 
 /// Batched agent payload with optional platform.report line.
 ///
@@ -52,11 +48,12 @@ pub static AGENT_BATCH_BUFFER: Lazy<Arc<DashMap<String, BatchedAgentPayload>>> =
     Lazy::new(|| Arc::new(DashMap::new()));
 
 /// Global batch metadata for tracking thresholds
-pub static BATCH_META: Lazy<Arc<Mutex<BatchMetadata>>> =
-    Lazy::new(|| Arc::new(Mutex::new(BatchMetadata {
+pub static BATCH_META: Lazy<Arc<Mutex<BatchMetadata>>> = Lazy::new(|| {
+    Arc::new(Mutex::new(BatchMetadata {
         agent_count: 0,
         oldest_timestamp: None,
-    })));
+    }))
+});
 
 /// Add an agent payload to the batch buffer, keyed by `request_id`.
 ///
@@ -72,7 +69,13 @@ pub fn add_to_batch(
     report_line: Option<String>,
     arn: String,
 ) {
-    insert_into_batch(request_id, Arc::new(agent_bytes), report_line, arn, chrono::Utc::now());
+    insert_into_batch(
+        request_id,
+        Arc::new(agent_bytes),
+        report_line,
+        arn,
+        chrono::Utc::now(),
+    );
 }
 
 /// Shared by `add_to_batch` and the re-queue of unsent chunks. A re-queued payload keeps its original
@@ -112,7 +115,10 @@ fn insert_into_batch(
                 meta.oldest_timestamp = Some(timestamp);
             }
         }
-        debug!("Added agent payload to batch (requests buffered: {})", meta.agent_count);
+        debug!(
+            "Added agent payload to batch (requests buffered: {})",
+            meta.agent_count
+        );
     }
 }
 
@@ -125,7 +131,10 @@ pub fn should_send_batch_by_threshold() -> bool {
         .count();
 
     if count_with_reports >= 3 {
-        debug!("Batch threshold reached: {} agent payloads with report lines", count_with_reports);
+        debug!(
+            "Batch threshold reached: {} agent payloads with report lines",
+            count_with_reports
+        );
         return true;
     }
 
@@ -135,7 +144,10 @@ pub fn should_send_batch_by_threshold() -> bool {
 /// Get all batched payloads and clear the buffer.
 /// Entries are removed one by one, so a payload added while this runs stays in the buffer for the next call.
 pub fn get_and_clear_batch() -> Vec<BatchedAgentPayload> {
-    let keys: Vec<String> = AGENT_BATCH_BUFFER.iter().map(|entry| entry.key().clone()).collect();
+    let keys: Vec<String> = AGENT_BATCH_BUFFER
+        .iter()
+        .map(|entry| entry.key().clone())
+        .collect();
     let items: Vec<BatchedAgentPayload> = keys
         .into_iter()
         .filter_map(|key| AGENT_BATCH_BUFFER.remove(&key).map(|(_, item)| item))
@@ -236,7 +248,9 @@ pub async fn send_batched_payloads_with_reports_only(
 
     // Get version info once for appending to all payloads (serverless mode only)
     let version_info = if !config.new_relic.apm_lambda_mode {
-        Some(crate::version::VersionInfo::get_or_detect(config.new_relic.layer_version.clone()))
+        Some(crate::version::VersionInfo::get_or_detect(
+            config.new_relic.layer_version.clone(),
+        ))
     } else {
         None
     };
@@ -258,7 +272,9 @@ pub async fn send_batched_payloads_with_reports_only(
         }
     }
 
-    let Some(most_recent) = batch_items.last() else { return };
+    let Some(most_recent) = batch_items.last() else {
+        return;
+    };
 
     let entry = serde_json::json!({
         "logEvents": log_events,
@@ -282,9 +298,15 @@ pub async fn send_batched_payloads_with_reports_only(
     let payload_json = payload.to_string();
 
     // Send to New Relic with retries
-    match newrelic_client.send_agent_payload(&config, &payload_json).await {
+    match newrelic_client
+        .send_agent_payload(&config, &payload_json)
+        .await
+    {
         Ok(_) => {
-            info!("Successfully sent batch of {} payloads with report lines", batch_items.len());
+            info!(
+                "Successfully sent batch of {} payloads with report lines",
+                batch_items.len()
+            );
             // Only remove from buffer AFTER successful send (prevent data loss)
             clear_batch_with_reports(&batch_items);
         }
@@ -307,7 +329,7 @@ pub async fn send_all_pending_payloads(
     config: Arc<ExtensionConfig>,
     log_processor: Option<&Arc<crate::logs::processor::LogProcessor>>,
 ) {
-    use crate::request::{REQUEST_DATA, get_request_context, remove_pending_report};
+    use crate::request::{get_request_context, remove_pending_report, REQUEST_DATA};
 
     debug!("Pending payloads: Collecting all pending telemetry payloads");
 
@@ -315,7 +337,10 @@ pub async fn send_all_pending_payloads(
 
     // 1. Collect from AGENT_BATCH_BUFFER (already batched payloads)
     let batched_items = get_and_clear_batch();
-    debug!("Pending payloads: Found {} payloads in batch buffer", batched_items.len());
+    debug!(
+        "Pending payloads: Found {} payloads in batch buffer",
+        batched_items.len()
+    );
     all_payloads.extend(batched_items);
 
     // 2. Collect from REQUEST_DATA (late/unbatched payloads)
@@ -333,7 +358,11 @@ pub async fn send_all_pending_payloads(
             };
 
             if !payloads.is_empty() {
-                debug!("Pending payloads: Found {} unbatched payload(s) for request: {}", payloads.len(), request_id);
+                debug!(
+                    "Pending payloads: Found {} unbatched payload(s) for request: {}",
+                    payloads.len(),
+                    request_id
+                );
 
                 // Get report line if available
                 let report_line = remove_pending_report(&request_id);
@@ -367,7 +396,10 @@ pub async fn send_all_pending_payloads(
         return;
     }
 
-    debug!("Pending payloads: Total {} payload(s) to send", all_payloads.len());
+    debug!(
+        "Pending payloads: Total {} payload(s) to send",
+        all_payloads.len()
+    );
 
     // Last chance to stamp trace.id: a request whose payload never paired before
     // shutdown still has logs held in pending_logs. Extract its trace here so those
@@ -380,9 +412,7 @@ pub async fn send_all_pending_payloads(
                     if let Ok(Some(trace_id)) =
                         crate::trace::extract_trace_id_from_payload(payload_bytes)
                     {
-                        let _ = lp
-                            .on_trace_id_extracted(&item.request_id, &trace_id)
-                            .await;
+                        let _ = lp.on_trace_id_extracted(&item.request_id, &trace_id).await;
                         break; // one trace.id per request is enough
                     }
                 }
@@ -399,7 +429,11 @@ pub async fn send_all_pending_payloads(
 
     // 4. Send each chunk
     for (idx, chunk_items) in chunks.into_iter().enumerate() {
-        debug!("Pending payloads: Sending chunk {} with {} payload(s)", idx + 1, chunk_items.len());
+        debug!(
+            "Pending payloads: Sending chunk {} with {} payload(s)",
+            idx + 1,
+            chunk_items.len()
+        );
 
         // Pre-allocate capacity: each item needs 1-2 log events (agent + optional report)
         let mut log_events = Vec::with_capacity(chunk_items.len() * 2);
@@ -408,7 +442,9 @@ pub async fn send_all_pending_payloads(
             push_agent_log_events(&mut log_events, item);
         }
 
-        let Some(most_recent) = chunk_items.last() else { continue };
+        let Some(most_recent) = chunk_items.last() else {
+            continue;
+        };
 
         let entry = serde_json::json!({
             "logEvents": log_events,
@@ -430,11 +466,18 @@ pub async fn send_all_pending_payloads(
 
         let payload_json = payload.to_string();
 
-        if let Err(e) = newrelic_client.send_agent_payload(&config, &payload_json).await {
+        if let Err(e) = newrelic_client
+            .send_agent_payload(&config, &payload_json)
+            .await
+        {
             error!("Pending payloads: Failed to send chunk {}: {}", idx + 1, e);
             requeue_chunk(chunk_items);
         } else {
-            info!("Pending payloads: Successfully sent chunk {} with {} payload(s)", idx + 1, chunk_items.len());
+            info!(
+                "Pending payloads: Successfully sent chunk {} with {} payload(s)",
+                idx + 1,
+                chunk_items.len()
+            );
         }
     }
 
@@ -445,7 +488,13 @@ pub async fn send_all_pending_payloads(
 fn requeue_chunk(chunk_items: Vec<BatchedAgentPayload>) {
     for item in chunk_items {
         for payload_bytes in item.agent_payload_bytes {
-            insert_into_batch(item.request_id.clone(), payload_bytes, item.report_line.clone(), item.invoked_function_arn.clone(), item.timestamp);
+            insert_into_batch(
+                item.request_id.clone(),
+                payload_bytes,
+                item.report_line.clone(),
+                item.invoked_function_arn.clone(),
+                item.timestamp,
+            );
         }
     }
 }
@@ -470,7 +519,11 @@ pub(crate) fn split_into_chunks(
         // Check if adding this item would exceed max_size
         if current_size + item_size + base_overhead > max_size && !current_chunk.is_empty() {
             // Start a new chunk
-            debug!("Splitting chunk at {} bytes with {} items", current_size, current_chunk.len());
+            debug!(
+                "Splitting chunk at {} bytes with {} items",
+                current_size,
+                current_chunk.len()
+            );
             chunks.push(current_chunk);
             current_chunk = Vec::new();
             current_size = 0;
@@ -537,7 +590,10 @@ pub async fn cleanup_old_batch_entries(
         return;
     }
 
-    debug!("Periodic cleanup: Found {} old batch entries to send and remove", old_entries.len());
+    debug!(
+        "Periodic cleanup: Found {} old batch entries to send and remove",
+        old_entries.len()
+    );
 
     // Send the old entries to New Relic (even without report lines - don't lose telemetry!)
     // Pre-allocate capacity: each item needs 1-2 log events (agent + optional report)
@@ -547,7 +603,9 @@ pub async fn cleanup_old_batch_entries(
         push_agent_log_events(&mut log_events, item);
     }
 
-    let Some(most_recent) = old_entries.last() else { return };
+    let Some(most_recent) = old_entries.last() else {
+        return;
+    };
 
     let entry = serde_json::json!({
         "logEvents": log_events,
@@ -570,10 +628,16 @@ pub async fn cleanup_old_batch_entries(
     let payload_json = payload.to_string();
 
     // Send to New Relic before removing
-    if let Err(e) = newrelic_client.send_agent_payload(&config, &payload_json).await {
+    if let Err(e) = newrelic_client
+        .send_agent_payload(&config, &payload_json)
+        .await
+    {
         error!("Periodic cleanup: Failed to send old batch entries: {}", e);
     } else {
-        info!("Periodic cleanup: Successfully sent {} old batch entries", old_entries.len());
+        info!(
+            "Periodic cleanup: Successfully sent {} old batch entries",
+            old_entries.len()
+        );
     }
 
     // Now remove the old entries from buffer
@@ -588,8 +652,15 @@ pub async fn cleanup_old_batch_entries(
         meta.oldest_timestamp = if final_count == 0 {
             None
         } else {
-            AGENT_BATCH_BUFFER.iter().map(|entry| entry.value().timestamp).min()
+            AGENT_BATCH_BUFFER
+                .iter()
+                .map(|entry| entry.value().timestamp)
+                .min()
         };
-        debug!("Periodic cleanup: Removed {} old entries (remaining in buffer: {})", old_entries.len(), final_count);
+        debug!(
+            "Periodic cleanup: Removed {} old entries (remaining in buffer: {})",
+            old_entries.len(),
+            final_count
+        );
     }
 }

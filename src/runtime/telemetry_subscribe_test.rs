@@ -19,7 +19,8 @@
 //! `AWS_LAMBDA_RUNTIME_API` at the process level.
 
 use super::{
-    subscribe_or_degrade, subscribe_to_telemetry, TelemetrySchema, TelemetrySubscriptionError, TELEMETRY_API_VERSION,
+    subscribe_or_degrade, subscribe_to_telemetry, TelemetrySchema, TelemetrySubscriptionError,
+    TELEMETRY_API_VERSION,
 };
 use serial_test::serial;
 use wiremock::matchers::{body_partial_json, header, method, path};
@@ -424,7 +425,10 @@ async fn subscribe_does_not_fall_back_when_2022_also_400() {
 
     match result {
         Err(TelemetrySubscriptionError::Rejected {
-            status, schema, body, ..
+            status,
+            schema,
+            body,
+            ..
         }) => {
             assert_eq!(status, 400);
             assert_eq!(schema, TelemetrySchema::V2022_07_01);
@@ -597,15 +601,20 @@ async fn degrade_after_subscribing(server: &MockServer, listener: Option<std::ne
 async fn subscribe_or_degrade_switches_to_degraded_mode_when_subscription_fails() {
     crate::request::set_telemetry_api_unavailable(false);
     let server = MockServer::start().await;
-    Mock::given(method("PUT")).and(path(TELEMETRY_PATH))
+    Mock::given(method("PUT"))
+        .and(path(TELEMETRY_PATH))
         .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
-        .mount(&server).await;
+        .mount(&server)
+        .await;
 
     degrade_after_subscribing(&server, Some(listener_addr())).await;
 
     let degraded = crate::request::telemetry_api_unavailable();
     crate::request::set_telemetry_api_unavailable(false);
-    assert!(degraded, "a failed subscription must switch the extension to degraded mode");
+    assert!(
+        degraded,
+        "a failed subscription must switch the extension to degraded mode"
+    );
 }
 
 #[tokio::test]
@@ -613,9 +622,11 @@ async fn subscribe_or_degrade_switches_to_degraded_mode_when_subscription_fails(
 async fn subscribe_or_degrade_keeps_normal_mode_when_subscription_succeeds() {
     crate::request::set_telemetry_api_unavailable(false);
     let server = MockServer::start().await;
-    Mock::given(method("PUT")).and(path(TELEMETRY_PATH))
+    Mock::given(method("PUT"))
+        .and(path(TELEMETRY_PATH))
         .respond_with(ResponseTemplate::new(200))
-        .mount(&server).await;
+        .mount(&server)
+        .await;
 
     degrade_after_subscribing(&server, Some(listener_addr())).await;
 
@@ -630,6 +641,16 @@ async fn subscribe_or_degrade_does_not_call_the_telemetry_api_without_a_listener
 
     degrade_after_subscribing(&server, None).await;
 
-    assert!(server.received_requests().await.expect("recorded requests").is_empty(), "no listener, nothing to subscribe");
-    assert!(!crate::request::telemetry_api_unavailable(), "degraded mode was already set when the bind failed");
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .is_empty(),
+        "no listener, nothing to subscribe"
+    );
+    assert!(
+        !crate::request::telemetry_api_unavailable(),
+        "degraded mode was already set when the bind failed"
+    );
 }

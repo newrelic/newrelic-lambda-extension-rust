@@ -57,7 +57,8 @@ fn test_build_proxy_empty_url() {
 #[test]
 fn test_send_error_display_network() {
     let inner = reqwest::Client::builder()
-        .build().unwrap()
+        .build()
+        .unwrap()
         .get("http://[::1]:1/bad")
         .header("bad\nheader", "value")
         .build()
@@ -95,28 +96,53 @@ fn test_send_error_debug_impl() {
 fn test_get_growing_backoff_delay_schedule() {
     // 200ms for attempts 1-3, doubling every 3 attempts, capped at 3s.
     for attempt in 1..=3 {
-        assert_eq!(get_growing_backoff_delay(attempt), std::time::Duration::from_millis(200));
+        assert_eq!(
+            get_growing_backoff_delay(attempt),
+            std::time::Duration::from_millis(200)
+        );
     }
     for attempt in 4..=6 {
-        assert_eq!(get_growing_backoff_delay(attempt), std::time::Duration::from_millis(400));
+        assert_eq!(
+            get_growing_backoff_delay(attempt),
+            std::time::Duration::from_millis(400)
+        );
     }
     for attempt in 7..=9 {
-        assert_eq!(get_growing_backoff_delay(attempt), std::time::Duration::from_millis(800));
+        assert_eq!(
+            get_growing_backoff_delay(attempt),
+            std::time::Duration::from_millis(800)
+        );
     }
     for attempt in 10..=12 {
-        assert_eq!(get_growing_backoff_delay(attempt), std::time::Duration::from_millis(1600));
+        assert_eq!(
+            get_growing_backoff_delay(attempt),
+            std::time::Duration::from_millis(1600)
+        );
     }
     // Stage caps at 4 (3000ms) from attempt 13 onward, including well past 20.
     for attempt in [13, 14, 15, 20, 100] {
-        assert_eq!(get_growing_backoff_delay(attempt), std::time::Duration::from_millis(3000));
+        assert_eq!(
+            get_growing_backoff_delay(attempt),
+            std::time::Duration::from_millis(3000)
+        );
     }
 }
 
 #[test]
 fn test_retry_allowed_none_budget_uses_fixed_count() {
     // Unset env var: unchanged fixed-retry-count behavior, budget/elapsed ignored.
-    assert!(retry_allowed(0, std::time::Duration::from_secs(999), None, 3));
-    assert!(retry_allowed(2, std::time::Duration::from_secs(999), None, 3));
+    assert!(retry_allowed(
+        0,
+        std::time::Duration::from_secs(999),
+        None,
+        3
+    ));
+    assert!(retry_allowed(
+        2,
+        std::time::Duration::from_secs(999),
+        None,
+        3
+    ));
     assert!(!retry_allowed(3, std::time::Duration::ZERO, None, 3));
 }
 
@@ -124,19 +150,49 @@ fn test_retry_allowed_none_budget_uses_fixed_count() {
 fn test_retry_allowed_some_budget_uses_elapsed_time() {
     let budget = Some(std::time::Duration::from_secs(10));
     // Under budget, few retries so far -> allowed regardless of max_retries.
-    assert!(retry_allowed(5, std::time::Duration::from_secs(5), budget, 3));
+    assert!(retry_allowed(
+        5,
+        std::time::Duration::from_secs(5),
+        budget,
+        3
+    ));
     // Budget elapsed -> not allowed even with few retries.
-    assert!(!retry_allowed(1, std::time::Duration::from_secs(10), budget, 3));
-    assert!(!retry_allowed(1, std::time::Duration::from_secs(11), budget, 3));
+    assert!(!retry_allowed(
+        1,
+        std::time::Duration::from_secs(10),
+        budget,
+        3
+    ));
+    assert!(!retry_allowed(
+        1,
+        std::time::Duration::from_secs(11),
+        budget,
+        3
+    ));
 }
 
 #[test]
 fn test_retry_allowed_some_budget_caps_at_20_attempts() {
     // 20-attempt safety net fires even when the time budget hasn't elapsed.
     let budget = Some(std::time::Duration::from_secs(999));
-    assert!(retry_allowed(19, std::time::Duration::from_secs(1), budget, 3));
-    assert!(!retry_allowed(20, std::time::Duration::from_secs(1), budget, 3));
-    assert!(!retry_allowed(25, std::time::Duration::from_secs(1), budget, 3));
+    assert!(retry_allowed(
+        19,
+        std::time::Duration::from_secs(1),
+        budget,
+        3
+    ));
+    assert!(!retry_allowed(
+        20,
+        std::time::Duration::from_secs(1),
+        budget,
+        3
+    ));
+    assert!(!retry_allowed(
+        25,
+        std::time::Duration::from_secs(1),
+        budget,
+        3
+    ));
 }
 
 #[test]
@@ -179,10 +235,17 @@ fn test_common_log_attrs_include_aws_log_group_derived_from_function_name() {
     config.aws.function_name = "my-function".to_string();
 
     let client = NewRelicClient::new(&config);
-    let common_json = client.get_or_build_common_json(&config, "arn:aws:lambda:us-east-1:123456789012:function:my-function");
+    let common_json = client.get_or_build_common_json(
+        &config,
+        "arn:aws:lambda:us-east-1:123456789012:function:my-function",
+    );
 
-    let parsed: serde_json::Value = serde_json::from_str(&common_json).expect("common attrs must be valid JSON");
-    assert_eq!(parsed["aws.logGroup"], serde_json::json!("/aws/lambda/my-function"));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&common_json).expect("common attrs must be valid JSON");
+    assert_eq!(
+        parsed["aws.logGroup"],
+        serde_json::json!("/aws/lambda/my-function")
+    );
     // Sanity check: added alongside faas.name, not instead of it.
     assert_eq!(parsed["faas.name"], serde_json::json!("my-function"));
 }
@@ -193,9 +256,13 @@ fn test_common_log_attrs_omit_aws_log_group_when_function_name_unresolved() {
     let config = crate::config::ExtensionConfig::default();
 
     let client = NewRelicClient::new(&config);
-    let common_json = client.get_or_build_common_json(&config, "arn:aws:lambda:us-east-1:123456789012:function:placeholder");
+    let common_json = client.get_or_build_common_json(
+        &config,
+        "arn:aws:lambda:us-east-1:123456789012:function:placeholder",
+    );
 
-    let parsed: serde_json::Value = serde_json::from_str(&common_json).expect("common attrs must be valid JSON");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&common_json).expect("common attrs must be valid JSON");
     assert!(parsed.get("aws.logGroup").is_none());
 }
 
@@ -203,7 +270,9 @@ fn test_common_log_attrs_omit_aws_log_group_when_function_name_unresolved() {
 #[serial]
 async fn test_common_log_attrs_include_aws_log_stream_when_captured_from_telemetry() {
     {
-        let mut guard = crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM.write().await;
+        let mut guard = crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM
+            .write()
+            .await;
         *guard = Some("2026/09/07/[$LATEST]abcdef".to_string());
     }
 
@@ -211,12 +280,21 @@ async fn test_common_log_attrs_include_aws_log_stream_when_captured_from_telemet
     config.aws.function_name = "my-function".to_string();
 
     let client = NewRelicClient::new(&config);
-    let common_json = client.get_or_build_common_json(&config, "arn:aws:lambda:us-east-1:123456789012:function:log-stream-set");
+    let common_json = client.get_or_build_common_json(
+        &config,
+        "arn:aws:lambda:us-east-1:123456789012:function:log-stream-set",
+    );
 
-    let parsed: serde_json::Value = serde_json::from_str(&common_json).expect("common attrs must be valid JSON");
-    assert_eq!(parsed["aws.logStream"], serde_json::json!("2026/09/07/[$LATEST]abcdef"));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&common_json).expect("common attrs must be valid JSON");
+    assert_eq!(
+        parsed["aws.logStream"],
+        serde_json::json!("2026/09/07/[$LATEST]abcdef")
+    );
 
-    let mut guard = crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM.write().await;
+    let mut guard = crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM
+        .write()
+        .await;
     *guard = None;
 }
 
@@ -224,7 +302,9 @@ async fn test_common_log_attrs_include_aws_log_stream_when_captured_from_telemet
 #[serial]
 async fn test_common_log_attrs_omit_aws_log_stream_when_not_yet_captured() {
     {
-        let mut guard = crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM.write().await;
+        let mut guard = crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM
+            .write()
+            .await;
         *guard = None;
     }
 
@@ -232,9 +312,13 @@ async fn test_common_log_attrs_omit_aws_log_stream_when_not_yet_captured() {
     config.aws.function_name = "my-function".to_string();
 
     let client = NewRelicClient::new(&config);
-    let common_json = client.get_or_build_common_json(&config, "arn:aws:lambda:us-east-1:123456789012:function:log-stream-unset");
+    let common_json = client.get_or_build_common_json(
+        &config,
+        "arn:aws:lambda:us-east-1:123456789012:function:log-stream-unset",
+    );
 
-    let parsed: serde_json::Value = serde_json::from_str(&common_json).expect("common attrs must be valid JSON");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&common_json).expect("common attrs must be valid JSON");
     assert!(parsed.get("aws.logStream").is_none());
 }
 
@@ -253,7 +337,9 @@ async fn test_common_log_attrs_per_arn_cache_locks_in_first_seen_log_stream() {
     // for a bug (or silently break the caching without noticing the behavior
     // change).
     {
-        let mut guard = crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM.write().await;
+        let mut guard = crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM
+            .write()
+            .await;
         *guard = Some("2026/09/08/[$LATEST]first".to_string());
     }
 
@@ -264,10 +350,15 @@ async fn test_common_log_attrs_per_arn_cache_locks_in_first_seen_log_stream() {
 
     let first_json = client.get_or_build_common_json(&config, arn);
     let first: serde_json::Value = serde_json::from_str(&first_json).expect("valid JSON");
-    assert_eq!(first["aws.logStream"], serde_json::json!("2026/09/08/[$LATEST]first"));
+    assert_eq!(
+        first["aws.logStream"],
+        serde_json::json!("2026/09/08/[$LATEST]first")
+    );
 
     {
-        let mut guard = crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM.write().await;
+        let mut guard = crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM
+            .write()
+            .await;
         *guard = Some("2026/09/08/[$LATEST]second".to_string());
     }
 
@@ -279,7 +370,9 @@ async fn test_common_log_attrs_per_arn_cache_locks_in_first_seen_log_stream() {
         "per-ARN cache hit must return the ORIGINALLY cached value, not the updated global"
     );
 
-    let mut guard = crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM.write().await;
+    let mut guard = crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM
+        .write()
+        .await;
     *guard = None;
 }
 
@@ -302,7 +395,11 @@ async fn test_send_logs_empty_batch_returns_ok() {
     let config = crate::config::ExtensionConfig::default();
     let client = NewRelicClient::new(&config);
     let result = client
-        .send_logs(&config, &[], "arn:aws:lambda:us-east-1:123456789012:function:f")
+        .send_logs(
+            &config,
+            &[],
+            "arn:aws:lambda:us-east-1:123456789012:function:f",
+        )
         .await;
     assert!(result.is_ok());
 }
@@ -317,7 +414,11 @@ async fn test_send_logs_no_license_key_returns_ok() {
         attributes: serde_json::Map::new(),
     }];
     let result = client
-        .send_logs(&config, &batch, "arn:aws:lambda:us-east-1:123456789012:function:f")
+        .send_logs(
+            &config,
+            &batch,
+            "arn:aws:lambda:us-east-1:123456789012:function:f",
+        )
         .await;
     assert!(result.is_ok());
 }
@@ -377,7 +478,11 @@ async fn test_send_logs_success_small_body() {
         attributes: serde_json::Map::new(),
     }];
     let result = client
-        .send_logs(&config, &batch, "arn:aws:lambda:us-east-1:123456789012:function:f")
+        .send_logs(
+            &config,
+            &batch,
+            "arn:aws:lambda:us-east-1:123456789012:function:f",
+        )
         .await;
     assert!(result.is_ok());
 }
@@ -441,7 +546,11 @@ async fn test_send_logs_client_error_returns_client_rejected() {
         attributes: serde_json::Map::new(),
     }];
     let result = client
-        .send_logs(&config, &batch, "arn:aws:lambda:us-east-1:123456789012:function:f")
+        .send_logs(
+            &config,
+            &batch,
+            "arn:aws:lambda:us-east-1:123456789012:function:f",
+        )
         .await;
     assert!(
         matches!(result, Err(SendError::ClientRejected { status: 413 })),
@@ -476,7 +585,11 @@ async fn test_send_logs_connect_failure_flips_post_quantum_tls_fallback_flag() {
         attributes: serde_json::Map::new(),
     }];
     let result = client
-        .send_logs(&config, &batch, "arn:aws:lambda:us-east-1:123456789012:function:f")
+        .send_logs(
+            &config,
+            &batch,
+            "arn:aws:lambda:us-east-1:123456789012:function:f",
+        )
         .await;
 
     assert!(matches!(result, Err(SendError::Network(_))));
@@ -511,7 +624,11 @@ async fn test_send_logs_server_error_returns_server_exhausted() {
         attributes: serde_json::Map::new(),
     }];
     let result = client
-        .send_logs(&config, &batch, "arn:aws:lambda:us-east-1:123456789012:function:f")
+        .send_logs(
+            &config,
+            &batch,
+            "arn:aws:lambda:us-east-1:123456789012:function:f",
+        )
         .await;
     assert!(
         matches!(result, Err(SendError::ServerExhausted { status: 503 })),
@@ -535,7 +652,11 @@ async fn test_send_logs_network_error_returns_network_err() {
         attributes: serde_json::Map::new(),
     }];
     let result = client
-        .send_logs(&config, &batch, "arn:aws:lambda:us-east-1:123456789012:function:f")
+        .send_logs(
+            &config,
+            &batch,
+            "arn:aws:lambda:us-east-1:123456789012:function:f",
+        )
         .await;
     assert!(
         matches!(result, Err(SendError::Network(_))),
@@ -658,10 +779,15 @@ fn test_get_or_build_common_json_with_version_tags() {
 fn redact_secrets_masks_every_secret_and_drops_url_queries() {
     let body = "echo POST /agent_listener/invoke_raw_method?license_key=NRAK-SECRET123&run_id=RUN42 Api-Key: NRAK-SECRET123 NR-Session: RUN42";
     let out = redact_secrets(body, &["NRAK-SECRET123", "RUN42", ""]);
-    assert!(!out.contains("NRAK-SECRET123") && !out.contains("RUN42") && !out.contains("license_key"), "leaked: {out}");
+    assert!(
+        !out.contains("NRAK-SECRET123") && !out.contains("RUN42") && !out.contains("license_key"),
+        "leaked: {out}"
+    );
     assert_eq!(out, "echo POST /agent_listener/invoke_raw_method?[query removed] Api-Key: [REDACTED] NR-Session: [REDACTED]");
     // An altered (e.g. percent-encoded) key is still dropped with the query string.
-    assert!(!redact_secrets("GET /x?license_key=NRAK%2DSECRET", &["NRAK-SECRET"]).contains("SECRET"));
+    assert!(
+        !redact_secrets("GET /x?license_key=NRAK%2DSECRET", &["NRAK-SECRET"]).contains("SECRET")
+    );
     // percent-encoded form outside a query is masked too
     assert!(!redact_secrets("echo NRAK%2DSECRET%2Fx", &["NRAK-SECRET/x"]).contains("SECRET"));
     assert_eq!(redact_secrets("plain body", &[""]), "plain body");
@@ -669,15 +795,26 @@ fn redact_secrets_masks_every_secret_and_drops_url_queries() {
 
 #[test]
 fn host_of_returns_host_and_port_only() {
-    assert_eq!(host_of("https://collector.newrelic.com/agent_listener/invoke_raw_method?license_key=KEY#f"), "collector.newrelic.com");
-    assert_eq!(host_of("http://127.0.0.1:9001/2020-01-01/extension/event/next"), "127.0.0.1:9001");
+    assert_eq!(
+        host_of(
+            "https://collector.newrelic.com/agent_listener/invoke_raw_method?license_key=KEY#f"
+        ),
+        "collector.newrelic.com"
+    );
+    assert_eq!(
+        host_of("http://127.0.0.1:9001/2020-01-01/extension/event/next"),
+        "127.0.0.1:9001"
+    );
     assert_eq!(host_of("not a url"), "unknown host");
 }
 
 #[test]
 fn bare_host_drops_scheme_credentials_and_path() {
     for (url, host) in [
-        ("http://user:pass@proxy.internal:8080", "proxy.internal:8080"),
+        (
+            "http://user:pass@proxy.internal:8080",
+            "proxy.internal:8080",
+        ),
         ("https://admin:s3cret!@proxy:3128/path?x=1", "proxy:3128"),
         ("socks5://svc:P@$$w0rd@socks-proxy:1080", "socks-proxy:1080"),
         ("user:pass@proxy:8080", "proxy:8080"),
@@ -693,7 +830,12 @@ fn bare_host_drops_scheme_credentials_and_path() {
 #[test]
 fn bare_host_never_returns_part_of_a_password_with_reserved_characters() {
     // An unencoded `/`, `?` or `#` in the password used to cut the authority early and log `user:pa`.
-    for url in ["http://user:pa/ss@proxy:8080", "http://user:p?w@proxy", "http://user:pa#ss@proxy", "user:p/w@host:80"] {
+    for url in [
+        "http://user:pa/ss@proxy:8080",
+        "http://user:p?w@proxy",
+        "http://user:pa#ss@proxy",
+        "user:p/w@host:80",
+    ] {
         let out = bare_host(url);
         assert_eq!(out, "<unparseable URL>", "input {url}");
     }
@@ -707,8 +849,14 @@ async fn error_chain_keeps_the_real_cause_without_the_url() {
         .await
         .expect_err("closed port must fail");
     let chain = error_chain(&err.without_url());
-    assert!(chain.to_lowercase().contains("refused"), "cause lost: {chain}");
-    assert!(!chain.contains("SECRETKEY123") && !chain.contains("/agent_listener"), "url leaked: {chain}");
+    assert!(
+        chain.to_lowercase().contains("refused"),
+        "cause lost: {chain}"
+    );
+    assert!(
+        !chain.contains("SECRETKEY123") && !chain.contains("/agent_listener"),
+        "url leaked: {chain}"
+    );
 }
 
 #[test]
@@ -717,7 +865,10 @@ fn error_chain_removes_urls_that_a_deeper_cause_embeds() {
     struct Inner;
     impl std::fmt::Display for Inner {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "proxy https://u:p@proxy.example:3128/x?license_key=K refused")
+            write!(
+                f,
+                "proxy https://u:p@proxy.example:3128/x?license_key=K refused"
+            )
         }
     }
     impl std::error::Error for Inner {}
@@ -729,16 +880,27 @@ fn error_chain_removes_urls_that_a_deeper_cause_embeds() {
         }
     }
     impl std::error::Error for Outer {
-        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.0) }
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
     }
     let chain = error_chain(&Outer(Inner));
-    assert!(chain.contains("refused") && !chain.contains("http") && !chain.contains("license_key"), "{chain}");
+    assert!(
+        chain.contains("refused") && !chain.contains("http") && !chain.contains("license_key"),
+        "{chain}"
+    );
 }
 
 #[test]
 fn empty_license_key_env_is_treated_as_unset() {
-    assert_eq!(crate::config::clean_license_key(Some("  \n".to_string())), None);
-    assert_eq!(crate::config::clean_license_key(Some(" k ".to_string())), Some("k".to_string()));
+    assert_eq!(
+        crate::config::clean_license_key(Some("  \n".to_string())),
+        None
+    );
+    assert_eq!(
+        crate::config::clean_license_key(Some(" k ".to_string())),
+        Some("k".to_string())
+    );
     assert_eq!(crate::config::clean_license_key(None), None);
 }
 
@@ -754,7 +916,13 @@ fn redact_secrets_masks_a_key_containing_slash_plus_and_equals() {
         "GET /x?license_key=NRAK%2Fab%2Bcd%3Def%3D%3D&run=1 HTTP/1.1",
     ] {
         let out = redact_secrets(echoed, &[key]);
-        assert!(!out.contains("ab") && !out.contains("cd=") && !out.contains("%2B") && !out.contains("%2b"), "leaked: {echoed} -> {out}");
+        assert!(
+            !out.contains("ab")
+                && !out.contains("cd=")
+                && !out.contains("%2B")
+                && !out.contains("%2b"),
+            "leaked: {echoed} -> {out}"
+        );
     }
 }
 

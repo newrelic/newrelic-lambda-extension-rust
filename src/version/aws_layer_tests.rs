@@ -31,7 +31,11 @@ fn set_aws_env(endpoint: &str) {
     std::env::set_var("AWS_DEFAULT_REGION", "us-east-1");
     // Provide a CA bundle so the TLS trust store can initialize without
     // relying on native OS roots (which can fail in test environments).
-    for path in &["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"] {
+    for path in &[
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+    ] {
         if std::path::Path::new(path).exists() {
             std::env::set_var("AWS_CA_BUNDLE", path);
             break;
@@ -53,8 +57,8 @@ fn clear_aws_env() {
 #[tokio::test]
 #[serial]
 async fn fetch_layer_info_returns_newrelic_layer() {
-    use wiremock::{Mock, MockServer, ResponseTemplate};
     use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let mock = MockServer::start().await;
     Mock::given(method("GET"))
@@ -80,8 +84,8 @@ async fn fetch_layer_info_returns_newrelic_layer() {
 #[tokio::test]
 #[serial]
 async fn fetch_layer_info_fallback_to_first_layer() {
-    use wiremock::{Mock, MockServer, ResponseTemplate};
     use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let mock = MockServer::start().await;
     Mock::given(method("GET"))
@@ -107,8 +111,8 @@ async fn fetch_layer_info_fallback_to_first_layer() {
 #[tokio::test]
 #[serial]
 async fn fetch_layer_info_no_layers_returns_none() {
-    use wiremock::{Mock, MockServer, ResponseTemplate};
     use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let mock = MockServer::start().await;
     Mock::given(method("GET"))
@@ -132,8 +136,8 @@ async fn fetch_layer_info_no_layers_returns_none() {
 #[tokio::test]
 #[serial]
 async fn fetch_layer_info_api_error_returns_none() {
-    use wiremock::{Mock, MockServer, ResponseTemplate};
     use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let mock = MockServer::start().await;
     Mock::given(method("GET"))

@@ -51,7 +51,10 @@ pub static NORMAL_LAMBDA_LOG_STREAM: Lazy<Arc<RwLock<Option<String>>>> =
 /// container lifetime.
 #[must_use]
 pub fn try_read() -> Option<String> {
-    NORMAL_LAMBDA_LOG_STREAM.try_read().ok().and_then(|guard| guard.clone())
+    NORMAL_LAMBDA_LOG_STREAM
+        .try_read()
+        .ok()
+        .and_then(|guard| guard.clone())
 }
 
 #[cfg(test)]

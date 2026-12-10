@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! New Relic Lambda Extension Credentials Module
-//! 
+//!
 //! This module provides functionality to fetch the New Relic license key from:
 //! - Environment variables (NEW_RELIC_LICENSE_KEY)
 //! - AWS Secrets Manager (via NEW_RELIC_LICENSE_KEY_SECRET env var or configuration)
 //! - AWS Systems Manager Parameter Store (via NEW_RELIC_LICENSE_KEY_SSM_PARAMETER_NAME env var or configuration)
 
+use crate::config::Configuration;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
@@ -16,7 +17,6 @@ use aws_sdk_ssm::Client as SsmClient;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use tracing::{debug, info, warn};
-use crate::config::Configuration;
 
 pub(crate) const SYSTEM_BUNDLE_PATHS: &[&str] = &[
     "/etc/pki/tls/certs/ca-bundle.crt",
@@ -42,7 +42,9 @@ pub(crate) fn merge_ca_bundle_if_needed() {
         return;
     }
 
-    let system_bundle = SYSTEM_BUNDLE_PATHS.iter().find_map(|p| std::fs::read(p).ok());
+    let system_bundle = SYSTEM_BUNDLE_PATHS
+        .iter()
+        .find_map(|p| std::fs::read(p).ok());
     let system_bundle = match system_bundle {
         Some(b) => b,
         None => {
@@ -61,8 +63,14 @@ pub(crate) fn merge_ca_bundle_if_needed() {
         }
     };
 
-    if !custom_certs.windows(27).any(|w| w == b"-----BEGIN CERTIFICATE-----") {
-        warn!("SSL_CERT_FILE='{}' doesn't look like PEM — skipping merge", custom_path);
+    if !custom_certs
+        .windows(27)
+        .any(|w| w == b"-----BEGIN CERTIFICATE-----")
+    {
+        warn!(
+            "SSL_CERT_FILE='{}' doesn't look like PEM — skipping merge",
+            custom_path
+        );
         std::env::remove_var("SSL_CERT_FILE");
         return;
     }
@@ -76,7 +84,10 @@ pub(crate) fn merge_ca_bundle_if_needed() {
         Ok(()) => match std::fs::rename(&tmp_path, MERGED_BUNDLE_PATH) {
             Ok(()) => {
                 std::env::set_var("SSL_CERT_FILE", MERGED_BUNDLE_PATH);
-                info!("SSL_CERT_FILE: merged system CA bundle with '{}' into '{}'", custom_path, MERGED_BUNDLE_PATH);
+                info!(
+                    "SSL_CERT_FILE: merged system CA bundle with '{}' into '{}'",
+                    custom_path, MERGED_BUNDLE_PATH
+                );
             }
             Err(e) => {
                 warn!("Failed to rename temp CA bundle to '{}': {}; unsetting SSL_CERT_FILE so AWS SDK uses system CAs", MERGED_BUNDLE_PATH, e);
@@ -186,9 +197,11 @@ const ENV_LICENSE_KEY_SSM_PARAMETER: &str = "NEW_RELIC_LICENSE_KEY_SSM_PARAMETER
 /// Initialize AWS clients with maximum performance optimizations
 async fn initialize_aws_clients() -> Result<()> {
     use std::time::Duration;
-    
+
     if std::env::var("AWS_LAMBDA_RUNTIME_API").is_err() {
-        return Err(anyhow!("Not in AWS Lambda environment, skipping AWS client initialization"));
+        return Err(anyhow!(
+            "Not in AWS Lambda environment, skipping AWS client initialization"
+        ));
     }
 
     merge_ca_bundle_if_needed();
@@ -199,14 +212,12 @@ async fn initialize_aws_clients() -> Result<()> {
             .load()
             .await
     });
-    
-    let config = tokio::time::timeout(
-        Duration::from_millis(1000),
-        config_future
-    ).await
-    .map_err(|_| anyhow!("AWS config initialization timeout (1s)"))?
-    .map_err(|e| anyhow!("AWS config failed: {}", e))?;
-    
+
+    let config = tokio::time::timeout(Duration::from_millis(1000), config_future)
+        .await
+        .map_err(|_| anyhow!("AWS config initialization timeout (1s)"))?
+        .map_err(|e| anyhow!("AWS config failed: {}", e))?;
+
     let (secrets_result, ssm_result) = tokio::join!(
         tokio::spawn({
             let config = config.clone();
@@ -217,17 +228,20 @@ async fn initialize_aws_clients() -> Result<()> {
             async move { SsmClient::new(&config) }
         })
     );
-    
-    let secrets_manager = secrets_result.map_err(|e| anyhow!("Secrets Manager client failed: {}", e))?;
+
+    let secrets_manager =
+        secrets_result.map_err(|e| anyhow!("Secrets Manager client failed: {}", e))?;
     let ssm = ssm_result.map_err(|e| anyhow!("SSM client failed: {}", e))?;
-    
+
     let clients = AwsClients {
         secrets_manager: DefaultSecretsManager::new(secrets_manager),
         ssm: DefaultSsm::new(ssm),
     };
-    
-    AWS_CLIENTS.set(clients).map_err(|_| anyhow!("Failed to store AWS clients"))?;
-    
+
+    AWS_CLIENTS
+        .set(clients)
+        .map_err(|_| anyhow!("Failed to store AWS clients"))?;
+
     Ok(())
 }
 
@@ -236,9 +250,11 @@ async fn get_aws_clients() -> Result<&'static AwsClients> {
     if let Some(clients) = AWS_CLIENTS.get() {
         return Ok(clients);
     }
-    
+
     initialize_aws_clients().await?;
-    AWS_CLIENTS.get().ok_or_else(|| anyhow!("AWS clients not initialized"))
+    AWS_CLIENTS
+        .get()
+        .ok_or_else(|| anyhow!("AWS clients not initialized"))
 }
 
 /// Decode license key from JSON string
@@ -250,45 +266,53 @@ pub(crate) fn decode_license_key(raw_json: &str) -> Result<String> {
         if msg.starts_with("missing field") {
             anyhow!("malformed license key secret ({msg})")
         } else {
-            anyhow!("malformed license key secret (JSON {:?} error at line {} column {})", e.classify(), e.line(), e.column())
+            anyhow!(
+                "malformed license key secret (JSON {:?} error at line {} column {})",
+                e.classify(),
+                e.line(),
+                e.column()
+            )
         }
     })?;
     // A trailing newline/space in the stored secret would otherwise break every HTTP header.
-    let secret = LicenseKeySecret { license_key: secret.license_key.trim().to_string() };
+    let secret = LicenseKeySecret {
+        license_key: secret.license_key.trim().to_string(),
+    };
 
     if secret.license_key.is_empty() {
-        return Err(anyhow!("malformed license key secret; missing LicenseKey attribute"));
+        return Err(anyhow!(
+            "malformed license key secret; missing LicenseKey attribute"
+        ));
     }
-    
+
     Ok(secret.license_key)
 }
 
 /// Try to get license key from Secrets Manager
 async fn try_license_key_from_secret(secret_id: &str) -> Result<String> {
-    let clients = get_aws_clients().await
+    let clients = get_aws_clients()
+        .await
         .map_err(|_| anyhow!("Secrets Manager client not initialized"))?;
-    
 
-    
     let secret_string = clients.secrets_manager.get_secret_value(secret_id).await?;
-    
-    let license_key = decode_license_key(&secret_string)?;
-    
 
-    
+    let license_key = decode_license_key(&secret_string)?;
+
     Ok(license_key)
 }
 
 /// Try to get license key from SSM Parameter Store
 async fn try_license_key_from_ssm_parameter(parameter_name: &str) -> Result<String> {
-    let clients = get_aws_clients().await
+    let clients = get_aws_clients()
+        .await
         .map_err(|_| anyhow!("SSM client not initialized"))?;
-    
 
-    
-    let parameter_value = clients.ssm.get_parameter(parameter_name).await?.trim().to_string();
-
-
+    let parameter_value = clients
+        .ssm
+        .get_parameter(parameter_name)
+        .await?
+        .trim()
+        .to_string();
 
     Ok(parameter_value)
 }
@@ -296,45 +320,44 @@ async fn try_license_key_from_ssm_parameter(parameter_name: &str) -> Result<Stri
 /// Get New Relic license key from AWS sources only This function is called only when environment variables are not available.
 pub async fn get_new_relic_license_key(conf: &Configuration) -> Result<String> {
     if let Err(e) = initialize_aws_clients().await {
-        warn!("Failed to initialize AWS clients: {}. Skipping AWS credential sources.", e);
+        warn!(
+            "Failed to initialize AWS clients: {}. Skipping AWS credential sources.",
+            e
+        );
         return Err(anyhow!("Failed to initialize AWS clients"));
     }
-    
+
     if let Ok(secret_name_or_arn) = std::env::var(ENV_LICENSE_KEY_SECRET) {
         if !secret_name_or_arn.is_empty() {
             debug!("Using NEW_RELIC_LICENSE_KEY_SECRET environment variable to fetch from Secrets Manager: {}", secret_name_or_arn);
             return try_license_key_from_secret(&secret_name_or_arn).await;
         }
     }
-    
+
     if let Ok(parameter_name_or_arn) = std::env::var(ENV_LICENSE_KEY_SSM_PARAMETER) {
         if !parameter_name_or_arn.is_empty() {
             debug!("Using NEW_RELIC_LICENSE_KEY_SSM_PARAMETER_NAME environment variable to fetch from SSM: {}", parameter_name_or_arn);
             return try_license_key_from_ssm_parameter(&parameter_name_or_arn).await;
         }
     }
-    
+
     let secret_id = &conf.license_key_secret_id;
     if !secret_id.is_empty() {
-
         return try_license_key_from_secret(secret_id).await;
     }
-    
+
     let parameter_name = &conf.license_key_ssm_parameter_name;
     if !parameter_name.is_empty() {
-
         return try_license_key_from_ssm_parameter(parameter_name).await;
     }
-    
 
-    
     if let Ok(license_key) = try_license_key_from_secret(DEFAULT_SECRET_ID).await {
         return Ok(license_key);
     }
-    
+
     if let Ok(license_key) = try_license_key_from_ssm_parameter(DEFAULT_SECRET_ID).await {
         return Ok(license_key);
     }
-    
+
     Err(anyhow!("No license key found from any AWS source"))
 }

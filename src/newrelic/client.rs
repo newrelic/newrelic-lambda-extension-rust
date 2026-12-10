@@ -28,10 +28,10 @@ impl std::fmt::Display for SendError {
             Self::Network(e) => write!(f, "network error: {}", e),
             Self::ServerExhausted { status } => {
                 write!(f, "server error {} after max retries", status)
-            },
+            }
             Self::ClientRejected { status } => {
                 write!(f, "client error {} (not retryable)", status)
-            },
+            }
         }
     }
 }
@@ -94,14 +94,20 @@ pub(crate) fn retry_allowed(
 pub fn host_of(url: &str) -> String {
     reqwest::Url::parse(url)
         .ok()
-        .and_then(|u| u.host_str().map(|h| u.port().map_or_else(|| h.to_string(), |p| format!("{h}:{p}"))))
+        .and_then(|u| {
+            u.host_str().map(|h| {
+                u.port()
+                    .map_or_else(|| h.to_string(), |p| format!("{h}:{p}"))
+            })
+        })
         .unwrap_or_else(|| "unknown host".to_string())
 }
 
 /// `host[:port]` of the request behind a reqwest error, for logging. Call BEFORE
 /// `without_url()`; never log the error's own Display until the URL is stripped.
 pub fn error_host(e: &reqwest::Error) -> String {
-    e.url().map_or_else(|| "unknown host".to_string(), |u| host_of(u.as_str()))
+    e.url()
+        .map_or_else(|| "unknown host".to_string(), |u| host_of(u.as_str()))
 }
 
 /// `Display` of an error and every cause, joined with ": ". Pass an error whose URL was already stripped
@@ -120,8 +126,9 @@ pub fn error_chain(e: &dyn std::error::Error) -> String {
 /// Replace any `scheme://...` token with `[url removed]`. A deeper cause (proxy/connector error) can
 /// embed a URL; this keeps one from ever reaching a log.
 pub(crate) fn strip_urls(text: &str) -> String {
-    static URL: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^\s)"']+"#).expect("static regex"));
+    static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^\s)"']+"#).expect("static regex")
+    });
     URL.replace_all(text, "[url removed]").into_owned()
 }
 
@@ -135,7 +142,11 @@ pub fn bare_host(url: &str) -> String {
         _ => format!("http://{url}"),
     };
     let host = host_of(&with_scheme);
-    if host == "unknown host" { "<unparseable URL>".to_string() } else { host }
+    if host == "unknown host" {
+        "<unparseable URL>".to_string()
+    } else {
+        host
+    }
 }
 
 /// Make server-supplied text safe to log: mask every secret (license key, run id, ...)
@@ -145,18 +156,27 @@ pub fn bare_host(url: &str) -> String {
 pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
     static QUERY: std::sync::LazyLock<regex::Regex> =
         // infallible: constant pattern
-        std::sync::LazyLock::new(|| regex::Regex::new(r#"\?[A-Za-z0-9_.-]+=[^\s"'<>]*"#).expect("static regex"));
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(r#"\?[A-Za-z0-9_.-]+=[^\s"'<>]*"#).expect("static regex")
+        });
     // Also mask the percent-encoded form: a proxy can echo the key as it appeared in a URL.
-    let masked = secrets.iter().filter(|s| !s.is_empty()).fold(text.to_string(), |acc, s| {
-        let encode = |upper: bool| -> String {
-            s.bytes().map(|b| match (b.is_ascii_alphanumeric(), upper) {
-                (true, _) => (b as char).to_string(),
-                (false, true) => format!("%{b:02X}"),
-                (false, false) => format!("%{b:02x}"),
-            }).collect()
-        };
-        acc.replace(*s, "[REDACTED]").replace(&encode(true), "[REDACTED]").replace(&encode(false), "[REDACTED]")
-    });
+    let masked = secrets
+        .iter()
+        .filter(|s| !s.is_empty())
+        .fold(text.to_string(), |acc, s| {
+            let encode = |upper: bool| -> String {
+                s.bytes()
+                    .map(|b| match (b.is_ascii_alphanumeric(), upper) {
+                        (true, _) => (b as char).to_string(),
+                        (false, true) => format!("%{b:02X}"),
+                        (false, false) => format!("%{b:02x}"),
+                    })
+                    .collect()
+            };
+            acc.replace(*s, "[REDACTED]")
+                .replace(&encode(true), "[REDACTED]")
+                .replace(&encode(false), "[REDACTED]")
+        });
     QUERY.replace_all(&masked, "?[query removed]").into_owned()
 }
 
@@ -170,7 +190,11 @@ pub fn build_proxy(proxy_url: &str) -> Option<Proxy> {
             Some(proxy.no_proxy(no_proxy))
         }
         Err(e) => {
-            warn!("Invalid proxy URL (host {}), proceeding without proxy: {}", bare_host(proxy_url), e.without_url());
+            warn!(
+                "Invalid proxy URL (host {}), proceeding without proxy: {}",
+                bare_host(proxy_url),
+                e.without_url()
+            );
             None
         }
     }
@@ -239,7 +263,10 @@ impl NewRelicClient {
                 .unwrap_or_else(|_| header::HeaderValue::from_static("newrelic-lambda-extension")),
         );
 
-        let http_timeout = config.new_relic.http_timeout.unwrap_or(std::time::Duration::from_millis(2400));
+        let http_timeout = config
+            .new_relic
+            .http_timeout
+            .unwrap_or(std::time::Duration::from_millis(2400));
         let proxy_url = config.new_relic.proxy_url.clone();
         let proxy_logged = std::sync::atomic::AtomicBool::new(false);
 
@@ -335,7 +362,10 @@ impl NewRelicClient {
         };
 
         // Build final payload: [{"common": <cached>, "logs": <batch>}]
-        let body = format!(r#"[{{"common":{{"attributes":{}}},"logs":{}}}]"#, common_json, logs_json);
+        let body = format!(
+            r#"[{{"common":{{"attributes":{}}},"logs":{}}}]"#,
+            common_json, logs_json
+        );
 
         self.send_payload_raw(
             &config.new_relic.log_endpoint,
@@ -355,8 +385,14 @@ impl NewRelicClient {
 
         let static_attrs = self.cached_static_log_attrs.get_or_init(|| {
             let mut attrs = serde_json::Map::new();
-            attrs.insert("plugin".to_string(), serde_json::json!(get_extension_name_with_version()));
-            attrs.insert("faas.name".to_string(), serde_json::json!(&config.aws.function_name));
+            attrs.insert(
+                "plugin".to_string(),
+                serde_json::json!(get_extension_name_with_version()),
+            );
+            attrs.insert(
+                "faas.name".to_string(),
+                serde_json::json!(&config.aws.function_name),
+            );
             // Extensions cannot read AWS_LAMBDA_LOG_GROUP_NAME directly (excluded from
             // the extension process's environment per AWS's Extensions API docs), so
             // this is derived from function_name using AWS's default log-group naming
@@ -390,7 +426,8 @@ impl NewRelicClient {
 
         if config.new_relic.add_version_detail_tags {
             let version_attrs = self.cached_version_attrs.get_or_init(|| {
-                let version_info = VersionInfo::get_or_detect(config.new_relic.layer_version.clone());
+                let version_info =
+                    VersionInfo::get_or_detect(config.new_relic.layer_version.clone());
                 let version_tags = version_info.as_tags();
                 let mut attrs = serde_json::Map::new();
                 for (key, value) in version_tags {
@@ -428,7 +465,8 @@ impl NewRelicClient {
         }
 
         let json = serde_json::to_string(&common_attributes).unwrap_or_else(|_| "{}".to_string());
-        self.cached_common_json_by_arn.insert(function_arn.to_string(), json.clone());
+        self.cached_common_json_by_arn
+            .insert(function_arn.to_string(), json.clone());
         json
     }
 
@@ -442,7 +480,7 @@ impl NewRelicClient {
             warn!("[agentsend] New Relic license key is not set, skipping agent payload send");
             return Ok(());
         }
-        
+
         let start_time = std::time::Instant::now();
         let uncompressed_size = payload_json.len();
         debug!("Sending agent payload to NR: {} bytes", uncompressed_size);
@@ -452,10 +490,14 @@ impl NewRelicClient {
         let budget = config.new_relic.data_collection_timeout;
 
         loop {
-            
-            let res = self.client.active()
+            let res = self
+                .client
+                .active()
                 .post(&config.new_relic.telemetry_endpoint)
-                .header("X-License-Key", config.new_relic.license_key.as_deref().unwrap_or_default())
+                .header(
+                    "X-License-Key",
+                    config.new_relic.license_key.as_deref().unwrap_or_default(),
+                )
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(payload_json.to_string())
                 .send()
@@ -464,14 +506,20 @@ impl NewRelicClient {
             match res {
                 Ok(response) => {
                     let status = response.status();
-                    
+
                     if status.is_success() {
                         let duration = start_time.elapsed();
-                        debug!("Agent payload sent: {} bytes, duration: {:?}", uncompressed_size, duration);
+                        debug!(
+                            "Agent payload sent: {} bytes, duration: {:?}",
+                            uncompressed_size, duration
+                        );
                         return Ok(());
                     } else {
                         let response_text = redact_secrets(
-                            &response.text().await.unwrap_or_else(|_| "Failed to read response".to_string()),
+                            &response
+                                .text()
+                                .await
+                                .unwrap_or_else(|_| "Failed to read response".to_string()),
                             &[config.new_relic.license_key.as_deref().unwrap_or_default()],
                         );
                         if retries == 0 {
@@ -504,11 +552,24 @@ impl NewRelicClient {
 
                     if retries == 0 {
                         let chain = error_chain(&e);
-                        if chain.contains("BrokenPipe") || chain.contains("Broken pipe") || chain.contains("ConnectionReset") || chain.contains("Connection reset") {
-                            warn!("[agentsend] Connection issue with {} (will retry): {}", host, chain);
+                        if chain.contains("BrokenPipe")
+                            || chain.contains("Broken pipe")
+                            || chain.contains("ConnectionReset")
+                            || chain.contains("Connection reset")
+                        {
+                            warn!(
+                                "[agentsend] Connection issue with {} (will retry): {}",
+                                host, chain
+                            );
                         } else if e.is_timeout() {
-                            let effective_timeout = config.new_relic.http_timeout.unwrap_or(std::time::Duration::from_millis(2400));
-                            warn!("[agentsend] Request timeout after {:?} to {} (will retry): {}", effective_timeout, host, chain);
+                            let effective_timeout = config
+                                .new_relic
+                                .http_timeout
+                                .unwrap_or(std::time::Duration::from_millis(2400));
+                            warn!(
+                                "[agentsend] Request timeout after {:?} to {} (will retry): {}",
+                                effective_timeout, host, chain
+                            );
                         } else {
                             warn!("[agentsend] Network error to {}: {}", host, chain);
                         }
@@ -556,7 +617,9 @@ impl NewRelicClient {
                 use flate2::Compression;
                 use std::io::Write;
                 let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
-                enc.write_all(&raw_for_spawn).and_then(|_| enc.finish()).ok()
+                enc.write_all(&raw_for_spawn)
+                    .and_then(|_| enc.finish())
+                    .ok()
             })
             .await
             .ok()
@@ -571,24 +634,29 @@ impl NewRelicClient {
             }
         };
 
-        debug!("Sending payload to NR endpoint: {} bytes{}",
+        debug!(
+            "Sending payload to NR endpoint: {} bytes{}",
             send_bytes.len(),
-            if use_gzip { format!(" (gzip, uncompressed: {})", uncompressed_size) } else { String::new() });
+            if use_gzip {
+                format!(" (gzip, uncompressed: {})", uncompressed_size)
+            } else {
+                String::new()
+            }
+        );
 
         let mut retries = 0;
         const MAX_RETRIES: usize = 3;
 
         loop {
-            let mut request = self.client.active()
+            let mut request = self
+                .client
+                .active()
                 .post(endpoint)
                 .header("Content-Type", "application/json");
             if use_gzip {
                 request = request.header("Content-Encoding", "gzip");
             }
-            let res = request
-                .body(send_bytes.clone())
-                .send()
-                .await;
+            let res = request.body(send_bytes.clone()).send().await;
 
             match res {
                 Ok(response) => {
@@ -596,16 +664,27 @@ impl NewRelicClient {
                     if status.is_success() {
                         let duration = start_time.elapsed();
                         if let Some(count) = log_count {
-                            debug!("Logs sent: {} logs, {} bytes, duration: {:?}", count, uncompressed_size, duration);
+                            debug!(
+                                "Logs sent: {} logs, {} bytes, duration: {:?}",
+                                count, uncompressed_size, duration
+                            );
                         }
                         return Ok(());
                     } else {
-                        let response_text = summarize_response_body(&redact_secrets(&response.text().await.unwrap_or_default(), &[license_key]));
+                        let response_text = summarize_response_body(&redact_secrets(
+                            &response.text().await.unwrap_or_default(),
+                            &[license_key],
+                        ));
                         if retries == 0 {
-                            warn!("Failed to send data. Status: {}, Response: {}", status, response_text);
+                            warn!(
+                                "Failed to send data. Status: {}, Response: {}",
+                                status, response_text
+                            );
                         }
                         if status.is_client_error() {
-                            return Err(SendError::ClientRejected { status: status.as_u16() });
+                            return Err(SendError::ClientRejected {
+                                status: status.as_u16(),
+                            });
                         }
                         if retry_allowed(retries, start_time.elapsed(), budget, MAX_RETRIES) {
                             retries += 1;
@@ -613,11 +692,16 @@ impl NewRelicClient {
                                 Some(_) => get_growing_backoff_delay(retries),
                                 None => get_backoff_delay(retries),
                             };
-                            debug!("retry attempt {}, data_collection_timeout: {:?}, next delay: {:?}", retries, budget, delay);
+                            debug!(
+                                "retry attempt {}, data_collection_timeout: {:?}, next delay: {:?}",
+                                retries, budget, delay
+                            );
                             tokio::time::sleep(delay).await;
                             continue;
                         } else {
-                            return Err(SendError::ServerExhausted { status: status.as_u16() });
+                            return Err(SendError::ServerExhausted {
+                                status: status.as_u16(),
+                            });
                         }
                     }
                 }
@@ -627,7 +711,11 @@ impl NewRelicClient {
                     let e = e.without_url();
 
                     if retries == 0 {
-                        warn!("Network error sending payload to {}: {}", host, error_chain(&e));
+                        warn!(
+                            "Network error sending payload to {}: {}",
+                            host,
+                            error_chain(&e)
+                        );
                     }
                     if retry_allowed(retries, start_time.elapsed(), budget, MAX_RETRIES) {
                         retries += 1;
@@ -635,7 +723,10 @@ impl NewRelicClient {
                             Some(_) => get_growing_backoff_delay(retries),
                             None => get_backoff_delay(retries),
                         };
-                        debug!("retry attempt {}, data_collection_timeout: {:?}, next delay: {:?}", retries, budget, delay);
+                        debug!(
+                            "retry attempt {}, data_collection_timeout: {:?}, next delay: {:?}",
+                            retries, budget, delay
+                        );
                         tokio::time::sleep(delay).await;
                         continue;
                     } else {

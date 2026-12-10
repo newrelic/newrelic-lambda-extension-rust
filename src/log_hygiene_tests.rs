@@ -13,9 +13,20 @@ use std::path::{Path, PathBuf};
 
 /// Identifiers that must never be an argument of a log/error macro.
 const FORBIDDEN_IDENTS: &[&str] = &[
-    "license_key", "licensekey", "run_id", "agent_run_id", "api_key",
-    "url", "uri", "endpoint", "metric_endpoint", "log_endpoint", "telemetry_endpoint",
-    "proxy_url", "extension_id", "ext_id",
+    "license_key",
+    "licensekey",
+    "run_id",
+    "agent_run_id",
+    "api_key",
+    "url",
+    "uri",
+    "endpoint",
+    "metric_endpoint",
+    "log_endpoint",
+    "telemetry_endpoint",
+    "proxy_url",
+    "extension_id",
+    "ext_id",
 ];
 
 /// Wrappers that turn a forbidden value into a safe host-only string.
@@ -34,22 +45,38 @@ fn macro_body(src: &str, open_paren_end: usize) -> Option<&str> {
             b'"' => {
                 i += 1;
                 while i < bytes.len() && bytes[i] != b'"' {
-                    if bytes[i] == b'\\' { i += 1 }
+                    if bytes[i] == b'\\' {
+                        i += 1
+                    }
                     i += 1;
                 }
             }
-            b'r' if matches!(bytes.get(i + 1), Some(b'"' | b'#')) && !bytes.get(i.wrapping_sub(1)).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') => {
+            b'r' if matches!(bytes.get(i + 1), Some(b'"' | b'#'))
+                && !bytes
+                    .get(i.wrapping_sub(1))
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') =>
+            {
                 let hashes = bytes[i + 1..].iter().take_while(|c| **c == b'#').count();
                 if bytes.get(i + 1 + hashes) == Some(&b'"') {
                     let end = format!("\"{}", "#".repeat(hashes));
-                    i = src[i + 2 + hashes..].find(&end).map(|p| i + 2 + hashes + p + end.len() - 1)?;
+                    i = src[i + 2 + hashes..]
+                        .find(&end)
+                        .map(|p| i + 2 + hashes + p + end.len() - 1)?;
                 }
             }
-            b'\'' if bytes.get(i + 2) == Some(&b'\'') || (bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 3) == Some(&b'\'')) => {
+            b'\''
+                if bytes.get(i + 2) == Some(&b'\'')
+                    || (bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 3) == Some(&b'\'')) =>
+            {
                 i += if bytes[i + 1] == b'\\' { 3 } else { 2 };
             }
             b'(' => depth += 1,
-            b')' => { depth -= 1; if depth == 0 { return Some(&src[open_paren_end..i]) } }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&src[open_paren_end..i]);
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -70,7 +97,10 @@ fn violations_in_body(body: &str) -> Vec<String> {
     let redacted = Regex::new(r"\bredact_secrets\s*\([^()]*&\[\s*[^\]\s][^\]]*\]\s*\)").unwrap();
     args = redacted.replace_all(&args, " ").to_string();
     // `url = %host_of(u)`: the field NAME is not a value.
-    args = Regex::new(r"\b[A-Za-z_][A-Za-z0-9_.]*\s*=\s*[%?]?").unwrap().replace_all(&args, " ").to_string();
+    args = Regex::new(r"\b[A-Za-z_][A-Za-z0-9_.]*\s*=\s*[%?]?")
+        .unwrap()
+        .replace_all(&args, " ")
+        .to_string();
     let mut found = Vec::new();
     for name in FORBIDDEN_IDENTS {
         let ident = Regex::new(&format!(r"(?i)\b{name}\b")).unwrap();
@@ -82,7 +112,10 @@ fn violations_in_body(body: &str) -> Vec<String> {
     let inline = Regex::new(r"\{([A-Za-z_][A-Za-z0-9_]*)[:}]").unwrap();
     for lit in literal.find_iter(body) {
         for cap in inline.captures_iter(lit.as_str()) {
-            if FORBIDDEN_IDENTS.iter().any(|n| n.eq_ignore_ascii_case(&cap[1])) {
+            if FORBIDDEN_IDENTS
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&cap[1]))
+            {
                 found.push(format!("inline format capture `{{{}}}`", &cap[1]));
             }
         }
@@ -103,7 +136,13 @@ pub(crate) fn production_part(src: &str) -> String {
         for (i, c) in rest[m.end()..].char_indices() {
             match c {
                 '{' => depth += 1,
-                '}' => { depth -= 1; if depth == 0 { end = m.end() + i + 1; break } }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = m.end() + i + 1;
+                        break;
+                    }
+                }
                 _ => {}
             }
         }
@@ -120,7 +159,10 @@ pub(crate) fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
             rust_files(&path, out);
         } else if path.extension().is_some_and(|e| e == "rs") {
             let name = path.file_name().unwrap().to_string_lossy();
-            let is_test_file = name.ends_with("_test.rs") || name.ends_with("_tests.rs") || name.starts_with("test_") || path.components().any(|c| c.as_os_str() == "tests");
+            let is_test_file = name.ends_with("_test.rs")
+                || name.ends_with("_tests.rs")
+                || name.starts_with("test_")
+                || path.components().any(|c| c.as_os_str() == "tests");
             if !is_test_file {
                 out.push(path);
             }
@@ -135,7 +177,10 @@ fn scan(src: &str) -> Vec<(usize, String)> {
         let line = src[..m.start()].matches('\n').count() + 1;
         match macro_body(&src, m.end()) {
             Some(body) => out.extend(violations_in_body(body).into_iter().map(|v| (line, v))),
-            None => out.push((line, "macro could not be parsed (unbalanced quote or paren) - not scanned".to_string())),
+            None => out.push((
+                line,
+                "macro could not be parsed (unbalanced quote or paren) - not scanned".to_string(),
+            )),
         }
     }
     out
@@ -144,16 +189,32 @@ fn scan(src: &str) -> Vec<(usize, String)> {
 #[test]
 fn no_log_macro_in_the_codebase_references_license_key_run_id_or_a_raw_url() {
     let mut files = Vec::new();
-    rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
-    assert!(files.len() > 30, "scanner found too few source files: {}", files.len());
+    rust_files(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
+    assert!(
+        files.len() > 30,
+        "scanner found too few source files: {}",
+        files.len()
+    );
 
     let mut failures = Vec::new();
     for f in &files {
         for (line, why) in scan(&std::fs::read_to_string(f).unwrap()) {
-            failures.push(format!("{}:{line}: {why}", f.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap().display()));
+            failures.push(format!(
+                "{}:{line}: {why}",
+                f.strip_prefix(env!("CARGO_MANIFEST_DIR"))
+                    .unwrap()
+                    .display()
+            ));
         }
     }
-    assert!(failures.is_empty(), "secrets/URLs in log macros:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "secrets/URLs in log macros:\n{}",
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -170,24 +231,31 @@ fn scanner_catches_known_bad_patterns_and_allows_host_only() {
         r#"panic!("bad {}", license_key);"#,
         r#"tracing::event!(Level::INFO, "x {}", url);"#,
         "#[cfg(test)]\nmod t { fn a() {} }\nfn f() { info!(\"x {}\", license_key); }", // code AFTER an inline test mod
-        "fn f() { info!(\"quote '\\\"' {}\", license_key); }",                          // char literal holding a quote
+        "fn f() { info!(\"quote '\\\"' {}\", license_key); }", // char literal holding a quote
     ];
     for b in bad {
         assert!(!scan(b).is_empty(), "scanner missed: {b}");
     }
     let after_decl = "#[cfg(test)]\nmod foo_tests;\nfn f() { info!(\"x {}\", license_key); }";
-    assert!(!scan(after_decl).is_empty(), "an out-of-line test mod must not truncate the scan");
+    assert!(
+        !scan(after_decl).is_empty(),
+        "an out-of-line test mod must not truncate the scan"
+    );
     let good = [
         r#"info!("sending to {}", host_of(metric_endpoint));"#,
         r#"warn!("failed (host {}): {}", error_host(&e), e);"#,
         r#"warn!("APM run_id invalidated - will reconnect");"#, // words in a literal are fine
         r#"debug!("body {}", redact_secrets(&body, &[license_key]));"#,
-        r#"warn!(url = %host_of(u), "failed");"#,                       // field NAME is not a value
+        r#"warn!(url = %host_of(u), "failed");"#, // field NAME is not a value
         r#"warn!("failed: {}", error_chain(&e));"#,
         "#[cfg(test)]\nmod t { fn a() { info!(\"{}\", license_key); } }\nfn f() {}", // inside a test mod is fine
     ];
     for g in good {
-        assert!(scan(g).is_empty(), "scanner false positive: {g}: {:?}", scan(g));
+        assert!(
+            scan(g).is_empty(),
+            "scanner false positive: {g}: {:?}",
+            scan(g)
+        );
     }
 }
 
@@ -201,10 +269,17 @@ fn an_unparseable_macro_is_reported_not_skipped() {
 #[test]
 fn the_log_crate_is_not_bridged_into_tracing() {
     let mut files = Vec::new();
-    rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+    rust_files(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
     for f in files {
         let src = std::fs::read_to_string(&f).unwrap();
         let src = production_part(&src);
-        assert!(!src.contains("LogTracer") && !src.contains("tracing_log"), "{} bridges `log` into tracing (see this test)", f.display());
+        assert!(
+            !src.contains("LogTracer") && !src.contains("tracing_log"),
+            "{} bridges `log` into tracing (see this test)",
+            f.display()
+        );
     }
 }

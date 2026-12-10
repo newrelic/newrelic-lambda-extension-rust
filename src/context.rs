@@ -11,8 +11,6 @@ pub struct InvocationContext {
     pub trace_id: Option<String>,
 }
 
-
-
 impl Default for InvocationContext {
     fn default() -> Self {
         Self {
@@ -22,4 +20,3 @@ impl Default for InvocationContext {
         }
     }
 }
-

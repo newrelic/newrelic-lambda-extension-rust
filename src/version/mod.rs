@@ -6,10 +6,10 @@
 mod aws_layer;
 pub mod tagging;
 
+use once_cell::sync::OnceCell;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use once_cell::sync::OnceCell;
 use tracing::debug;
 
 /// Global cache for version information (detected once, reused everywhere)
@@ -17,7 +17,6 @@ static VERSION_INFO_CACHE: OnceCell<Arc<VersionInfo>> = OnceCell::new();
 
 /// Global cache for runtime version from platform.initStart event
 static RUNTIME_VERSION_CACHE: OnceCell<String> = OnceCell::new();
-
 
 /// Extension version from Cargo.toml
 const EXTENSION_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -40,15 +39,15 @@ const LAYER_AGENT_PATHS_PYTHON: &[&str] = &[
     "/opt/python/lib/python3.9/site-packages/newrelic",
 ];
 const LAYER_AGENT_PATHS_JAVA: &[&str] = &[
-    "/opt/newrelic",  // NR Java agent layer (newrelic.jar + java-agent-version.txt)
-    "/opt/java/lib",  // Directory to scan for newrelic JARs
-    "/opt/lib",       // Alternative directory to scan
+    "/opt/newrelic", // NR Java agent layer (newrelic.jar + java-agent-version.txt)
+    "/opt/java/lib", // Directory to scan for newrelic JARs
+    "/opt/lib",      // Alternative directory to scan
 ];
 /// Fast-path version file installed by the NR Java agent layer at /opt/newrelic/
 const JAVA_AGENT_VERSION_FILE: &str = "/opt/newrelic/java-agent-version.txt";
 const LAYER_AGENT_JAR_NAMES: &[&str] = &[
-    "newrelic-java-lambda",  // Prefix for layer JAR (e.g., newrelic-java-lambda-2.2.5.jar)
-    "newrelic.jar",          // Generic name
+    "newrelic-java-lambda", // Prefix for layer JAR (e.g., newrelic-java-lambda-2.2.5.jar)
+    "newrelic.jar",         // Generic name
 ];
 const LAYER_AGENT_PATH_DOTNET: &[&str] = &["/opt/lib/newrelic-dotnet-agent"];
 const LAYER_AGENT_PATHS_RUBY: &[&str] = &[
@@ -88,7 +87,11 @@ impl VersionInfo {
 
         debug!("Version detection complete (sync):");
         debug!("  Extension version: {}", extension_version);
-        debug!("  Agent version: {:?} ({})", agent_version, agent_name.as_deref().unwrap_or("none"));
+        debug!(
+            "  Agent version: {:?} ({})",
+            agent_version,
+            agent_name.as_deref().unwrap_or("none")
+        );
         debug!("  Layer version: {:?}", layer_version);
 
         Self {
@@ -120,17 +123,11 @@ impl VersionInfo {
         ));
 
         if let (Some(name), Some(version)) = (&self.agent_name, &self.agent_version) {
-            tags.push((
-                format!("nr.{}AgentVersion", name),
-                version.clone(),
-            ));
+            tags.push((format!("nr.{}AgentVersion", name), version.clone()));
         }
 
         if let Some(layer_version) = &self.layer_version {
-            tags.push((
-                "nr.layerVersion".to_string(),
-                layer_version.clone(),
-            ));
+            tags.push(("nr.layerVersion".to_string(), layer_version.clone()));
         }
 
         tags
@@ -139,7 +136,10 @@ impl VersionInfo {
     /// Set the runtime version from platform.initStart event (called once during cold start)
     pub fn set_runtime_version(runtime_version: String) {
         if RUNTIME_VERSION_CACHE.set(runtime_version.clone()).is_ok() {
-            debug!("Cached runtime version from platform.initStart: {}", runtime_version);
+            debug!(
+                "Cached runtime version from platform.initStart: {}",
+                runtime_version
+            );
         }
     }
 
@@ -157,7 +157,7 @@ impl VersionInfo {
             .or_else(|| self.runtime_version.clone())
             .or_else(|| self.agent_name.clone())
             .unwrap_or_else(|| "unknown".to_string());
-        
+
         // Pre-allocate estimated capacity (reduces allocations)
         let mut result = String::with_capacity(200);
         result.push_str("Version RequestId: ");
@@ -181,14 +181,20 @@ fn detect_agent_version() -> (Option<String>, Option<String>) {
     for path in LAYER_AGENT_PATH_NODE {
         debug!("Checking Node.js layer path: {}", path);
         if let Some(version) = read_nodejs_version(path) {
-            debug!("✓ Detected Node.js agent version: {} from {}", version, path);
+            debug!(
+                "✓ Detected Node.js agent version: {} from {}",
+                version, path
+            );
             return (Some(version), Some("Node".to_string()));
         }
     }
 
     debug!("Checking Node.js vendor path: {}", VENDOR_AGENT_PATH_NODE);
     if let Some(version) = read_nodejs_version(VENDOR_AGENT_PATH_NODE) {
-        debug!("✓ Detected Node.js agent version: {} from {}", version, VENDOR_AGENT_PATH_NODE);
+        debug!(
+            "✓ Detected Node.js agent version: {} from {}",
+            version, VENDOR_AGENT_PATH_NODE
+        );
         return (Some(version), Some("Node".to_string()));
     }
 
@@ -202,7 +208,10 @@ fn detect_agent_version() -> (Option<String>, Option<String>) {
 
     debug!("Checking Python vendor path: {}", VENDOR_AGENT_PATH_PYTHON);
     if let Some(version) = read_python_version(VENDOR_AGENT_PATH_PYTHON) {
-        debug!("✓ Detected Python agent version: {} from {}", version, VENDOR_AGENT_PATH_PYTHON);
+        debug!(
+            "✓ Detected Python agent version: {} from {}",
+            version, VENDOR_AGENT_PATH_PYTHON
+        );
         return (Some(version), Some("Python".to_string()));
     }
 
@@ -216,7 +225,10 @@ fn detect_agent_version() -> (Option<String>, Option<String>) {
 
     debug!("Checking Ruby vendor path: {}", VENDOR_AGENT_PATH_RUBY);
     if let Some(version) = read_ruby_version(VENDOR_AGENT_PATH_RUBY) {
-        debug!("✓ Detected Ruby agent version: {} from {}", version, VENDOR_AGENT_PATH_RUBY);
+        debug!(
+            "✓ Detected Ruby agent version: {} from {}",
+            version, VENDOR_AGENT_PATH_RUBY
+        );
         return (Some(version), Some("Ruby".to_string()));
     }
 
@@ -225,7 +237,10 @@ fn detect_agent_version() -> (Option<String>, Option<String>) {
     if let Ok(content) = fs::read_to_string(JAVA_AGENT_VERSION_FILE) {
         let version = content.trim();
         if !version.is_empty() {
-            debug!("✓ Detected Java agent version: {} from {}", version, JAVA_AGENT_VERSION_FILE);
+            debug!(
+                "✓ Detected Java agent version: {} from {}",
+                version, JAVA_AGENT_VERSION_FILE
+            );
             return (Some(version.to_string()), Some("Java".to_string()));
         }
     }
@@ -233,7 +248,10 @@ fn detect_agent_version() -> (Option<String>, Option<String>) {
     for path in LAYER_AGENT_PATHS_JAVA {
         debug!("Checking Java layer directory: {}", path);
         if let Some((version, jar_path)) = find_java_agent_in_directory(path) {
-            debug!("✓ Detected Java agent version: {} from {}", version, jar_path);
+            debug!(
+                "✓ Detected Java agent version: {} from {}",
+                version, jar_path
+            );
             return (Some(version), Some("Java".to_string()));
         }
     }
@@ -258,7 +276,10 @@ fn detect_agent_version() -> (Option<String>, Option<String>) {
     // Scan the Go binary's embedded build info for the NR go-agent module version.
     // This runs BEFORE the APM connect so the version reaches the Connect payload.
     if let Some(version) = detect_go_agent_version_from_binary() {
-        debug!("✓ Detected Go agent version from binary build info: {}", version);
+        debug!(
+            "✓ Detected Go agent version from binary build info: {}",
+            version
+        );
         return (Some(version), Some("Go".to_string()));
     }
 
@@ -275,8 +296,7 @@ fn detect_agent_version() -> (Option<String>, Option<String>) {
 /// We search for the byte pattern and extract the semver string. This is done once at
 /// startup — before the APM Connect — so the version appears in the Connect payload.
 fn detect_go_agent_version_from_binary() -> Option<String> {
-    let task_root = std::env::var("LAMBDA_TASK_ROOT")
-        .unwrap_or_else(|_| "/var/task".to_string());
+    let task_root = std::env::var("LAMBDA_TASK_ROOT").unwrap_or_else(|_| "/var/task".to_string());
 
     // Candidate binary names for Go Lambda handlers
     let candidates = {
@@ -307,7 +327,8 @@ fn detect_go_agent_version_from_binary() -> Option<String> {
                 continue;
             }
         };
-        if let Some(pos) = bytes.windows(NR_GO_AGENT_PREFIX.len())
+        if let Some(pos) = bytes
+            .windows(NR_GO_AGENT_PREFIX.len())
             .position(|w| w == NR_GO_AGENT_PREFIX)
         {
             let ver_start = pos + NR_GO_AGENT_PREFIX.len();
@@ -391,8 +412,12 @@ fn read_python_version(base_path: &str) -> Option<String> {
                 if let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) {
                     if dir_name.starts_with("newrelic-") && dir_name.ends_with(".dist-info") {
                         let metadata_file = path.join("METADATA");
-                        debug!("  Found dist-info directory, checking: {}", metadata_file.display());
-                        if let Some(version) = extract_python_version_from_metadata(&metadata_file) {
+                        debug!(
+                            "  Found dist-info directory, checking: {}",
+                            metadata_file.display()
+                        );
+                        if let Some(version) = extract_python_version_from_metadata(&metadata_file)
+                        {
                             debug!("  Found version in METADATA: {}", version);
                             return Some(version);
                         }
@@ -410,12 +435,12 @@ fn read_python_version(base_path: &str) -> Option<String> {
 fn extract_python_version_from_file(file_path: &str) -> Option<String> {
     match fs::read_to_string(file_path) {
         Ok(content) => {
-           
             for line in content.lines() {
                 let line = line.trim();
 
                 if (line.starts_with("__version__") || line.starts_with("version"))
-                    && line.contains('=') {
+                    && line.contains('=')
+                {
                     if let Some(version_part) = line.split('=').nth(1) {
                         let version = version_part
                             .trim()
@@ -508,13 +533,16 @@ fn extract_ruby_version_from_file(file_path: &str) -> Option<String> {
 /// Find New Relic Java agent JAR in a directory
 fn find_java_agent_in_directory(dir_path: &str) -> Option<(String, String)> {
     use std::fs;
-    
+
     let dir = Path::new(dir_path);
     if !dir.exists() || !dir.is_dir() {
-        debug!("  Directory does not exist or is not a directory: {}", dir_path);
+        debug!(
+            "  Directory does not exist or is not a directory: {}",
+            dir_path
+        );
         return None;
     }
-    
+
     // Try to read directory contents
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -523,20 +551,20 @@ fn find_java_agent_in_directory(dir_path: &str) -> Option<(String, String)> {
             return None;
         }
     };
-    
+
     // Look for JAR files matching New Relic agent patterns
     for entry in entries {
         if let Ok(entry) = entry {
             let file_name = entry.file_name();
             let file_name_str = file_name.to_string_lossy();
-            
+
             // Check if filename matches any known New Relic agent pattern
             for pattern in LAYER_AGENT_JAR_NAMES {
                 if file_name_str.starts_with(pattern) && file_name_str.ends_with(".jar") {
                     let jar_path = entry.path();
                     let jar_path_str = jar_path.to_string_lossy().to_string();
                     debug!("  Found potential New Relic JAR: {}", jar_path_str);
-                    
+
                     if let Some(version) = read_java_version(&jar_path_str) {
                         return Some((version, jar_path_str));
                     }
@@ -544,7 +572,7 @@ fn find_java_agent_in_directory(dir_path: &str) -> Option<(String, String)> {
             }
         }
     }
-    
+
     debug!("  No New Relic Java agent JAR found in {}", dir_path);
     None
 }
@@ -560,7 +588,7 @@ fn read_java_version(jar_path: &str) -> Option<String> {
     // newrelic-java-lambda-2.2.5.jar -> 2.2.5
     if let Some(filename) = Path::new(jar_path).file_name() {
         let filename_str = filename.to_string_lossy();
-        
+
         // Try newrelic-java-lambda-VERSION.jar pattern
         if let Some(version_part) = filename_str.strip_prefix("newrelic-java-lambda-") {
             if let Some(version) = version_part.strip_suffix(".jar") {
@@ -580,13 +608,17 @@ fn read_java_version(jar_path: &str) -> Option<String> {
         Ok(output) => {
             if output.status.success() {
                 let manifest = String::from_utf8_lossy(&output.stdout);
-                debug!("  Manifest content (first 500 chars): {}", &manifest.chars().take(500).collect::<String>());
-                
+                debug!(
+                    "  Manifest content (first 500 chars): {}",
+                    &manifest.chars().take(500).collect::<String>()
+                );
+
                 for line in manifest.lines() {
                     let line = line.trim();
-                    if line.starts_with("Implementation-Version:") || 
-                       line.starts_with("Bundle-Version:") ||
-                       line.starts_with("Agent-Version:") {
+                    if line.starts_with("Implementation-Version:")
+                        || line.starts_with("Bundle-Version:")
+                        || line.starts_with("Agent-Version:")
+                    {
                         if let Some(version) = line.split(':').nth(1) {
                             let version = version.trim();
                             if !version.is_empty() {
@@ -629,7 +661,10 @@ fn detect_layer_version_sync(layer_version_from_config: Option<String>) -> Optio
 
     // Check config value (already read from NEW_RELIC_LAYER_VERSION env var)
     if let Some(layer_version) = layer_version_from_config {
-        debug!("Layer version from config (NEW_RELIC_LAYER_VERSION): {}", layer_version);
+        debug!(
+            "Layer version from config (NEW_RELIC_LAYER_VERSION): {}",
+            layer_version
+        );
         return Some(layer_version);
     }
 
@@ -641,7 +676,11 @@ fn detect_layer_version_sync(layer_version_from_config: Option<String>) -> Optio
 /// This makes AWS API calls - only called if user has set NEW_RELIC_ADD_VERSION_DETAIL_TAGS=true
 /// or NEW_RELIC_LAYER_VERSION (which indicates they have permissions configured)
 /// Public so tagging background task can use it as fallback
-pub async fn detect_layer_version_async(layer_version_from_config: Option<String>, add_version_detail_tags: bool, function_name: String) -> Option<String> {
+pub async fn detect_layer_version_async(
+    layer_version_from_config: Option<String>,
+    add_version_detail_tags: bool,
+    function_name: String,
+) -> Option<String> {
     debug!("Detecting layer version (async - includes AWS API calls)...");
 
     // First try NEW_RELIC_LAYER_VERSION from config
@@ -652,12 +691,16 @@ pub async fn detect_layer_version_async(layer_version_from_config: Option<String
     // Check if user has indicated they want detailed version tags
     // If set, assume they have AWS permissions configured
     if !add_version_detail_tags {
-        debug!("NEW_RELIC_ADD_VERSION_DETAIL_TAGS not set - skipping AWS API call for layer detection");
+        debug!(
+            "NEW_RELIC_ADD_VERSION_DETAIL_TAGS not set - skipping AWS API call for layer detection"
+        );
         return None;
     }
 
     // User has indicated permissions are configured, make AWS API call
-    debug!("User has set version tags config - attempting to fetch layer info from AWS Lambda API...");
+    debug!(
+        "User has set version tags config - attempting to fetch layer info from AWS Lambda API..."
+    );
     match aws_layer::fetch_layer_info_from_aws(function_name).await {
         Some(layer_info) => {
             debug!("✓ Successfully fetched layer info from AWS: {}", layer_info);
@@ -731,8 +774,6 @@ fn detect_runtime_internal() -> String {
     debug!("No specific runtime detected - could be custom/containerized Lambda. Using 'unknown' to avoid incorrect tagging.");
     "unknown".to_string()
 }
-
-
 
 #[cfg(test)]
 #[path = "mod_tests.rs"]

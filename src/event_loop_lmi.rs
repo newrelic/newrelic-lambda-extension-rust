@@ -42,8 +42,8 @@ use tracing::{debug, error, info, warn};
 use crate::{
     config::ExtensionConfig,
     event_loop::{
-        process_pending_agent_payloads, send_error_for_shutdown_reason,
-        ExtensionComponents, LAST_REQUEST_CONTEXT,
+        process_pending_agent_payloads, send_error_for_shutdown_reason, ExtensionComponents,
+        LAST_REQUEST_CONTEXT,
     },
     logs::processor::LogProcessor,
     newrelic::flush::Flush,
@@ -278,7 +278,10 @@ fn spawn_lmi_heartbeat(
         let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         ticker.tick().await; // discard the immediate first tick
-        info!("LMI heartbeat flush task started (interval={}ms)", interval_ms);
+        info!(
+            "LMI heartbeat flush task started (interval={}ms)",
+            interval_ms
+        );
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
@@ -299,7 +302,10 @@ fn spawn_lmi_heartbeat(
 /// LMI event loop. Telemetry-driven; `/event/next` is used only as a
 /// SHUTDOWN waiter.
 pub async fn execute_lmi_mode_event_loop(components: &mut ExtensionComponents) -> u32 {
-    debug_assert!(components.deployment.is_lmi(), "LMI loop entered without LMI deployment context");
+    debug_assert!(
+        components.deployment.is_lmi(),
+        "LMI loop entered without LMI deployment context"
+    );
     debug_assert!(components.apm_mode_enabled, "LMI must force APM mode");
 
     // The heartbeat flush task runs concurrently: /event/next below blocks
@@ -314,26 +320,25 @@ pub async fn execute_lmi_mode_event_loop(components: &mut ExtensionComponents) -
     loop {
         debug!("LMI mode: waiting for SHUTDOWN (INVOKE is not delivered on LMI)");
 
-        let runtime_event = match runtime::fetch_next_event(
-            &components.client,
-            &components.extension_id,
-        )
-        .await
-        {
-            Ok(event) => event,
-            Err(e) => {
-                let error_msg = e.to_string();
-                if error_msg.contains("403") || error_msg.contains("State transition") {
-                    error!("LMI mode: fatal /next error (403 — Lambda shutting down): {:?}", e);
-                    let _ = cancel_tx.send(true);
-                    drain_on_shutdown_with_timeout(components, None).await;
-                    info!("LMI mode: emergency shutdown cleanup completed. Extension exiting.");
-                    break;
+        let runtime_event =
+            match runtime::fetch_next_event(&components.client, &components.extension_id).await {
+                Ok(event) => event,
+                Err(e) => {
+                    let error_msg = e.to_string();
+                    if error_msg.contains("403") || error_msg.contains("State transition") {
+                        error!(
+                            "LMI mode: fatal /next error (403 — Lambda shutting down): {:?}",
+                            e
+                        );
+                        let _ = cancel_tx.send(true);
+                        drain_on_shutdown_with_timeout(components, None).await;
+                        info!("LMI mode: emergency shutdown cleanup completed. Extension exiting.");
+                        break;
+                    }
+                    error!("LMI mode: error receiving next event: {:?}. Continuing.", e);
+                    continue;
                 }
-                error!("LMI mode: error receiving next event: {:?}. Continuing.", e);
-                continue;
-            }
-        };
+            };
 
         event_counter = event_counter.saturating_add(1);
 
@@ -426,9 +431,7 @@ async fn retry_lmi_failed_agent_payloads(apm_app: &crate::apm::SharedApmApp) {
     let mut dropped = 0usize;
 
     for mut payload in payloads {
-        let age_hours = now
-            .signed_duration_since(payload.failed_at)
-            .num_hours();
+        let age_hours = now.signed_duration_since(payload.failed_at).num_hours();
         if age_hours >= 24 {
             warn!(
                 "LMI: dropping agent payload for request {} ({}h old, exceeds 24h TTL)",

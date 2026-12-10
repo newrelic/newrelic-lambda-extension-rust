@@ -5,6 +5,6 @@
 //! including the client for sending data, payload definitions, and the harvesting logic.
 
 pub mod client;
-pub mod payload;
 pub mod flush;
+pub mod payload;
 pub mod tls_fallback;

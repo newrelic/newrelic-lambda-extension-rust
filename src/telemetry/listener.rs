@@ -2,29 +2,29 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
+    agent::batch::{add_to_batch, AGENT_BATCH_BUFFER},
     logs::processor::LogProcessor,
     platform::processor::PlatformProcessor,
-    agent::batch::{AGENT_BATCH_BUFFER, add_to_batch},
     request::{
-        get_agent_buffer, get_request_context, set_pending_report,
-        CURRENT_ACTIVE_REQUEST_ID, TELEMETRY_CURRENT_REQUEST_ID,
+        get_agent_buffer, get_request_context, set_pending_report, CURRENT_ACTIVE_REQUEST_ID,
+        TELEMETRY_CURRENT_REQUEST_ID,
     },
 };
 use chrono::{DateTime, Utc};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use std::{
+    convert::Infallible,
     io::{Error, Result},
     net::SocketAddr,
     sync::Arc,
-    convert::Infallible,
 };
-use tracing::{debug, error, trace, warn};
-use hyper::{Request, Response, StatusCode};
-use hyper::body::{Incoming, Bytes};
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
-use http_body_util::{BodyExt, Full};
 use tokio::net::TcpListener;
+use tracing::{debug, error, trace, warn};
 
 /// After a successful standard-mode `platform.report`/agent-payload pairing, trigger
 /// an immediate batch send when `NEW_RELIC_EXTENSION_SYNCHRONOUS_FLUSH` is enabled.
@@ -41,7 +41,8 @@ use tokio::net::TcpListener;
 /// hasn't been set yet — only possible in the brief startup window before `main.rs`
 /// populates it, well before any `platform.report` can arrive.
 fn maybe_send_immediately_if_blocking_enabled() {
-    let Some((client, config, _log_processor)) = crate::event_loop::SERVERLESS_SEND_CONTEXT.get() else {
+    let Some((client, config, _log_processor)) = crate::event_loop::SERVERLESS_SEND_CONTEXT.get()
+    else {
         debug!("SERVERLESS_SEND_CONTEXT not yet set - skipping immediate-send check");
         return;
     };
@@ -90,7 +91,8 @@ pub(crate) async fn setup_telemetry_listener(
     is_apm_mode: bool,
     is_lmi: bool,
 ) -> Result<SocketAddr> {
-    setup_telemetry_listener_on_port(0, log_processor, platform_processor, is_apm_mode, is_lmi).await
+    setup_telemetry_listener_on_port(0, log_processor, platform_processor, is_apm_mode, is_lmi)
+        .await
 }
 
 /// Fixed order, so a restart picks the same port again and the subscription destination stays stable.
@@ -121,9 +123,21 @@ pub(crate) async fn bind_first_available(ports: &[u16]) -> Result<TcpListener> {
             }
         }
     }
-    let e = last_err.unwrap_or_else(|| Error::new(std::io::ErrorKind::InvalidInput, "no telemetry ports to try"));
-    let tried = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
-    Err(Error::new(e.kind(), format!("cannot bind any telemetry port (tried {tried}): {e}")))
+    let e = last_err.unwrap_or_else(|| {
+        Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "no telemetry ports to try",
+        )
+    });
+    let tried = ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(Error::new(
+        e.kind(),
+        format!("cannot bind any telemetry port (tried {tried}): {e}"),
+    ))
 }
 
 /// Starts the listener on the configured port for this deployment; `None` means degraded mode.
@@ -150,7 +164,15 @@ pub(crate) async fn start_listener_or_degrade(
     is_apm_mode: bool,
     is_lmi: bool,
 ) -> Option<SocketAddr> {
-    match setup_telemetry_listener_on_port(port, log_processor, platform_processor, is_apm_mode, is_lmi).await {
+    match setup_telemetry_listener_on_port(
+        port,
+        log_processor,
+        platform_processor,
+        is_apm_mode,
+        is_lmi,
+    )
+    .await
+    {
         Ok(addr) => Some(addr),
         Err(e) => {
             crate::request::degrade_telemetry_api(e);
@@ -191,10 +213,10 @@ pub(crate) async fn setup_telemetry_listener_on_port(
                                 is_lmi_clone,
                             )
                         });
-                        
+
                         if let Err(e) = hyper::server::conn::http1::Builder::new()
                             .serve_connection(io, service)
-                            .await 
+                            .await
                         {
                             error!("Error serving connection: {}", e);
                         }
@@ -222,10 +244,13 @@ async fn handle_telemetry_request(
     let body_bytes = match req.collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
-            return Ok(simple_response(StatusCode::BAD_REQUEST, "Failed to read body"))
+            return Ok(simple_response(
+                StatusCode::BAD_REQUEST,
+                "Failed to read body",
+            ))
         }
     };
-    
+
     let body_str = String::from_utf8(body_bytes.to_vec()).unwrap_or_default();
 
     match serde_json::from_str::<Vec<TelemetryRecord>>(&body_str) {
@@ -255,7 +280,10 @@ async fn handle_telemetry_request(
                                     }
                                     crate::request::ensure_lmi_request_slot(request_id_str);
                                 }
-                                debug!("platform.start: Updated telemetry request_id to: {}", request_id_str);
+                                debug!(
+                                    "platform.start: Updated telemetry request_id to: {}",
+                                    request_id_str
+                                );
                             }
                         }
                         platform_processor.process_record(record);
@@ -271,7 +299,10 @@ async fn handle_telemetry_request(
                     "platform.runtimeDone" => {
                         if let Some(request_id_value) = record.record.get("requestId") {
                             if let Some(request_id_str) = request_id_value.as_str() {
-                                debug!("platform.runtimeDone received for request: {}", request_id_str);
+                                debug!(
+                                    "platform.runtimeDone received for request: {}",
+                                    request_id_str
+                                );
                                 // Wakes the event loop's end-of-invocation flush waiter AND
                                 // records the firing timestamp (on RequestData if it exists
                                 // yet, else in PREFIRED_RUNTIME_DONE for
@@ -287,14 +318,21 @@ async fn handle_telemetry_request(
                     "platform.report" => {
                         if let Some(request_id_value) = record.record.get("requestId") {
                             if let Some(request_id_str) = request_id_value.as_str() {
-                                if let Some(report_line) = platform_processor.convert_platform_report_to_log_line(&record) {
-
+                                if let Some(report_line) =
+                                    platform_processor.convert_platform_report_to_log_line(&record)
+                                {
                                     if is_apm_mode {
                                         // APM MODE: Send platform.report as metrics immediately, NO matching with agent payloads
                                         let apm_app_read = crate::APM_APP.read().await;
                                         let current_arn = crate::get_global_fallback_arn();
                                         let send_failed = if let Some(ref app) = *apm_app_read {
-                                            let failed = if let Err(e) = app.send_platform_report_metrics(&report_line, &current_arn).await {
+                                            let failed = if let Err(e) = app
+                                                .send_platform_report_metrics(
+                                                    &report_line,
+                                                    &current_arn,
+                                                )
+                                                .await
+                                            {
                                                 warn!("APM mode: Failed to send platform.report metrics for {}: {} - will retry", request_id_str, e);
                                                 true
                                             } else {
@@ -305,7 +343,8 @@ async fn handle_telemetry_request(
                                             // this request's agent buffer now that the invocation has
                                             // ended. Also rebinds stale run_id failures to the live session.
                                             if is_lmi {
-                                                drain_lmi_request_on_report(request_id_str, app).await;
+                                                drain_lmi_request_on_report(request_id_str, app)
+                                                    .await;
                                             }
                                             failed
                                         } else {
@@ -322,16 +361,20 @@ async fn handle_telemetry_request(
                                     } else {
                                         // STANDARD MODE: Match platform.report with agent payloads for batching
                                         // platform.report may arrive in same or next invocation (after freeze/thaw)
-                                        if let Some(mut batch_item) = AGENT_BATCH_BUFFER.get_mut(request_id_str) {
+                                        if let Some(mut batch_item) =
+                                            AGENT_BATCH_BUFFER.get_mut(request_id_str)
+                                        {
                                             batch_item.report_line = Some(report_line);
                                             debug!("Serverless mode: Matched platform.report with batched agent for request: {}", request_id_str);
                                             drop(batch_item);
                                             maybe_send_immediately_if_blocking_enabled();
-                                        }
-                                        else if let Some(buffer) = get_agent_buffer(request_id_str) {
+                                        } else if let Some(buffer) =
+                                            get_agent_buffer(request_id_str)
+                                        {
                                             let arn = get_request_context(request_id_str)
                                                 .and_then(|ctx_ref| {
-                                                    ctx_ref.lock()
+                                                    ctx_ref
+                                                        .lock()
                                                         .ok()
                                                         .map(|ctx| ctx.invoked_function_arn.clone())
                                                         .filter(|arn| !arn.is_empty())
@@ -378,8 +421,7 @@ async fn handle_telemetry_request(
                                                 set_pending_report(request_id_str, report_line);
                                                 debug!("Serverless mode: Stored platform.report for request: {} (will be matched with agent payload)", request_id_str);
                                             }
-                                        }
-                                        else {
+                                        } else {
                                             set_pending_report(request_id_str, report_line);
                                             debug!("Serverless mode: Stored platform.report for request: {} (will be matched with agent payload)", request_id_str);
                                         }
@@ -432,7 +474,10 @@ async fn handle_telemetry_request(
                                 crate::telemetry::normal_log_stream::NORMAL_LAMBDA_LOG_STREAM
                                     .write()
                                     .await;
-                            debug!("Captured best-effort log stream from initStart: {}", instance_id);
+                            debug!(
+                                "Captured best-effort log stream from initStart: {}",
+                                instance_id
+                            );
                             *guard = Some(instance_id.to_string());
                         }
                         // Existing log-emission path stays the source of truth
@@ -445,7 +490,8 @@ async fn handle_telemetry_request(
                         // cold-start signal. Set LMI_COLD_START_SEEN so the heartbeat can
                         // fire version-detail tagging exactly once.
                         if is_lmi {
-                            crate::LMI_COLD_START_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
+                            crate::LMI_COLD_START_SEEN
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
                             debug!("LMI: platform.initReport received — cold start detected, version tagging eligible");
                         }
                         platform_processor.process_record(record);
@@ -456,24 +502,26 @@ async fn handle_telemetry_request(
                     }
                 }
             }
-            
+
             if function_count > 0 || extension_count > 0 || platform_count > 0 {
-                let is_cold_start = !crate::IS_WARM_START.load(std::sync::atomic::Ordering::Relaxed);
+                let is_cold_start =
+                    !crate::IS_WARM_START.load(std::sync::atomic::Ordering::Relaxed);
                 if is_cold_start && function_count > 0 {
-                    debug!("COLD START: Successfully received {} function logs via telemetry API!", function_count);
+                    debug!(
+                        "COLD START: Successfully received {} function logs via telemetry API!",
+                        function_count
+                    );
                 }
-               
             } else {
                 debug!("No telemetry records processed in this batch");
             }
-            
+
             if function_completed {
                 trace!("Function execution completed - telemetry accumulated for main loop flush");
             }
         }
         Err(e) => {
             error!("Failed to parse telemetry records: {}", e);
-
         }
     }
 
@@ -483,7 +531,10 @@ async fn handle_telemetry_request(
 /// A plain-text response. `Response::builder()` only fails on an invalid status/header, which a
 /// constant never is; the fallback keeps even that case from panicking.
 fn simple_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
-    Response::builder().status(status).body(Full::new(Bytes::from(body))).unwrap_or_else(|_| Response::new(Full::new(Bytes::from(body))))
+    Response::builder()
+        .status(status)
+        .body(Full::new(Bytes::from(body)))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from(body))))
 }
 
 /// Drain all buffered agent payloads for `request_id` and retry any previously-failed
@@ -499,7 +550,10 @@ async fn drain_lmi_request_on_report(request_id: &str, app: &crate::apm::ApmApp)
         Some(buffer_arc) => match buffer_arc.lock() {
             Ok(mut guard) => std::mem::take(&mut *guard),
             Err(_) => {
-                warn!("LMI drain: failed to lock agent buffer for request {}", request_id);
+                warn!(
+                    "LMI drain: failed to lock agent buffer for request {}",
+                    request_id
+                );
                 return;
             }
         },
@@ -510,12 +564,19 @@ async fn drain_lmi_request_on_report(request_id: &str, app: &crate::apm::ApmApp)
     };
 
     if !payloads.is_empty() {
-        debug!("LMI drain: processing {} buffered payload(s) for request {}", payloads.len(), request_id);
+        debug!(
+            "LMI drain: processing {} buffered payload(s) for request {}",
+            payloads.len(),
+            request_id
+        );
         for payload in payloads {
             if let Err(e) = app.process_agent_payload(payload, request_id).await {
                 // Payload is now in FAILED_TELEMETRY_BUFFER; retry below will rebind it
                 // to the live run_id so it doesn't fail forever on a stale session.
-                warn!("LMI drain: payload send failed for request {}: {}", request_id, e);
+                warn!(
+                    "LMI drain: payload send failed for request {}: {}",
+                    request_id, e
+                );
             }
         }
     }
