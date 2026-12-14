@@ -1689,6 +1689,32 @@ async fn wait_for_runtime_done_returns_false_when_deadline_expires_before_signal
     REQUEST_DATA.remove(request_id);
 }
 
+// A later invocation's pending-payload drain can run full cleanup for this request while its own
+// task is still waiting for runtime.done. The late runtimeDone then finds no REQUEST_DATA entry and
+// can never reach the waiter, so cleanup itself must release it.
+#[tokio::test]
+#[serial]
+async fn wait_for_runtime_done_is_released_when_state_is_cleaned_up_before_signal() {
+    let request_id = "wfrd-core-cleaned-up-while-waiting";
+    let config = make_config_for_serverless(false);
+    register_request_for_serverless(request_id, config.clone());
+
+    let start = std::time::Instant::now();
+    let waiter = tokio::spawn(wait_for_runtime_done(request_id, deadline_ms_from_now(30_000)));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    request::cleanup_request_processing_state(request_id);
+    request::record_runtime_done(request_id);
+
+    let signaled = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("cleanup must release the waiter instead of leaving it parked until the deadline")
+        .expect("waiter task must not panic");
+    assert!(!signaled, "a wake-up caused by cleanup is not a runtime.done signal");
+    assert!(start.elapsed() < Duration::from_secs(2));
+
+    request::PREFIRED_RUNTIME_DONE.remove(request_id);
+}
+
 // With a deadline so close that the 500ms INVOKE_DEADLINE_SAFETY_MARGIN_MS eats the
 // entire remaining time, the wait must return near-instantly (budget saturates to 0),
 // not sleep the full remaining-to-deadline window. Guards against the pre-fix behavior

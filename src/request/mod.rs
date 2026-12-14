@@ -510,7 +510,12 @@ pub fn cleanup_request_processing_state_internal(request_id: &str, skip_buffer_c
         // delivery as request N's events, AFTER N's processing already ran full cleanup.
         // Without this removal the PREFIRED_RUNTIME_DONE entry would never be consumed
         // (create_request_processing_state for a completed request_id is never called again).
-        REQUEST_DATA.remove(request_id);
+        // Release any task still parked in wait_for_runtime_done on this entry's Notify. Once the
+        // entry is gone, a late runtimeDone lands in PREFIRED_RUNTIME_DONE and can no longer reach
+        // that Notify, so the waiter would otherwise sleep until the function deadline.
+        if let Some((_, data)) = REQUEST_DATA.remove(request_id) {
+            data.runtime_done_notify.notify_one();
+        }
         PREFIRED_RUNTIME_DONE.remove(request_id);
     }
     // Partial cleanup (skip_buffer_cleanup=true): keep context/buffer/creation_invocation

@@ -1578,12 +1578,20 @@ async fn wait_for_runtime_done(request_id: &str, deadline_ms: i64) -> bool {
         FALLBACK_RUNTIME_DONE_WAIT_MS
     };
 
-    let signal = tokio::select! {
+    let woken = tokio::select! {
         _ = notify.notified() => true,
         _ = tokio::time::sleep(Duration::from_millis(remaining_ms)) => false,
     };
+    // Full cleanup also wakes this Notify, so a wake-up only counts as runtime.done while the
+    // request's state still exists.
+    let signal = woken && request::get_runtime_done_notify(request_id).is_some();
 
-    if signal {
+    if woken && !signal {
+        debug!(
+            "runtime.done wait released for request: {} - its state was cleaned up by a later invocation",
+            request_id
+        );
+    } else if signal {
         debug!(
             "runtime.done signal received for request: {} (after {}ms)",
             request_id,
