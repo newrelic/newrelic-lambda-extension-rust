@@ -1650,8 +1650,7 @@ async fn wait_for_runtime_done_returns_true_when_pre_fired() {
     let config = make_config_for_serverless(false);
     register_request_for_serverless(request_id, config.clone());
 
-    let notify = request::get_runtime_done_notify(request_id).expect("notify must exist after registration");
-    notify.notify_one(); // pre-fire: notified() below resolves immediately
+    request::record_runtime_done(request_id); // pre-fire: notified() below resolves immediately
 
     let start = std::time::Instant::now();
     let signaled = wait_for_runtime_done(request_id, deadline_ms_from_now(5_000)).await;
@@ -1689,6 +1688,12 @@ async fn wait_for_runtime_done_returns_false_when_deadline_expires_before_signal
     REQUEST_DATA.remove(request_id);
 }
 
+// Polls `waiter` once and reports whether it is still pending. After a pending poll of
+// wait_for_runtime_done, the waiter holds the request's Notify and is parked on it.
+async fn is_pending_after_one_poll<F: std::future::Future>(mut waiter: std::pin::Pin<&mut F>) -> bool {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(waiter.as_mut().poll(cx).is_pending())).await
+}
+
 // A later invocation's pending-payload drain can run full cleanup for this request while its own
 // task is still waiting for runtime.done. The late runtimeDone then finds no REQUEST_DATA entry and
 // can never reach the waiter, so cleanup itself must release it.
@@ -1699,20 +1704,63 @@ async fn wait_for_runtime_done_is_released_when_state_is_cleaned_up_before_signa
     let config = make_config_for_serverless(false);
     register_request_for_serverless(request_id, config.clone());
 
-    let start = std::time::Instant::now();
-    let waiter = tokio::spawn(wait_for_runtime_done(request_id, deadline_ms_from_now(30_000)));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let waiter = wait_for_runtime_done(request_id, deadline_ms_from_now(30_000));
+    tokio::pin!(waiter);
+    assert!(is_pending_after_one_poll(waiter.as_mut()).await, "the waiter must be parked before cleanup runs");
     request::cleanup_request_processing_state(request_id);
     request::record_runtime_done(request_id);
 
     let signaled = tokio::time::timeout(Duration::from_secs(2), waiter)
         .await
-        .expect("cleanup must release the waiter instead of leaving it parked until the deadline")
-        .expect("waiter task must not panic");
+        .expect("cleanup must release the waiter instead of leaving it parked until the deadline");
     assert!(!signaled, "a wake-up caused by cleanup is not a runtime.done signal");
-    assert!(start.elapsed() < Duration::from_secs(2));
 
     request::PREFIRED_RUNTIME_DONE.remove(request_id);
+}
+
+// runtimeDone arrives, then full cleanup removes the entry before the woken waiter runs again.
+// The signal was real, so the waiter must still report it and the caller keeps its log grace period.
+#[tokio::test]
+#[serial]
+async fn wait_for_runtime_done_reports_signal_when_state_is_cleaned_up_after_signal() {
+    let request_id = "wfrd-core-cleaned-up-after-signal";
+    let config = make_config_for_serverless(false);
+    register_request_for_serverless(request_id, config.clone());
+
+    let waiter = wait_for_runtime_done(request_id, deadline_ms_from_now(30_000));
+    tokio::pin!(waiter);
+    assert!(is_pending_after_one_poll(waiter.as_mut()).await, "the waiter must be parked before runtimeDone fires");
+    request::record_runtime_done(request_id);
+    request::cleanup_request_processing_state(request_id);
+
+    let signaled = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("runtimeDone must wake the waiter");
+    assert!(signaled, "a runtime.done recorded before cleanup is still a runtime.done signal");
+}
+
+// Cleanup releases the waiter, then a delayed platform.start recreates the request's entry
+// (ensure_lmi_request_slot) before the woken waiter runs again. The new entry has seen no
+// runtimeDone, so the waiter must not report one.
+#[tokio::test]
+#[serial]
+async fn wait_for_runtime_done_reports_no_signal_when_state_is_recreated_after_cleanup() {
+    let request_id = "wfrd-core-recreated-after-cleanup";
+    let config = make_config_for_serverless(false);
+    register_request_for_serverless(request_id, config.clone());
+
+    let waiter = wait_for_runtime_done(request_id, deadline_ms_from_now(30_000));
+    tokio::pin!(waiter);
+    assert!(is_pending_after_one_poll(waiter.as_mut()).await, "the waiter must be parked before cleanup runs");
+    request::cleanup_request_processing_state(request_id);
+    request::ensure_lmi_request_slot(request_id);
+
+    let signaled = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("cleanup must release the waiter instead of leaving it parked until the deadline");
+    assert!(!signaled, "a recreated entry with no runtimeDone is not a runtime.done signal");
+
+    REQUEST_DATA.remove(request_id);
 }
 
 // With a deadline so close that the 500ms INVOKE_DEADLINE_SAFETY_MARGIN_MS eats the
@@ -3568,8 +3616,7 @@ async fn wait_for_runtime_done_uses_fallback_when_deadline_is_past() {
     register_request_for_serverless(request_id, config.clone());
 
     // Pre-fire the notify so notified() resolves instantly even via the fallback path.
-    let notify = request::get_runtime_done_notify(request_id).expect("notify must exist after registration");
-    notify.notify_one();
+    request::record_runtime_done(request_id);
 
     let start = std::time::Instant::now();
     let signaled = wait_for_runtime_done(request_id, deadline_ms_from_now(-1_000)).await; // already expired → stale-deadline fallback branch

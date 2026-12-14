@@ -1559,7 +1559,7 @@ async fn wait_for_runtime_done(request_id: &str, deadline_ms: i64) -> bool {
     if !request::runtime_done_expected() {
         return false;
     }
-    let Some(notify) = request::get_runtime_done_notify(request_id) else {
+    let Some((notify, runtime_done_at_ms)) = request::get_runtime_done_signal(request_id) else {
         return false;
     };
 
@@ -1582,13 +1582,14 @@ async fn wait_for_runtime_done(request_id: &str, deadline_ms: i64) -> bool {
         _ = notify.notified() => true,
         _ = tokio::time::sleep(Duration::from_millis(remaining_ms)) => false,
     };
-    // Full cleanup also wakes this Notify, so a wake-up only counts as runtime.done while the
-    // request's state still exists.
-    let signal = woken && request::get_runtime_done_notify(request_id).is_some();
+    // Full cleanup also wakes this Notify, so a wake-up only counts as runtime.done when its
+    // timestamp was recorded. Read the handle taken before the wait, not REQUEST_DATA: by now the
+    // entry can be gone (cleanup after a real signal) or recreated (a delayed platform.start).
+    let signal = woken && runtime_done_at_ms.load(std::sync::atomic::Ordering::Relaxed) != 0;
 
     if woken && !signal {
         debug!(
-            "runtime.done wait released for request: {} - its state was cleaned up by a later invocation",
+            "runtime.done wait released for request: {} - its state was cleaned up before runtime.done arrived",
             request_id
         );
     } else if signal {

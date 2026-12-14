@@ -150,11 +150,14 @@ pub fn remove_pending_report(request_id: &str) -> Option<String> {
     REQUEST_DATA.get_mut(request_id).and_then(|mut entry| entry.pending_report.take())
 }
 
-/// Get the runtime-done notify for a request (used by the event loop to wait, and by the
-/// telemetry listener to signal). Returns None if the request is not registered yet —
-/// callers must then record the pre-fire in PREFIRED_RUNTIME_DONE.
-pub fn get_runtime_done_notify(request_id: &str) -> Option<Arc<Notify>> {
-    REQUEST_DATA.get(request_id).map(|entry| entry.runtime_done_notify.clone())
+/// Get the runtime-done notify and timestamp for a request, from one lookup so both belong to the
+/// same entry. The event loop holds them across its wait: the entry can be removed or recreated
+/// while it waits, and these handles still report what happened to the entry it waited on.
+/// Returns None if the request is not registered.
+pub fn get_runtime_done_signal(request_id: &str) -> Option<(Arc<Notify>, Arc<AtomicI64>)> {
+    REQUEST_DATA
+        .get(request_id)
+        .map(|entry| (entry.runtime_done_notify.clone(), entry.runtime_done_at_ms.clone()))
 }
 
 /// Push an immediate-send task handle for a request under
@@ -267,7 +270,7 @@ pub static ORPHANED_PAYLOADS: Lazy<Arc<std::sync::Mutex<Vec<Vec<u8>>>>> =
 ///
 /// Race: on very fast functions (< 50 ms), runtimeDone can arrive at the telemetry
 /// listener while the event loop is still constructing the per-request state.
-/// get_runtime_done_notify() returns None → notify_one() is skipped → the Notify
+/// The REQUEST_DATA lookup returns None → notify_one() is skipped → the Notify
 /// created later by create_request_processing_state() is never signalled → the
 /// wait_for_runtime_done_with_grace call sleeps until the full Lambda deadline.
 ///
@@ -279,7 +282,7 @@ pub static PREFIRED_RUNTIME_DONE: Lazy<DashMap<String, i64>> =
 
 /// Record that `platform.runtimeDone` fired for `request_id`, whether or not its
 /// `RequestData` exists yet. The single call site for both: the telemetry listener
-/// calls this instead of separately checking `get_runtime_done_notify` +
+/// calls this instead of separately checking `REQUEST_DATA` +
 /// `record_prefired_runtime_done`, so the timestamp is never recorded in one path but
 /// not the other.
 pub fn record_runtime_done(request_id: &str) {

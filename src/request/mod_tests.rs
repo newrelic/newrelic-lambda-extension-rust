@@ -1661,12 +1661,12 @@ mod tests {
     }
 
     // ========================================================================
-    // get_runtime_done_notify
+    // get_runtime_done_signal
     // ========================================================================
 
     #[test]
     #[serial]
-    fn get_runtime_done_notify_returns_some_for_known_request_and_none_for_unknown() {
+    fn get_runtime_done_signal_returns_some_for_known_request_and_none_for_unknown() {
         clear_request_state();
         REQUEST_DATA.insert("req-notify".to_string(), RequestData {
             context: Arc::new(Mutex::new(InvocationContext::default())),
@@ -1679,8 +1679,8 @@ mod tests {
             invoked_function_arn: String::new(),
         });
 
-        assert!(get_runtime_done_notify("req-notify").is_some());
-        assert!(get_runtime_done_notify("no-such-req").is_none());
+        assert!(get_runtime_done_signal("req-notify").is_some());
+        assert!(get_runtime_done_signal("no-such-req").is_none());
         clear_request_state();
     }
 
@@ -2081,7 +2081,7 @@ mod tests {
         );
 
         // The notify must also have fired (consistent with the pre-existing contract).
-        let notify = get_runtime_done_notify(request_id).expect("notify must exist");
+        let (notify, _) = get_runtime_done_signal(request_id).expect("notify must exist");
         // notify_one() stores exactly one permit; this must not block.
         let notified = notify.notified();
         tokio::pin!(notified);
