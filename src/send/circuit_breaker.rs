@@ -140,7 +140,8 @@ impl ConsecutiveFailureBreaker {
         Self::from_env(threshold).with_skip_window(skip_window_from_env(skip_window))
     }
 
-    /// The invocations skipped while Open.
+    /// The invocations skipped while Open (read by the tests; `open_window` reads the field).
+    #[cfg(test)]
     pub fn skip_window(&self) -> u32 {
         self.skip_window
     }
