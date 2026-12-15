@@ -2224,7 +2224,7 @@ mod lmi_process_record_tests {
 mod coverage_tests {
     use super::super::LogProcessor;
     use crate::config::{ExtensionConfig, ExtensionSettings};
-    use crate::config::deployment::DeploymentContext;
+    use crate::config::deployment::{DeploymentContext, TelemetryMode};
     use crate::context::InvocationContext;
     use crate::newrelic::client::NewRelicClient;
     use crate::newrelic::flush::Flush;
@@ -2733,5 +2733,394 @@ mod coverage_tests {
         assert_eq!(p.log_batch.lock().unwrap().len(), 3);
         let _ = p.send_and_clear_batch_simple().await;
         assert_eq!(p.log_batch.lock().unwrap().len(), 0, "batch cleared after dedup + send");
+    }
+
+    // ── high tier: no count-based flush, short-invoke handling ────────────────
+
+    fn high_tier_processor(arn: &str, request_id: &str) -> LogProcessor {
+        high_tier_processor_with(arn, request_id, false)
+    }
+
+    /// Same, with trace-id collection on, so logs can be held for a trace id.
+    fn high_tier_processor_tracing(arn: &str, request_id: &str) -> LogProcessor {
+        high_tier_processor_with(arn, request_id, true)
+    }
+
+    fn high_tier_processor_with(arn: &str, request_id: &str, collect_trace_id: bool) -> LogProcessor {
+        let mut config = ExtensionConfig::default();
+        config.new_relic.log_endpoint = "http://127.0.0.1:1/log/v1".to_string();
+        config.extension.send_function_logs = true;
+        config.extension.send_tier = crate::send::SendTier::High;
+        config.new_relic.collect_trace_id = collect_trace_id;
+        let config = Arc::new(config);
+        let client = Arc::new(NewRelicClient::new(&config));
+        let ctx = Arc::new(Mutex::new(InvocationContext {
+            request_id: request_id.to_string(),
+            invoked_function_arn: arn.to_string(),
+            trace_id: None,
+        }));
+        LogProcessor::new(client, config, ctx, None)
+    }
+
+    fn stamped_log(request_id: &str, level: &str, msg: &str) -> LogMessage {
+        let mut log = make_log(msg);
+        log.attributes.insert("faas.execution".to_string(), serde_json::json!(request_id));
+        log.attributes.insert("level".to_string(), serde_json::json!(level));
+        log
+    }
+
+    #[tokio::test]
+    async fn high_tier_never_flushes_on_a_count() {
+        let p = high_tier_processor("arn:aws:lambda:us-east-1:123:function:f", "req-hi-25");
+        {
+            let mut batch = p.log_batch.lock().unwrap();
+            for i in 0..24 {
+                batch.push(make_log(&format!("log-{i}")));
+            }
+        }
+        let rec = crate::telemetry::listener::TelemetryRecord {
+            time: chrono::DateTime::from_timestamp(0, 0).expect("epoch"),
+            record_type: "function".to_string(),
+            record: serde_json::json!({
+                "timestamp": 0, "level": "INFO",
+                "requestId": "req-hi-25", "message": "log-24"
+            }),
+        };
+        p.process_record(rec).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(p.log_batch.lock().unwrap().len() >= 25, "25 logs do not trigger a flush in the high tier");
+    }
+
+    fn typed_log(log_type: &str, i: usize) -> LogMessage {
+        let mut log = make_log(&format!("{log_type}-{i}"));
+        log.attributes.insert("_nr.logType".to_string(), serde_json::json!(log_type));
+        log
+    }
+
+    fn push_typed(p: &LogProcessor, log_type: &str, n: usize) {
+        let mut batch = p.log_batch.lock().unwrap();
+        for i in 0..n {
+            batch.push(typed_log(log_type, i));
+        }
+    }
+
+    fn count_of(p: &LogProcessor, log_type: &str) -> usize {
+        p.log_batch.lock().unwrap().iter().filter(|l| l.message.starts_with(log_type)).count()
+    }
+
+    #[test]
+    fn high_tier_caps_each_log_type_at_the_per_type_limit() {
+        let p = high_tier_processor("arn:aws:lambda:us-east-1:123:function:f", "req-hi-cap");
+        push_typed(&p, "function", 110);
+        p.try_spawn_auto_flush();
+        let batch = p.log_batch.lock().unwrap();
+        assert_eq!(batch.len(), 100);
+        assert_eq!(batch[0].message, "function-10", "the oldest were dropped");
+    }
+
+    #[tokio::test]
+    async fn default_tier_keeps_the_newest_per_type_when_the_flush_cannot_run() {
+        let p = fast_fail_processor();
+        push_typed(&p, "function", 130);
+        p.is_auto_flushing.store(true, std::sync::atomic::Ordering::Release); // a flush is running, so none starts
+        p.try_spawn_auto_flush();
+        let batch = p.log_batch.lock().unwrap();
+        assert_eq!(batch.len(), 100);
+        assert_eq!(batch[0].message, "function-30");
+        assert_eq!(batch[99].message, "function-129");
+    }
+
+    #[tokio::test]
+    async fn a_batch_the_flush_takes_is_not_cut_by_the_cap() {
+        use std::io::Read;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+        let mut config = ExtensionConfig::default();
+        config.new_relic.license_key = Some("test-key".to_string());
+        config.new_relic.log_endpoint = format!("{}/log/v1", server.uri());
+        config.extension.send_function_logs = true;
+        let config = Arc::new(config);
+        let ctx = Arc::new(Mutex::new(InvocationContext {
+            request_id: "req-take".to_string(),
+            invoked_function_arn: "arn:aws:lambda:us-east-1:123:function:f".to_string(),
+            trace_id: None,
+        }));
+        let p = LogProcessor::new(Arc::new(NewRelicClient::new(&config)), config, ctx, None);
+        push_typed(&p, "function", 130);
+
+        p.try_spawn_auto_flush();
+
+        let mut sent = 0;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let requests = server.received_requests().await.unwrap();
+            if !requests.is_empty() {
+                let body = &requests[0].body;
+                let mut text = String::new();
+                if flate2::read::GzDecoder::new(&body[..]).read_to_string(&mut text).is_err() {
+                    text = String::from_utf8_lossy(body).into_owned();
+                }
+                sent = text.matches("function-").count();
+                break;
+            }
+        }
+        assert_eq!(sent, 130, "every log the flush took reaches the endpoint");
+    }
+
+    #[tokio::test]
+    async fn log_types_are_capped_independently_to_three_times_the_limit() {
+        let p = fast_fail_processor();
+        push_typed(&p, "function", 120);
+        push_typed(&p, "platform", 150);
+        push_typed(&p, "extension", 105);
+        p.is_auto_flushing.store(true, std::sync::atomic::Ordering::Release); // a flush is running, so none starts
+        p.try_spawn_auto_flush();
+        assert_eq!(count_of(&p, "function"), 100);
+        assert_eq!(count_of(&p, "platform"), 100);
+        assert_eq!(count_of(&p, "extension"), 100);
+        assert_eq!(p.log_batch.lock().unwrap().len(), 300);
+    }
+
+    #[tokio::test]
+    async fn a_type_over_the_limit_leaves_the_other_types_untouched() {
+        let p = fast_fail_processor();
+        push_typed(&p, "platform", 7);
+        push_typed(&p, "function", 120);
+        p.is_auto_flushing.store(true, std::sync::atomic::Ordering::Release); // a flush is running, so none starts
+        p.try_spawn_auto_flush();
+        assert_eq!(count_of(&p, "platform"), 7);
+        assert_eq!(count_of(&p, "function"), 100);
+    }
+
+    #[tokio::test]
+    async fn serverless_caps_the_batch_per_type_too() {
+        let mut config = ExtensionConfig::default();
+        config.new_relic.log_endpoint = "http://127.0.0.1:1/log/v1".to_string();
+        config.deployment = DeploymentContext::Normal { mode: TelemetryMode::Serverless };
+        let config = Arc::new(config);
+        let client = Arc::new(NewRelicClient::new(&config));
+        let ctx = Arc::new(Mutex::new(InvocationContext::default()));
+        let p = LogProcessor::new(client, config, ctx, None);
+        push_typed(&p, "function", 120);
+        p.is_auto_flushing.store(true, std::sync::atomic::Ordering::Release); // a flush is running, so none starts
+        p.try_spawn_auto_flush();
+        assert_eq!(count_of(&p, "function"), 100);
+    }
+
+    #[tokio::test]
+    async fn lmi_batch_is_not_capped() {
+        let mut config = ExtensionConfig::default();
+        config.deployment = DeploymentContext::Lmi;
+        let config = Arc::new(config);
+        let client = Arc::new(NewRelicClient::new(&config));
+        let ctx = Arc::new(Mutex::new(InvocationContext::default()));
+        let p = LogProcessor::new(client, config, ctx, None);
+        push_typed(&p, "function", 150);
+        p.try_spawn_auto_flush();
+        assert_eq!(p.log_batch.lock().unwrap().len(), 150);
+    }
+
+    #[test]
+    fn has_error_log_for_sees_batched_and_held_error_logs_of_that_request_only() {
+        let p = high_tier_processor_tracing("arn:aws:lambda:us-east-1:123:function:f", "req-err");
+        assert!(!p.has_error_log_for("req-err"));
+
+        p.log_batch.lock().unwrap().push(stamped_log("req-err", "INFO", "fine"));
+        p.log_batch.lock().unwrap().push(stamped_log("other", "ERROR", "someone else's"));
+        assert!(!p.has_error_log_for("req-err"), "only this request's logs count");
+
+        p.pending_logs.as_ref().unwrap().lock().unwrap().push("req-err", stamped_log("req-err", "ERROR", "held"));
+        assert!(p.has_error_log_for("req-err"), "a held ERROR log counts");
+    }
+
+    #[test]
+    fn a_short_invoke_without_an_error_loses_all_its_logs_and_nothing_else() {
+        let p = high_tier_processor_tracing("arn:aws:lambda:us-east-1:123:function:f", "req-short");
+        {
+            let mut batch = p.log_batch.lock().unwrap();
+            batch.push(stamped_log("req-short", "INFO", "mine"));
+            batch.push(stamped_log("req-earlier", "INFO", "earlier invoke"));
+        }
+        p.pending_logs.as_ref().unwrap().lock().unwrap().push("req-short", stamped_log("req-short", "INFO", "held"));
+
+        p.apply_short_invoke("req-short", false);
+
+        let batch = p.log_batch.lock().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].message, "earlier invoke", "earlier invokes' logs are untouched");
+        drop(batch);
+        assert!(!p.has_held_logs_for("req-short"), "held logs are dropped too");
+    }
+
+    #[test]
+    fn a_short_invoke_with_an_error_keeps_only_its_error_logs() {
+        let p = high_tier_processor_tracing("arn:aws:lambda:us-east-1:123:function:f", "req-short-err");
+        {
+            let mut batch = p.log_batch.lock().unwrap();
+            batch.push(stamped_log("req-short-err", "INFO", "chatter"));
+            batch.push(stamped_log("req-short-err", "ERROR", "boom"));
+            batch.push(stamped_log("req-earlier", "INFO", "earlier invoke"));
+        }
+        p.pending_logs.as_ref().unwrap().lock().unwrap().push("req-short-err", stamped_log("req-short-err", "ERROR", "held boom"));
+        p.pending_logs.as_ref().unwrap().lock().unwrap().push("req-short-err", stamped_log("req-short-err", "DEBUG", "held chatter"));
+
+        p.apply_short_invoke("req-short-err", true);
+
+        let messages: Vec<String> = p.log_batch.lock().unwrap().iter().map(|l| l.message.clone()).collect();
+        assert_eq!(messages, vec!["boom", "earlier invoke", "held boom"]);
+        assert!(!p.has_held_logs_for("req-short-err"));
+    }
+
+    #[tokio::test]
+    async fn a_late_log_of_a_decided_short_invoke_is_filtered() {
+        use crate::send::short_invoke::{mark, ShortOutcome};
+        let p = high_tier_processor("arn:aws:lambda:us-east-1:123:function:f", "req-late-drop");
+        mark("req-late-drop", ShortOutcome::Dropped);
+
+        let rec = |level: &str| crate::telemetry::listener::TelemetryRecord {
+            time: chrono::DateTime::from_timestamp(0, 0).expect("epoch"),
+            record_type: "function".to_string(),
+            record: serde_json::json!({"timestamp": 0, "level": level, "requestId": "req-late-drop", "message": "late"}),
+        };
+        p.process_record(rec("ERROR")).await;
+        assert_eq!(p.log_batch.lock().unwrap().len(), 0, "a dropped short invoke takes no more logs");
+
+        mark("req-late-drop", ShortOutcome::ErrorKept);
+        p.process_record(rec("INFO")).await;
+        assert_eq!(p.log_batch.lock().unwrap().len(), 0, "a non-error log of an error invoke is dropped");
+        p.process_record(rec("ERROR")).await;
+        assert_eq!(p.log_batch.lock().unwrap().len(), 1, "its ERROR log is kept");
+    }
+
+    // ── logs: one attempt in APM mode, the usual retries in serverless mode ───────────────────
+
+    async fn failing_log_server() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A processor built the way `ProcessorFactory` builds it: it is always handed an APM
+    /// handle, even when APM mode is off (the handle then simply holds `None`).
+    fn processor_for_mode(server: &wiremock::MockServer, apm_lambda_mode: bool) -> (LogProcessor, NewRelicClient, ExtensionConfig) {
+        let mut config = ExtensionConfig::default();
+        config.new_relic.license_key = Some("test-key".to_string());
+        config.new_relic.log_endpoint = format!("{}/log/v1", server.uri());
+        config.new_relic.apm_lambda_mode = apm_lambda_mode;
+        let config = Arc::new(config);
+        let client = NewRelicClient::new(&config);
+        let ctx = Arc::new(Mutex::new(InvocationContext::default()));
+        let apm_handle = Some(Arc::new(tokio::sync::RwLock::new(None)));
+        let processor = LogProcessor::new(Arc::new(NewRelicClient::new(&config)), config.clone(), ctx, apm_handle);
+        (processor, client, (*config).clone())
+    }
+
+    #[tokio::test]
+    async fn apm_mode_makes_one_attempt_to_send_a_log_chunk() {
+        let server = failing_log_server().await;
+        let (p, client, config) = processor_for_mode(&server, true);
+
+        let result = p
+            .try_send_chunk(&client, &config, vec![make_log("one")], "arn:aws:lambda:us-east-1:123:function:f")
+            .await;
+
+        assert!(result.is_err(), "the chunk is handed back to be carried to the next invoke");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1, "no retry inside the call");
+    }
+
+    #[tokio::test]
+    async fn serverless_mode_still_retries_a_failing_log_endpoint() {
+        let server = failing_log_server().await;
+        let (p, client, config) = processor_for_mode(&server, false);
+
+        let result = p
+            .try_send_chunk(&client, &config, vec![make_log("one")], "arn:aws:lambda:us-east-1:123:function:f")
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            4,
+            "serverless mode keeps its first attempt plus 3 retries"
+        );
+    }
+
+    // ── several log chunks go out at the same time ────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_flush_of_several_chunks_sends_them_together() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(202).set_delay(std::time::Duration::from_millis(300)))
+            .mount(&server)
+            .await;
+        let mut config = ExtensionConfig::default();
+        config.new_relic.license_key = Some("test-key".to_string());
+        config.new_relic.log_endpoint = format!("{}/log/v1", server.uri());
+        config.extension.send_function_logs = true;
+        let config = Arc::new(config);
+        let ctx = Arc::new(Mutex::new(InvocationContext {
+            request_id: "req-chunks".to_string(),
+            invoked_function_arn: "arn:aws:lambda:us-east-1:123:function:f".to_string(),
+            trace_id: None,
+        }));
+        let p = LogProcessor::new(Arc::new(NewRelicClient::new(&config)), config, ctx, None);
+        // Each log is more than half of the 1 MB chunk limit, so each one is its own chunk.
+        {
+            let mut batch = p.log_batch.lock().unwrap();
+            for i in 0..3 {
+                batch.push(make_log(&format!("{i}-{}", "x".repeat(600_000))));
+            }
+        }
+
+        let started = std::time::Instant::now();
+        p.send_and_clear_batch_simple().await.unwrap();
+
+        assert_eq!(server.received_requests().await.unwrap().len(), 3, "three chunks, three requests");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(800),
+            "three 300 ms uploads must overlap, took {:?}",
+            started.elapsed()
+        );
+        assert!(p.log_batch.lock().unwrap().is_empty());
+    }
+    // ── logs: a failed chunk is counted, so the logs breaker can see it ───────────────────
+
+    #[tokio::test]
+    async fn a_failed_log_chunk_is_counted() {
+        use crate::logs::processor::log_send_failure_count;
+        let server = failing_log_server().await;
+        let (p, client, config) = processor_for_mode(&server, true);
+        let before = log_send_failure_count();
+
+        let result = p
+            .try_send_chunk(&client, &config, vec![make_log("one")], "arn:aws:lambda:us-east-1:123:function:f")
+            .await;
+
+        assert!(result.is_err());
+        assert!(log_send_failure_count() > before, "the failed chunk is counted");
+    }
+
+    #[tokio::test]
+    async fn a_delivered_log_chunk_is_not_counted_as_a_failure() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+        let (p, client, config) = processor_for_mode(&server, true);
+
+        let result = p
+            .try_send_chunk(&client, &config, vec![make_log("one")], "arn:aws:lambda:us-east-1:123:function:f")
+            .await;
+
+        assert!(result.is_ok());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 }

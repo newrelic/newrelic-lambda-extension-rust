@@ -386,7 +386,10 @@ impl ApmApp {
         let collector_host = self.collector_host.clone();
         let run_id = self.run_id.clone();
 
-        tokio::spawn(async move {
+        // Inside a high-tier batch this registers the POST so the batch can be cancelled
+        // (see `inflight`); everywhere else it is a plain spawn.
+        let tracked = super::inflight::prepare(&telemetry_type, &data, &request_id, &run_id, &collector_host);
+        super::inflight::spawn_tracked(tracked, move |mut guard| tokio::spawn(async move {
             let command = match telemetry_type.as_str() {
                 "metric_data" => CMD_METRICS,
                 "span_event_data" => CMD_SPAN_EVENTS,
@@ -413,17 +416,23 @@ impl ApmApp {
             )
             .await;
 
+            // No await between this and the buffering below, so a cancel cannot land
+            // between deciding to buffer and buffering. If a cancel claimed this POST,
+            // it buffers it instead and we must not.
+            let owns_outcome = guard.finish();
             if let Err(e) = send_result {
-                warn!("Failed to send {} for request {}: {} - buffering for retry", telemetry_type, request_id, e);
-                super::telemetry_buffer::buffer_failed_telemetry(
-                    telemetry_type.clone(),
-                    data,
-                    request_id,
-                    run_id,
-                    collector_host,
-                );
+                if owns_outcome {
+                    warn!("Failed to send {} for request {}: {} - buffering for retry", telemetry_type, request_id, crate::newrelic::send_error::describe_anyhow(&e));
+                    super::telemetry_buffer::buffer_failed_telemetry(
+                        telemetry_type.clone(),
+                        data,
+                        request_id,
+                        run_id,
+                        collector_host,
+                    );
+                }
             }
-        })
+        }))
     }
 
     /// Like `process_agent_payload`, but for multiple chunks from the same request —
@@ -529,19 +538,43 @@ impl ApmApp {
         log_line: &str,
         function_arn: &str,
     ) -> Result<()> {
+        self.send_platform_report_metrics_outcome(log_line, function_arn).await.map(|_| ())
+    }
+
+    /// Queue a REPORT's metrics for a later Metric API retry without sending them.
+    pub fn buffer_platform_report_metrics(&self, log_line: &str, function_arn: &str) {
+        if super::collector::is_telemetry_disabled("platform_metrics") {
+            return;
+        }
+        let Some(metrics_data) = parse_lambda_report_log(log_line, self.deployment) else {
+            return;
+        };
+        let function_name = std::env::var("NEW_RELIC_APP_NAME")
+            .unwrap_or_else(|_| std::env::var("AWS_LAMBDA_FUNCTION_NAME").unwrap_or_else(|_| "unknown".to_string()));
+        let metrics = convert_to_apm_metrics(&metrics_data, &self.entity_guid, &function_name, function_arn);
+        super::metric_api_buffer::buffer_failed_metric_api(metrics, self.metric_endpoint.clone(), None);
+    }
+
+    /// Like `send_platform_report_metrics`, but reports what happened:
+    /// `Some(true)` delivered, `Some(false)` failed and buffered, `None` nothing was sent.
+    pub async fn send_platform_report_metrics_outcome(
+        &self,
+        log_line: &str,
+        function_arn: &str,
+    ) -> Result<Option<bool>> {
         // Customer disabled platform metrics (NEW_RELIC_APM_DISABLE_TELEMETRY contains
         // platform_metrics): skip conversion and the Metric API send entirely.
         // Error-synthesis memory capture is a separate path and is unaffected.
         if super::collector::is_telemetry_disabled("platform_metrics") {
             debug!("APM platform metrics disabled - skipping REPORT conversion/send");
-            return Ok(());
+            return Ok(None);
         }
 
         let metrics_data = match parse_lambda_report_log(log_line, self.deployment) {
             Some(data) => data,
             None => {
                 debug!("Not a REPORT log or parse failed");
-                return Ok(());
+                return Ok(None);
             }
         };
 
@@ -576,12 +609,12 @@ impl ApmApp {
                     "APM mode: Successfully sent platform report metrics for request {}",
                     metrics_data.request_id
                 );
-                Ok(())
+                Ok(Some(true))
             }
             // Permanent failures (non-retryable 4xx) are dropped at the send site — nothing to retry.
             Err(e) if e.is_permanent() => {
                 error!("Platform metrics dropped (permanent): {}", e);
-                Ok(())
+                Ok(None)
             }
             // Transient/network failures: buffer for retry on a later invoke / at shutdown.
             Err(e) => {
@@ -597,7 +630,74 @@ impl ApmApp {
                     self.metric_endpoint.clone(),
                     retry_after,
                 );
-                Ok(())
+                Ok(Some(false))
+            }
+        }
+    }
+
+    /// Send several `platform.report` lines as platform metrics in as few requests as possible.
+    /// Each entry is a (REPORT log line, function ARN) pair. The Metric API takes any number of
+    /// data points in one request (up to 1 MB), so a backlog costs one round trip, not one per
+    /// report; a bigger one is split, and the requests go out at the same time. A request that
+    /// fails transiently is buffered for retry, as in `send_platform_report_metrics`.
+    pub async fn send_platform_reports_batched(&self, reports: &[(String, String)]) {
+        if super::collector::is_telemetry_disabled("platform_metrics") {
+            debug!("APM platform metrics disabled - skipping REPORT conversion/send");
+            return;
+        }
+        let function_name = std::env::var("NEW_RELIC_APP_NAME")
+            .unwrap_or_else(|_| std::env::var("AWS_LAMBDA_FUNCTION_NAME").unwrap_or_else(|_| "unknown".to_string()));
+
+        // (request id, its data points) for every line that really is a REPORT.
+        let converted: Vec<(String, Vec<Value>)> = reports
+            .iter()
+            .filter_map(|(log_line, function_arn)| {
+                let data = parse_lambda_report_log(log_line, self.deployment)?;
+                let metrics = convert_to_apm_metrics(&data, &self.entity_guid, &function_name, function_arn);
+                Some((data.request_id.clone(), metrics))
+            })
+            .collect();
+        if converted.is_empty() {
+            return;
+        }
+
+        let sizes: Vec<usize> = converted
+            .iter()
+            .map(|(_, metrics)| serde_json::to_vec(metrics).map_or(0, |bytes| bytes.len()))
+            .collect();
+        let sends: Vec<crate::send::concurrent::BoxedFuture<'_, ()>> =
+            super::collector::split_by_payload_size(&sizes, super::collector::MAX_METRIC_PAYLOAD_BYTES)
+                .into_iter()
+                .map(|range| {
+                    let group = &converted[range];
+                    Box::pin(self.send_report_group(group)) as crate::send::concurrent::BoxedFuture<'_, ()>
+                })
+                .collect();
+        crate::send::concurrent::join_all_concurrently(sends).await;
+    }
+
+    /// One request's worth of reports: send, and buffer the data points if it fails transiently.
+    async fn send_report_group(&self, group: &[(String, Vec<Value>)]) {
+        let metrics: Vec<Value> = group.iter().flat_map(|(_, metrics)| metrics.iter().cloned()).collect();
+        match send_platform_metrics(&self.client, &self.license_key, &self.metric_endpoint, &metrics).await {
+            Ok(()) => {
+                for (request_id, _) in group {
+                    // Same wording as the single-report path, so existing log queries still match.
+                    info!("APM mode: Successfully sent platform report metrics for request {}", request_id);
+                }
+            }
+            // Permanent failures (non-retryable 4xx) are dropped: retrying cannot help.
+            Err(e) if e.is_permanent() => {
+                error!("Platform metrics dropped (permanent): {}", e);
+            }
+            Err(e) => {
+                warn!(
+                    "Platform metrics for {} request(s) buffered for retry: {}",
+                    group.len(),
+                    e
+                );
+                let retry_after = e.retry_after();
+                super::metric_api_buffer::buffer_failed_metric_api(metrics, self.metric_endpoint.clone(), retry_after);
             }
         }
     }

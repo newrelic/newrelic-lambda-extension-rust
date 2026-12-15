@@ -243,8 +243,9 @@ pub async fn preconnect(
     base_host: &str,
     timeout_secs: u64,
 ) -> Result<String> {
+    let base = crate::apm::collector_url::collector_base(base_host);
     let url = format!(
-        "https://{base_host}/agent_listener/invoke_raw_method?marshal_format=json&protocol_version=17&method=preconnect&license_key={license_key}"
+        "{base}/agent_listener/invoke_raw_method?marshal_format=json&protocol_version=17&method=preconnect&license_key={license_key}"
     );
 
     let preconnect_req = vec![PreconnectRequest {
@@ -289,6 +290,7 @@ pub async fn preconnect(
             sanitized
         })?;
 
+    crate::newrelic::conn_reuse::note_connection("apm-preconnect", &response);
     let status = response.status();
     if !status.is_success() {
         let code = status.as_u16();
@@ -330,8 +332,9 @@ pub async fn connect(
     lmi_metadata: Option<crate::telemetry::managed_instance::ManagedInstanceMetadata>,
     deployment: DeploymentContext,
 ) -> Result<ConnectResponse> {
+    let base = crate::apm::collector_url::collector_base(collector_host);
     let url = format!(
-        "https://{collector_host}/agent_listener/invoke_raw_method?marshal_format=json&protocol_version=17&method=connect&license_key={license_key}"
+        "{base}/agent_listener/invoke_raw_method?marshal_format=json&protocol_version=17&method=connect&license_key={license_key}"
     );
 
     let (managed_instance_id, managed_instance_max_memory) = match lmi_metadata {
@@ -398,6 +401,7 @@ pub async fn connect(
             sanitized
         })?;
 
+    crate::newrelic::conn_reuse::note_connection("apm-connect", &response);
     let status = response.status();
     if !status.is_success() {
         let code = status.as_u16();

@@ -1,0 +1,10 @@
+.git
+target
+dist
+.layer
+.claude
+.code-review-graph
+audit-details
+test-logs
+examples
+src

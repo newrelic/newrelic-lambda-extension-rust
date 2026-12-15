@@ -103,6 +103,29 @@ pub fn is_telemetry_disabled(telemetry_type: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether collector/Metric API sends use the high-tier timeout; set once at startup
+/// (same pattern as `set_disabled_telemetry`, so callers need no config).
+static HIGH_TIER_SENDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record whether the extension runs in the high tier (called once at startup).
+pub fn set_high_tier_sends(high_tier: bool) {
+    HIGH_TIER_SENDS.store(high_tier, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Per-request total timeout for collector and Metric API sends: `SEND_TIMEOUT` in
+/// the high tier, else the fixed `DEFAULT_HTTP_TIMEOUT`.
+pub(crate) fn send_timeout_for(high_tier: bool) -> std::time::Duration {
+    if high_tier {
+        crate::newrelic::client::SEND_TIMEOUT
+    } else {
+        crate::config::DEFAULT_HTTP_TIMEOUT
+    }
+}
+
+fn send_timeout() -> std::time::Duration {
+    send_timeout_for(HIGH_TIER_SENDS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// HTTP status codes worth retrying — transient server/throttle conditions.
 /// 401/409 (restart) and 410 (disconnect) are handled separately and are NOT here.
 pub fn is_retryable_status(status: u16) -> bool {
@@ -117,6 +140,132 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
         .map(std::time::Duration::from_secs)
+}
+
+/// Build the Metric API request body: an array with one map, `{"common": {"attributes": ...},
+/// "metrics": [...]}`.
+///
+/// An attribute goes into `common` only if **every** data point in the request has it with the
+/// same value, and it is then removed from each data point, so the receiver sees exactly the
+/// same metrics, with the shared attributes written once. An attribute that differs between
+/// data points (the request id of different invocations, say) is never moved: each data point
+/// keeps its own. Timestamps, names, types and values are never touched. With fewer than two
+/// data points nothing is shared, so there is no `common` block.
+pub fn build_metric_payload(metrics: &[Value]) -> Value {
+    let shared = shared_attributes(metrics);
+    if shared.is_empty() {
+        return serde_json::json!([{ "metrics": metrics }]);
+    }
+    let stripped: Vec<Value> = metrics.iter().map(|metric| without_attributes(metric, &shared)).collect();
+    serde_json::json!([{ "common": { "attributes": shared }, "metrics": stripped }])
+}
+
+/// The attributes that every data point has, with the same value.
+fn shared_attributes(metrics: &[Value]) -> serde_json::Map<String, Value> {
+    if metrics.len() < 2 {
+        return serde_json::Map::new();
+    }
+    let attributes_of = |metric: &Value| metric.get("attributes").and_then(Value::as_object).cloned();
+    let Some(mut shared) = attributes_of(&metrics[0]) else {
+        return serde_json::Map::new();
+    };
+    for metric in &metrics[1..] {
+        let Some(attributes) = attributes_of(metric) else {
+            return serde_json::Map::new();
+        };
+        shared.retain(|key, value| attributes.get(key) == Some(value));
+        if shared.is_empty() {
+            break;
+        }
+    }
+    shared
+}
+
+/// A copy of the data point without the attributes that moved to `common`.
+fn without_attributes(metric: &Value, shared: &serde_json::Map<String, Value>) -> Value {
+    let mut metric = metric.clone();
+    if let Some(attributes) = metric.get_mut("attributes").and_then(Value::as_object_mut) {
+        attributes.retain(|key, _| !shared.contains_key(key));
+        if attributes.is_empty() {
+            if let Some(object) = metric.as_object_mut() {
+                object.remove("attributes");
+            }
+        }
+    }
+    metric
+}
+
+/// gzip-compress a request body (the Metric API takes `Content-Encoding: gzip`).
+pub(crate) fn gzip_bytes(data: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(data)?;
+    encoder.finish()
+}
+
+/// Test helper: the text of a gzip-compressed request body.
+#[cfg(test)]
+pub(crate) fn gunzip_text(body: &[u8]) -> String {
+    use std::io::Read;
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(body).read_to_string(&mut text).expect("a valid gzip body");
+    text
+}
+
+/// Test helper: the JSON payload of a gzip-compressed Metric API request body.
+#[cfg(test)]
+pub(crate) fn decode_metric_request(body: &[u8]) -> Value {
+    serde_json::from_str(&gunzip_text(body)).expect("the body is JSON")
+}
+
+/// Test helper: the data points a receiver ends up with, i.e. `common` attributes merged back
+/// into each one (a data point's own value wins, as the API defines).
+#[cfg(test)]
+pub(crate) fn expand_common(payload: &Value) -> Vec<Value> {
+    let mut all = Vec::new();
+    for map in payload.as_array().expect("an array of maps") {
+        let common = map["common"]["attributes"].as_object().cloned().unwrap_or_default();
+        for metric in map["metrics"].as_array().expect("a metrics array") {
+            let mut metric = metric.clone();
+            if !common.is_empty() {
+                let mut merged = common.clone();
+                if let Some(own) = metric.get("attributes").and_then(Value::as_object) {
+                    merged.extend(own.clone());
+                }
+                metric["attributes"] = Value::Object(merged);
+            }
+            all.push(metric);
+        }
+    }
+    all
+}
+
+/// The Metric API rejects a POST over 1 MB (10^6 bytes). Requests are kept under this, with
+/// margin for what the body adds around the data points.
+pub const MAX_METRIC_PAYLOAD_BYTES: usize = 900_000;
+
+/// Bytes around the data points in a request body: `[{"metrics":[` and `]}]`, with room to spare.
+const METRIC_PAYLOAD_OVERHEAD_BYTES: usize = 16;
+
+/// Split items (given by their serialized size) into consecutive groups that each fit one
+/// request of at most `max` bytes. An item larger than `max` gets a group of its own: it is
+/// sent as it is, and the API's answer decides what happens to it.
+pub fn split_by_payload_size(sizes: &[usize], max: usize) -> Vec<std::ops::Range<usize>> {
+    let mut groups = Vec::new();
+    let mut start = 0;
+    let mut total = METRIC_PAYLOAD_OVERHEAD_BYTES;
+    for (index, size) in sizes.iter().enumerate() {
+        let needed = size + 1; // the comma between data points
+        if index > start && total + needed > max {
+            groups.push(start..index);
+            start = index;
+            total = METRIC_PAYLOAD_OVERHEAD_BYTES;
+        }
+        total += needed;
+    }
+    if start < sizes.len() {
+        groups.push(start..sizes.len());
+    }
+    groups
 }
 
 /// Outcome classification for a Metric API send failure.
@@ -154,7 +303,7 @@ impl std::fmt::Display for MetricApiError {
             MetricApiError::Permanent { status } => {
                 write!(f, "Metric API permanent error (status {status})")
             }
-            MetricApiError::Network(e) => write!(f, "Metric API network error: {e}"),
+            MetricApiError::Network(e) => write!(f, "Metric API network error: {}", crate::newrelic::send_error::describe_anyhow(e)),
         }
     }
 }
@@ -184,8 +333,9 @@ pub async fn send_error_events(
         error_events
     ]);
 
+    let base = crate::apm::collector_url::collector_base(collector_host);
     let url = format!(
-        "https://{collector_host}/agent_listener/invoke_raw_method?marshal_format=json&protocol_version={PROTOCOL_VERSION}&method={CMD_ERROR_EVENTS}&license_key={license_key}&run_id={run_id}"
+        "{base}/agent_listener/invoke_raw_method?marshal_format=json&protocol_version={PROTOCOL_VERSION}&method={CMD_ERROR_EVENTS}&license_key={license_key}&run_id={run_id}"
     );
 
     let payload_json = serde_json::to_string(&wrapped_data)?;
@@ -212,8 +362,8 @@ pub async fn send_error_events(
         .header("Content-Type", "application/octet-stream")
         .header("User-Agent", get_user_agent())
         .header("Content-Encoding", "gzip")
+        .timeout(send_timeout())
         .body(compressed)
-        .timeout(std::time::Duration::from_secs(20))
         .send()
         .await
         // Strip the request URL (carries `license_key`) from any error before it
@@ -224,6 +374,7 @@ pub async fn send_error_events(
         })?;
     let duration = start_time.elapsed();
 
+    crate::newrelic::conn_reuse::note_connection("apm-error-events", &response);
     let status = response.status();
     let status_code = status.as_u16();
 
@@ -284,8 +435,9 @@ pub async fn send_apm_telemetry(
         }
     }
 
+    let base = crate::apm::collector_url::collector_base(collector_host);
     let url = format!(
-        "https://{collector_host}/agent_listener/invoke_raw_method?marshal_format=json&protocol_version={PROTOCOL_VERSION}&method={command}&license_key={license_key}&run_id={run_id}"
+        "{base}/agent_listener/invoke_raw_method?marshal_format=json&protocol_version={PROTOCOL_VERSION}&method={command}&license_key={license_key}&run_id={run_id}"
     );
 
     let payload_json = serde_json::to_string(&processed_data)?;
@@ -312,8 +464,8 @@ pub async fn send_apm_telemetry(
         .header("Content-Type", "application/octet-stream")
         .header("User-Agent", get_user_agent())
         .header("Content-Encoding", "gzip")
+        .timeout(send_timeout())
         .body(compressed)
-        .timeout(std::time::Duration::from_secs(20))
         .send()
         .await
         // Strip the request URL (carries `license_key`) from any error before it
@@ -324,6 +476,7 @@ pub async fn send_apm_telemetry(
         })?;
     let duration = start_time.elapsed();
 
+    crate::newrelic::conn_reuse::note_connection("apm-agent-data", &response);
     let status = response.status();
     let status_code = status.as_u16();
 
@@ -380,22 +533,26 @@ pub async fn send_platform_metrics(
         return Ok(());
     }
 
-    let payload = serde_json::json!([{
-        "metrics": metrics
-    }]);
+    let payload = build_metric_payload(metrics);
 
-    let payload_json = match serde_json::to_string(&payload) {
-        Ok(s) => s,
+    let payload_json = match serde_json::to_vec(&payload) {
+        Ok(bytes) => bytes,
         Err(e) => return Err(MetricApiError::Network(anyhow::Error::new(e))),
     };
 
-    debug!("Platform metrics payload JSON: {}", payload_json);
+    debug!("Platform metrics payload JSON: {}", String::from_utf8_lossy(&payload_json));
+
+    let body = match gzip_bytes(&payload_json) {
+        Ok(bytes) => bytes,
+        Err(e) => return Err(MetricApiError::Network(anyhow::Error::new(e))),
+    };
 
     debug!(
-        "Sending {} platform metrics to Metric API host {} ({} bytes uncompressed)",
+        "Sending {} platform metrics to Metric API host {} ({} bytes uncompressed, {} compressed)",
         metrics.len(),
         crate::newrelic::client::host_of(metric_endpoint),
-        payload_json.len()
+        payload_json.len(),
+        body.len()
     );
 
     let start_time = std::time::Instant::now();
@@ -404,8 +561,9 @@ pub async fn send_platform_metrics(
         .post(metric_endpoint)
         .header("Api-Key", license_key)
         .header("Content-Type", "application/json")
-        .body(payload_json)
-        .timeout(std::time::Duration::from_secs(20))
+        .header("Content-Encoding", "gzip")
+        .timeout(send_timeout())
+        .body(body)
         .send()
         .await
     {
@@ -415,12 +573,13 @@ pub async fn send_platform_metrics(
             // license key travels in the `Api-Key` header here (not the URL), but
             // strip the URL anyway for defense-in-depth before logging.
             let e = e.without_url();
-            warn!("Platform metrics network error: {} - will retry", crate::newrelic::client::error_chain(&e));
+            warn!("Platform metrics network error: {} - will retry", crate::newrelic::send_error::describe_reqwest_error(&e));
             return Err(MetricApiError::Network(anyhow::Error::new(e)));
         }
     };
     let duration = start_time.elapsed();
 
+    crate::newrelic::conn_reuse::note_connection("metric-api", &response);
     let status = response.status();
     let status_code = status.as_u16();
 

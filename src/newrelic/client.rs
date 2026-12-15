@@ -12,6 +12,35 @@ use tracing::{debug, info, warn};
 pub(crate) const EXTENSION_NAME: &str = env!("CARGO_PKG_NAME");
 pub(crate) const EXTENSION_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Per-request total timeout for every send in the `high` tier (agent payload,
+/// collector telemetry, logs, Metric API). Not used by the APM preconnect/connect
+/// handshake, which keeps its own `apm_handshake_timeout_secs`.
+/// shortcut: fixed per-tier value with no body-size scaling; scale it if large payloads time out.
+pub(crate) const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// TCP + TLS connect bound, the only client-level timeout (same as `main`). Each
+/// request sets its own total `.timeout()`, so the APM handshake is never capped
+/// by a send timeout.
+pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The `high` tier: APM mode with `NEW_RELIC_EXTENSION_MODE=high`, not on LMI
+/// (same rule as `set_reports_ride_the_batch` in `main.rs`).
+pub(crate) fn is_high_tier(config: &ExtensionConfig) -> bool {
+    config.extension.send_tier == crate::send::SendTier::High
+        && config.new_relic.apm_lambda_mode
+        && !config.deployment.is_lmi()
+}
+
+/// Per-request total timeout for `NewRelicClient` sends (logs, agent payload):
+/// `SEND_TIMEOUT` in the high tier, else `NEW_RELIC_HTTP_TIMEOUT` (serverless only) or 2400 ms as in `main`.
+pub(crate) fn client_send_timeout(config: &ExtensionConfig) -> std::time::Duration {
+    if is_high_tier(config) {
+        SEND_TIMEOUT
+    } else {
+        config.new_relic.http_timeout.unwrap_or(crate::config::DEFAULT_HTTP_TIMEOUT)
+    }
+}
+
 /// Error type for outbound telemetry sends.
 /// Distinguishes network failures from server-side exhaustion so callers
 /// can decide whether to buffer for cross-invocation retry.
@@ -188,8 +217,7 @@ pub fn build_outbound_client(proxy_url: Option<&str>) -> DualTlsClient {
     let proxy_url = proxy_url.map(str::to_string);
     DualTlsClient::build(move || {
         let mut builder = Client::builder()
-            .timeout(std::time::Duration::from_millis(2400))
-            .connect_timeout(std::time::Duration::from_secs(10))
+            .connect_timeout(CONNECT_TIMEOUT)
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .pool_max_idle_per_host(10)
             .tcp_keepalive(std::time::Duration::from_secs(30));
@@ -207,6 +235,8 @@ pub fn build_outbound_client(proxy_url: Option<&str>) -> DualTlsClient {
 #[derive(Debug)]
 pub struct NewRelicClient {
     client: DualTlsClient,
+    /// Per-request total timeout, from `client_send_timeout`.
+    send_timeout: std::time::Duration,
     cached_version_attrs: std::sync::OnceLock<serde_json::Map<String, serde_json::Value>>,
     /// Static log common-attributes: plugin name, faas.name, aws.logGroup, NR_TAGS,
     /// and version tags. faas.arn and aws.logStream are per-call and inserted
@@ -239,15 +269,13 @@ impl NewRelicClient {
                 .unwrap_or_else(|_| header::HeaderValue::from_static("newrelic-lambda-extension")),
         );
 
-        let http_timeout = config.new_relic.http_timeout.unwrap_or(std::time::Duration::from_millis(2400));
         let proxy_url = config.new_relic.proxy_url.clone();
         let proxy_logged = std::sync::atomic::AtomicBool::new(false);
 
         let client = DualTlsClient::build(move || {
             let mut builder = Client::builder()
                 .default_headers(headers.clone())
-                .timeout(http_timeout)
-                .connect_timeout(std::time::Duration::from_secs(10))
+                .connect_timeout(CONNECT_TIMEOUT)
                 .pool_idle_timeout(std::time::Duration::from_secs(90))
                 .pool_max_idle_per_host(10)
                 .tcp_keepalive(std::time::Duration::from_secs(30));
@@ -266,6 +294,7 @@ impl NewRelicClient {
 
         Self {
             client,
+            send_timeout: client_send_timeout(config),
             cached_version_attrs: std::sync::OnceLock::new(),
             cached_static_log_attrs: std::sync::OnceLock::new(),
             cached_common_json_by_arn: dashmap::DashMap::new(),
@@ -282,6 +311,7 @@ impl NewRelicClient {
 
         Self {
             client,
+            send_timeout: std::time::Duration::from_millis(100),
             cached_version_attrs: std::sync::OnceLock::new(),
             cached_static_log_attrs: std::sync::OnceLock::new(),
             cached_common_json_by_arn: dashmap::DashMap::new(),
@@ -296,6 +326,26 @@ impl NewRelicClient {
         config: &ExtensionConfig,
         batch: &[payload::LogMessage],
         function_arn: &str,
+    ) -> Result<(), SendError> {
+        self.send_logs_inner(config, batch, function_arn, false).await
+    }
+
+    /// Like `send_logs`, but one attempt only: a failure is returned for the caller to carry forward.
+    pub async fn send_logs_once(
+        &self,
+        config: &ExtensionConfig,
+        batch: &[payload::LogMessage],
+        function_arn: &str,
+    ) -> Result<(), SendError> {
+        self.send_logs_inner(config, batch, function_arn, true).await
+    }
+
+    async fn send_logs_inner(
+        &self,
+        config: &ExtensionConfig,
+        batch: &[payload::LogMessage],
+        function_arn: &str,
+        single_attempt: bool,
     ) -> Result<(), SendError> {
         if batch.is_empty() {
             warn!("Attempted to send empty log batch");
@@ -342,6 +392,7 @@ impl NewRelicClient {
             body,
             Some(log_count),
             config.new_relic.data_collection_timeout,
+            single_attempt,
             config.new_relic.license_key.as_deref().unwrap_or_default(),
         )
         .await
@@ -457,12 +508,14 @@ impl NewRelicClient {
                 .post(&config.new_relic.telemetry_endpoint)
                 .header("X-License-Key", config.new_relic.license_key.as_deref().unwrap_or_default())
                 .header(header::CONTENT_TYPE, "application/json")
+                .timeout(self.send_timeout)
                 .body(payload_json.to_string())
                 .send()
                 .await;
 
             match res {
                 Ok(response) => {
+                    crate::newrelic::conn_reuse::note_connection("agent-payload", &response);
                     let status = response.status();
                     
                     if status.is_success() {
@@ -507,8 +560,7 @@ impl NewRelicClient {
                         if chain.contains("BrokenPipe") || chain.contains("Broken pipe") || chain.contains("ConnectionReset") || chain.contains("Connection reset") {
                             warn!("[agentsend] Connection issue with {} (will retry): {}", host, chain);
                         } else if e.is_timeout() {
-                            let effective_timeout = config.new_relic.http_timeout.unwrap_or(std::time::Duration::from_millis(2400));
-                            warn!("[agentsend] Request timeout after {:?} to {} (will retry): {}", effective_timeout, host, chain);
+                            warn!("[agentsend] Request timeout after {:?} to {} (will retry): {}", self.send_timeout, host, chain);
                         } else {
                             warn!("[agentsend] Network error to {}: {}", host, chain);
                         }
@@ -539,6 +591,7 @@ impl NewRelicClient {
         body: String,
         log_count: Option<usize>,
         budget: Option<std::time::Duration>,
+        single_attempt: bool,
         license_key: &str,
     ) -> Result<(), SendError> {
         let start_time = std::time::Instant::now();
@@ -586,12 +639,14 @@ impl NewRelicClient {
                 request = request.header("Content-Encoding", "gzip");
             }
             let res = request
+                .timeout(self.send_timeout)
                 .body(send_bytes.clone())
                 .send()
                 .await;
 
             match res {
                 Ok(response) => {
+                    crate::newrelic::conn_reuse::note_connection("logs", &response);
                     let status = response.status();
                     if status.is_success() {
                         let duration = start_time.elapsed();
@@ -607,7 +662,7 @@ impl NewRelicClient {
                         if status.is_client_error() {
                             return Err(SendError::ClientRejected { status: status.as_u16() });
                         }
-                        if retry_allowed(retries, start_time.elapsed(), budget, MAX_RETRIES) {
+                        if !single_attempt && retry_allowed(retries, start_time.elapsed(), budget, MAX_RETRIES) {
                             retries += 1;
                             let delay = match budget {
                                 Some(_) => get_growing_backoff_delay(retries),
@@ -627,9 +682,9 @@ impl NewRelicClient {
                     let e = e.without_url();
 
                     if retries == 0 {
-                        warn!("Network error sending payload to {}: {}", host, error_chain(&e));
+                        warn!("Network error sending payload to {}: {}", host, crate::newrelic::send_error::describe_reqwest_error(&e));
                     }
-                    if retry_allowed(retries, start_time.elapsed(), budget, MAX_RETRIES) {
+                    if !single_attempt && retry_allowed(retries, start_time.elapsed(), budget, MAX_RETRIES) {
                         retries += 1;
                         let delay = match budget {
                             Some(_) => get_growing_backoff_delay(retries),

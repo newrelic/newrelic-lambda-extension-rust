@@ -502,6 +502,40 @@ mod tests {
         clear_telemetry_state();
     }
 
+    // The event's own metrics.durationMs is kept: it is what tells a 3 ms invocation from a
+    // 25 ms one, which our arrival-time clock cannot (the Telemetry API delivers up to 25 ms late).
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn test_runtime_done_keeps_the_events_duration_ms() {
+        clear_telemetry_state();
+        let (log_processor, platform_processor) = create_test_processors();
+        let addr = setup_telemetry_listener(log_processor, platform_processor, false, false)
+            .await
+            .expect("listener");
+
+        let body = serde_json::json!([
+            {"time": "2024-01-01T00:00:00Z", "type": "platform.runtimeDone",
+             "record": {"requestId": "dur-req-with", "status": "success",
+                        "metrics": {"durationMs": 3.25, "producedBytes": 16}}},
+            {"time": "2024-01-01T00:00:00Z", "type": "platform.runtimeDone",
+             "record": {"requestId": "dur-req-without", "status": "failure"}}
+        ]);
+        let resp = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{}/", addr.port()))
+            .json(&body)
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(resp.status(), 200);
+
+        assert_eq!(crate::request::get_runtime_done_duration_ms("dur-req-with"), Some(3.25));
+        assert_eq!(crate::request::get_runtime_done_duration_ms("dur-req-without"), None);
+
+        crate::request::cleanup_request_processing_state_internal("dur-req-with", false);
+        crate::request::cleanup_request_processing_state_internal("dur-req-without", false);
+        clear_telemetry_state();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     #[serial]
     async fn test_handle_runtime_done_via_http() {
@@ -601,6 +635,43 @@ mod tests {
         }
 
         crate::request::REQUEST_DATA.clear();
+        clear_telemetry_state();
+    }
+
+    // High tier: the listener must not send the report (that would delay the answer to Lambda,
+    // and the next batch with runtimeDone in it); it keeps it for the next batch instead.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn high_tier_listener_keeps_the_report_for_the_next_batch_and_does_not_send_it() {
+        clear_telemetry_state();
+        let _ = crate::event_loop::take_stashed_reports("");
+        crate::event_loop::set_reports_ride_the_batch(true);
+        let (log_processor, platform_processor) = create_test_processors();
+        let addr = setup_telemetry_listener(log_processor, platform_processor, true, false).await.expect("listener");
+
+        let body = serde_json::json!([{
+            "time": "2024-01-01T00:00:00Z",
+            "type": "platform.report",
+            "record": {
+                "requestId": "report-high-1",
+                "metrics": {"durationMs": 100.5, "billedDurationMs": 200, "memorySizeMB": 128, "maxMemoryUsedMB": 64}
+            }
+        }]);
+        let resp = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{}/", addr.port()))
+            .json(&body)
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(resp.status(), 200);
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+
+        let kept = crate::event_loop::take_stashed_reports("");
+        assert_eq!(kept.len(), 1, "the report is kept for the next batch");
+        assert_eq!(kept[0].request_id, "report-high-1");
+        assert!(crate::request::get_pending_report("report-high-1").is_none(), "and not parked as a failed send");
+
+        crate::event_loop::set_reports_ride_the_batch(false);
         clear_telemetry_state();
     }
 
@@ -2088,6 +2159,222 @@ mod tests {
 
         reset_lmi_cold_start_seen();
         clear_telemetry_state();
+    }
+}
+
+#[cfg(test)]
+mod busy_time_tests {
+    use crate::telemetry::listener::busy_ms_within;
+    use chrono::{DateTime, TimeZone, Utc};
+
+    fn at(ms: i64) -> DateTime<Utc> {
+        Utc.timestamp_millis_opt(1_700_000_000_000 + ms).unwrap()
+    }
+
+    #[test]
+    fn counts_only_the_part_of_each_batch_inside_the_window() {
+        // batches handled at 0-100, 150-300 and 900-950; window 50..200
+        let batches = [(at(0), at(100)), (at(150), at(300)), (at(900), at(950))];
+        assert_eq!(busy_ms_within(&batches, at(50), at(200)), 50 + 50);
+    }
+
+    #[test]
+    fn overlapping_batches_are_counted_once() {
+        let batches = [(at(0), at(200)), (at(100), at(300))];
+        assert_eq!(busy_ms_within(&batches, at(0), at(300)), 300);
+    }
+
+    #[test]
+    fn an_idle_listener_has_no_busy_time() {
+        let batches = [(at(0), at(10))];
+        assert_eq!(busy_ms_within(&batches, at(100), at(400)), 0);
+        assert_eq!(busy_ms_within(&[], at(0), at(400)), 0);
+    }
+
+    #[test]
+    fn an_empty_or_backwards_window_is_zero() {
+        let batches = [(at(0), at(500))];
+        assert_eq!(busy_ms_within(&batches, at(300), at(300)), 0);
+        assert_eq!(busy_ms_within(&batches, at(400), at(300)), 0);
+    }
+
+// ── default tier: a platform.report is sent in the background and kept for retry on failure ──
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_report_whose_background_send_cannot_run_is_kept_for_retry() {
+    use crate::request::{get_pending_report, remove_pending_report};
+    *crate::APM_APP.write().await = None; // no APM session: the send cannot be made
+    let id = "bg-report-no-app";
+    crate::request::ensure_lmi_request_slot(id); // the request exists from its INVOKE in real flows
+    remove_pending_report(id);
+
+    crate::telemetry::listener::send_platform_report_in_background(
+        id.to_string(),
+        "REPORT line".to_string(),
+        "arn:test".to_string(),
+    )
+    .await;
+
+    assert_eq!(get_pending_report(id).as_deref(), Some("REPORT line"), "kept so a later invoke retries it");
+    crate::request::cleanup_request_processing_state_internal(id, false);
+}
+
+    // ── Circuit breaker on the default tier's background platform.report send ─────────────
+
+    use serial_test::serial;
+
+    const BREAKER_REPORT: &str =
+        "REPORT RequestId: lbrk-1 Duration: 150.5 ms Billed Duration: 200 ms Memory Size: 128 MB Max Memory Used: 64 MB";
+
+    fn breaker_n() -> u32 {
+        crate::event_loop::DEFAULT_BREAKER.threshold()
+    }
+
+    /// Bring the default-tier Metric API breaker back to Closed with no failures counted, from
+    /// any state. A Closed breaker can still carry an earlier test's failures; a success clears them.
+    fn close_metric_breaker() {
+        use crate::send::{BreakerState, CircuitBreaker, SendKind, SendOutcome};
+        let breaker = &crate::event_loop::DEFAULT_BREAKER;
+        for _ in 0..500 {
+            match breaker.state(SendKind::MetricApi) {
+                BreakerState::Closed => {
+                    return breaker.record_result(SendKind::MetricApi, crate::send::SendPermit::Normal, SendOutcome::Success)
+                }
+                BreakerState::Open => {
+                    let _ = breaker.allow_send(SendKind::MetricApi);
+                }
+                BreakerState::HalfOpen => breaker.record_result(SendKind::MetricApi, crate::send::SendPermit::Probe, SendOutcome::Success),
+            }
+        }
+        panic!("could not close the Metric API breaker");
+    }
+
+    fn fail_metric_breaker(times: u32) {
+        use crate::send::{CircuitBreaker, SendKind, SendOutcome};
+        for _ in 0..times {
+            crate::event_loop::DEFAULT_BREAKER.record_result(SendKind::MetricApi, crate::send::SendPermit::Normal, SendOutcome::Failure);
+        }
+    }
+
+    fn clear_metric_buffer() {
+        if let Ok(mut b) = crate::apm::metric_api_buffer::FAILED_METRIC_API_BUFFER.lock() {
+            b.clear();
+        }
+    }
+
+    /// Clears the global APM session when a test ends, even if one of its assertions fails.
+    struct ClearSessionOnDrop;
+
+    impl Drop for ClearSessionOnDrop {
+        fn drop(&mut self) {
+            if let Ok(mut session) = crate::APM_APP.try_write() {
+                *session = None;
+            }
+        }
+    }
+
+    /// An APM session whose Metric API is the mock server, installed as the global session.
+    async fn install_session_with_metric_server(status: u16) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        let app = crate::apm::ApmApp {
+            run_id: "test-run-id".to_string(),
+            entity_guid: "test-entity-guid".to_string(),
+            app_name: "test-app-name".to_string(),
+            collector_host: "127.0.0.1:1".to_string(),
+            license_key: "test-license-key".to_string(),
+            metric_endpoint: format!("{}/metrics", server.uri()),
+            client: crate::newrelic::tls_fallback::test_client(),
+            deployment: crate::config::deployment::DeploymentContext::Normal {
+                mode: crate::config::deployment::TelemetryMode::Apm,
+            },
+        };
+        *crate::APM_APP.write().await = Some(app);
+        server
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn background_report_is_buffered_not_sent_while_the_metric_api_breaker_is_open() {
+        use crate::send::{CircuitBreaker, SendKind};
+        close_metric_breaker();
+        fail_metric_breaker(breaker_n());
+        clear_metric_buffer();
+        let server = install_session_with_metric_server(202).await;
+        let _clear = ClearSessionOnDrop;
+
+        crate::telemetry::listener::send_platform_report_in_background(
+            "lbrk-1".to_string(),
+            BREAKER_REPORT.to_string(),
+            "arn:test".to_string(),
+        )
+        .await;
+
+        assert_eq!(server.received_requests().await.unwrap().len(), 0, "nothing was sent");
+        assert!(crate::event_loop::DEFAULT_BREAKER.allow_send(SendKind::MetricApi).is_none(), "the call used one skip");
+
+        *crate::APM_APP.write().await = None;
+        clear_metric_buffer();
+        close_metric_breaker();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn background_report_success_keeps_the_metric_api_breaker_closed() {
+        use crate::send::{BreakerState, CircuitBreaker, SendKind};
+        close_metric_breaker();
+        fail_metric_breaker(breaker_n() - 1);
+        clear_metric_buffer();
+        let server = install_session_with_metric_server(202).await;
+        let _clear = ClearSessionOnDrop;
+
+        crate::telemetry::listener::send_platform_report_in_background(
+            "lbrk-1".to_string(),
+            BREAKER_REPORT.to_string(),
+            "arn:test".to_string(),
+        )
+        .await;
+
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        // A success resets the count, so it takes N more failures to open it again.
+        fail_metric_breaker(breaker_n() - 1);
+        assert_eq!(crate::event_loop::DEFAULT_BREAKER.state(SendKind::MetricApi), BreakerState::Closed);
+
+        *crate::APM_APP.write().await = None;
+        close_metric_breaker();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn background_report_failure_counts_and_opens_the_metric_api_breaker() {
+        use crate::send::{BreakerState, CircuitBreaker, SendKind};
+        close_metric_breaker();
+        fail_metric_breaker(breaker_n() - 1);
+        clear_metric_buffer();
+        let server = install_session_with_metric_server(503).await;
+        let _clear = ClearSessionOnDrop;
+
+        crate::telemetry::listener::send_platform_report_in_background(
+            "lbrk-1".to_string(),
+            BREAKER_REPORT.to_string(),
+            "arn:test".to_string(),
+        )
+        .await;
+
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(
+            crate::event_loop::DEFAULT_BREAKER.state(SendKind::MetricApi),
+            BreakerState::Open,
+            "the failed send is the Nth failure in a row"
+        );
+
+        *crate::APM_APP.write().await = None;
+        clear_metric_buffer();
+        close_metric_breaker();
     }
 }
 

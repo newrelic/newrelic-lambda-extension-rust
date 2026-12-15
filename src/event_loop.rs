@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use std::time::Duration;
 use reqwest::Client;
 use tracing::{debug, error, info, trace, warn};
+use crate::send::concurrent::{join_all_concurrently, BoxedFuture};
 
 use crate::{
     runtime,
@@ -90,12 +91,15 @@ pub struct FailedAgentPayload {
 pub static FAILED_AGENT_PAYLOADS: once_cell::sync::Lazy<Arc<Mutex<Vec<FailedAgentPayload>>>> =
     once_cell::sync::Lazy::new(|| Arc::new(Mutex::new(Vec::new())));
 
-/// Max buffered agent payloads (one per disconnected invoke). A sandbox lives at
-/// most ~30 min, so this is a memory guard, not a retry policy: payloads are kept
-/// until they flush on reconnect or the container shuts down — NOT dropped after
-/// a few retries. ~500 × a few KB ≈ low single-digit MB. When full, the oldest is
-/// evicted (and counted) so a long disconnected period on a busy function can't grow unbounded.
-const MAX_FAILED_AGENT_PAYLOADS: usize = 500;
+/// Max buffered invocations (distinct request ids, each possibly many chunks) = the circuit
+/// breaker's **4N** buffer cap, derived once from `NEW_RELIC_EXTENSION_MODE`: high tier
+/// `N=5 → 4N=20`, default tier `N=10 → 4N=40`. When full, every payload of the oldest
+/// invocation is evicted (and counted), so a long disconnected period on a busy function
+/// can't grow unbounded. (Was a flat 500 payloads before the invocation-count breaker model;
+/// the per-tier 4N cap replaces it so the buffer matches the breaker's lifecycle.)
+static MAX_FAILED_AGENT_PAYLOADS: once_cell::sync::Lazy<usize> = once_cell::sync::Lazy::new(|| {
+    crate::send::circuit_breaker::buffer_cap_for(crate::send::SendTier::from_env())
+});
 
 /// Count of buffered agent payloads dropped *before* shutdown (evicted when the
 /// buffer is full). Lets the shutdown summary report the true loss, since evicted
@@ -124,20 +128,1060 @@ pub fn buffered_agent_payload_request_ids() -> Vec<String> {
 /// is at capacity. Single choke point so both first-failure and retry re-buffer
 /// paths enforce the same cap.
 fn push_failed_payload_capped(buf: &mut Vec<FailedAgentPayload>, payload: FailedAgentPayload) {
-    if buf.len() >= MAX_FAILED_AGENT_PAYLOADS {
-        buf.remove(0);
-        DROPPED_AGENT_PAYLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        warn!(
-            "Failed agent payload buffer full ({}) - evicted oldest invocation's data",
-            MAX_FAILED_AGENT_PAYLOADS
-        );
+    // The cap counts distinct request ids (one invocation can span many chunks).
+    let ids: std::collections::HashSet<&str> = buf.iter().map(|p| p.request_id.as_str()).collect();
+    if !ids.contains(payload.request_id.as_str()) && ids.len() >= *MAX_FAILED_AGENT_PAYLOADS {
+        let oldest = buf.iter().min_by_key(|p| p.failed_at).map(|p| p.request_id.clone());
+        if let Some(oldest) = oldest {
+            let before = buf.len();
+            buf.retain(|p| p.request_id != oldest);
+            DROPPED_AGENT_PAYLOADS
+                .fetch_add((before - buf.len()) as u64, std::sync::atomic::Ordering::Relaxed);
+            warn!(
+                "Failed agent payload buffer full ({} invocations) - dropping {} payload(s) of request {} (the oldest) to make room for request {}",
+                *MAX_FAILED_AGENT_PAYLOADS,
+                before - buf.len(),
+                oldest,
+                payload.request_id
+            );
+        }
     }
     buf.push(payload);
+}
+
+/// A platform.report line whose metrics send was aborted (shared runtimeDone
+/// budget elapsed, `SendTier::High` only) before it could complete — buffered
+/// here, with `request_id` attribution, for a background retry on a later
+/// invocation. Mirrors `FailedAgentPayload`'s role, but for the raw report
+/// line rather than an already-parsed metric batch — this is deliberately
+/// separate from `apm::metric_api_buffer::FAILED_METRIC_API_BUFFER` (which
+/// buffers a different, later failure mode: a real HTTP failure on an
+/// already-parsed batch, with no `request_id` to attribute to) rather than
+/// overloading that struct with a shape it wasn't designed for.
+#[derive(Debug, Clone)]
+struct FailedPlatformReport {
+    report_line: String,
+    request_id: String,
+    invoked_function_arn: String,
+    retry_count: usize,
+    failed_at: chrono::DateTime<chrono::Utc>,
+}
+
+static FAILED_PLATFORM_REPORTS: once_cell::sync::Lazy<Mutex<Vec<FailedPlatformReport>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(Vec::new()));
+
+/// Memory guard, not a retry-count policy (same reasoning as
+/// `MAX_FAILED_AGENT_PAYLOADS`): a sandbox lives at most ~30 min, so this
+/// bounds worst-case buffered size during a sustained outage.
+const MAX_FAILED_PLATFORM_REPORTS: usize = 100;
+/// Drop (not re-buffer) a report after this many failed retry attempts —
+/// unlike agent payload, a platform.report line is a periodic metrics
+/// snapshot; an arbitrarily stale one retried forever has little value.
+const MAX_PLATFORM_REPORT_RETRIES: usize = 3;
+
+/// Buffer a platform.report whose send was aborted, for retry on a later
+/// invocation (see `retry_failed_platform_reports`).
+fn buffer_failed_platform_report(report_line: String, request_id: &str, invoked_function_arn: &str) {
+    let entry = FailedPlatformReport {
+        report_line,
+        request_id: request_id.to_string(),
+        invoked_function_arn: invoked_function_arn.to_string(),
+        retry_count: 0,
+        failed_at: chrono::Utc::now(),
+    };
+    match FAILED_PLATFORM_REPORTS.lock() {
+        Ok(mut buf) => {
+            if buf.len() >= MAX_FAILED_PLATFORM_REPORTS {
+                let dropped = buf.remove(0);
+                warn!(
+                    "Failed platform-report buffer full ({}) - dropping the report of request {} (the oldest) to make room for request {}",
+                    MAX_FAILED_PLATFORM_REPORTS, dropped.request_id, entry.request_id
+                );
+            }
+            debug!(
+                "Buffered aborted platform-report for request {} (total buffered: {})",
+                request_id,
+                buf.len() + 1
+            );
+            buf.push(entry);
+        }
+        Err(e) => error!(
+            "FAILED_PLATFORM_REPORTS lock poisoned, report for {} lost: {}",
+            request_id, e
+        ),
+    }
+}
+
+/// The high tier's INVOKE-time retries of earlier failures, every one spawned and none
+/// awaited: failed agent payloads, failed platform reports, buffered per-type telemetry
+/// (needs a live APM session) and buffered Metric API sends. Same conditions as the
+/// default tier's inline retries; they only run later, once the invoke is not short.
+async fn run_invoke_retries(
+    apm_app: crate::apm::SharedApmApp,
+    apm_client: crate::newrelic::tls_fallback::DualTlsClient,
+    license_key: String,
+    apm_mode_enabled: bool,
+) {
+    // Platform reports go with the collector batch, so one breaker covers all of these.
+    if !SEND_SCHEDULER.breaker_closed(crate::send::SendKind::ApmCollector) {
+        debug!("APM mode (high): circuit breaker not closed - invoke-time retries skipped");
+        return;
+    }
+    // One buffered payload per invoke, newest first (LIFO).
+    tokio::spawn(retry_one_failed_agent_payload(apm_app.clone()));
+    tokio::spawn(retry_newest_failed_platform_reports(apm_app.clone()));
+
+    if apm_mode_enabled && crate::apm::telemetry_buffer::get_buffer_count() > 0 {
+        let session = apm_app
+            .read()
+            .await
+            .as_ref()
+            .map(|app| (app.run_id.clone(), app.collector_host.clone()));
+        if let Some((run_id, collector_host)) = session {
+            let (client, key) = (apm_client.clone(), license_key.clone());
+            tokio::spawn(async move {
+                crate::apm::telemetry_buffer::retry_newest_buffered_telemetry(
+                    &client,
+                    &key,
+                    Some(run_id.as_str()),
+                    Some(collector_host.as_str()),
+                )
+                .await;
+            });
+        }
+    }
+    if apm_mode_enabled && crate::apm::metric_api_buffer::get_metric_api_buffer_count() > 0 {
+        tokio::spawn(async move {
+            crate::apm::metric_api_buffer::retry_newest_buffered_metric_api(&apm_client, &license_key).await;
+        });
+    }
+}
+
+/// Retry buffered platform-report sends (APM mode, `SendTier::High` only —
+/// `FAILED_PLATFORM_REPORTS` is only ever populated by the shared-budget
+/// abort path). Spawned detached, alongside `retry_failed_agent_payloads`,
+/// at the top of every invocation — never awaited inline, so a backlog here
+/// never blocks `/next`. If `apm_app` isn't ready yet, puts everything back
+/// untouched rather than burning a retry attempt on a guaranteed failure.
+async fn retry_failed_platform_reports(apm_app: crate::apm::SharedApmApp) {
+    retry_failed_platform_reports_inner(apm_app, false).await;
+}
+
+/// Invoke-time retry (both tiers): retry only the NEWEST invocation's buffered platform reports,
+/// leaving the older ones for later invokes. Shutdown still flushes everything through
+/// `retry_failed_platform_reports`.
+async fn retry_newest_failed_platform_reports(apm_app: crate::apm::SharedApmApp) {
+    retry_failed_platform_reports_inner(apm_app, true).await;
+}
+
+/// Take every report of the NEWEST invocation (the request id of the last report in the
+/// buffer) and leave the rest buffered.
+fn take_newest_platform_reports(buf: &mut Vec<FailedPlatformReport>) -> Vec<FailedPlatformReport> {
+    let Some(newest) = buf.last().map(|r| r.request_id.clone()) else {
+        return Vec::new();
+    };
+    let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(buf).into_iter().partition(|r| r.request_id == newest);
+    *buf = kept;
+    taken
+}
+
+/// Put a report whose retry failed back in the buffer. After a newest-only retry it goes to the
+/// OLDEST end, so a report that keeps failing cannot sit at the newest slot and block the older
+/// ones. A full flush keeps the old behaviour (newest end, evicting the oldest when full).
+fn requeue_failed_platform_report(buf: &mut Vec<FailedPlatformReport>, entry: FailedPlatformReport, to_oldest_end: bool) {
+    if buf.len() >= MAX_FAILED_PLATFORM_REPORTS {
+        let dropped = buf.remove(0);
+        warn!(
+            "Failed platform-report buffer full ({}) - dropping the report of request {} (the oldest) to make room for request {}",
+            MAX_FAILED_PLATFORM_REPORTS, dropped.request_id, entry.request_id
+        );
+    }
+    if to_oldest_end {
+        buf.insert(0, entry);
+    } else {
+        buf.push(entry);
+    }
+}
+
+async fn retry_failed_platform_reports_inner(apm_app: crate::apm::SharedApmApp, newest_only: bool) {
+    let pending = match FAILED_PLATFORM_REPORTS.lock() {
+        Ok(mut buf) => {
+            if newest_only {
+                take_newest_platform_reports(&mut buf)
+            } else {
+                std::mem::take(&mut *buf)
+            }
+        }
+        Err(e) => {
+            error!("Failed to lock FAILED_PLATFORM_REPORTS for retry: {}", e);
+            return;
+        }
+    };
+    if pending.is_empty() {
+        return;
+    }
+
+    debug!("Retrying {} buffered platform-report(s)", pending.len());
+
+    // Clone out of the lock so the read guard is not held across every POST below.
+    let app_owned = apm_app.read().await.clone();
+    let Some(app) = app_owned else {
+        if let Ok(mut buf) = FAILED_PLATFORM_REPORTS.lock() {
+            buf.extend(pending);
+        }
+        return;
+    };
+
+    for mut entry in pending {
+        // A sandbox lives at most ~30 min -- this guard against absurdly
+        // stale data essentially never fires in practice, same reasoning as
+        // retry_failed_agent_payloads's 24h check.
+        let age = chrono::Utc::now().signed_duration_since(entry.failed_at);
+        if age.num_hours() > 24 {
+            warn!(
+                "Dropping platform-report for request {} that's too old ({} hours)",
+                entry.request_id, age.num_hours()
+            );
+            continue;
+        }
+
+        match app
+            .send_platform_report_metrics(&entry.report_line, &entry.invoked_function_arn)
+            .await
+        {
+            Ok(()) => {
+                info!(
+                    "Successfully retried buffered platform-report for request {}",
+                    entry.request_id
+                );
+            }
+            Err(e) => {
+                entry.retry_count += 1;
+                if entry.retry_count >= MAX_PLATFORM_REPORT_RETRIES {
+                    warn!(
+                        "Dropping platform-report for request {} after {} failed retries: {}",
+                        entry.request_id, entry.retry_count, e
+                    );
+                    continue;
+                }
+                warn!(
+                    "Retry failed for buffered platform-report (request {}, attempt {}): {}",
+                    entry.request_id, entry.retry_count, e
+                );
+                if let Ok(mut buf) = FAILED_PLATFORM_REPORTS.lock() {
+                    requeue_failed_platform_report(&mut buf, entry, newest_only);
+                }
+            }
+        }
+    }
 }
 
 /// Track last processed request for error synthesis on shutdown
 pub static LAST_REQUEST_CONTEXT: once_cell::sync::Lazy<Arc<Mutex<Option<(String, String)>>>> =
     once_cell::sync::Lazy::new(|| Arc::new(Mutex::new(None)));
+
+
+/// Default tier: `platform.report` sends that the telemetry listener started in the
+/// background. The listener answers Lambda at once instead of waiting for the Metric API,
+/// so `runtimeDone` is not held back; the invocation then waits here, in parallel with its
+/// own sends, before calling `/next`, so a send is never left to be frozen mid-flight.
+static INFLIGHT_REPORT_SENDS: once_cell::sync::Lazy<Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(Vec::new()));
+
+/// Remember a background report send so `wait_for_report_sends` can wait for it.
+pub(crate) fn track_report_send(handle: tokio::task::JoinHandle<()>) {
+    if let Ok(mut sends) = INFLIGHT_REPORT_SENDS.lock() {
+        sends.retain(|h| !h.is_finished());
+        sends.push(handle);
+    }
+}
+
+/// Wait until every tracked report send has finished, but no longer than `budget`. Sends
+/// still running at the budget are left running (a send that has already reached the
+/// Metric API must not be cut off and repeated); each failed send keeps its own report
+/// for retry, so nothing is lost either way.
+async fn wait_for_report_sends(budget: Duration) {
+    let handles: Vec<_> = INFLIGHT_REPORT_SENDS
+        .lock()
+        .map(|mut sends| std::mem::take(&mut *sends))
+        .unwrap_or_default();
+    if handles.is_empty() {
+        return;
+    }
+    let waited = tokio::time::timeout(budget, async {
+        for handle in handles {
+            let _ = handle.await;
+        }
+    })
+    .await;
+    if waited.is_err() {
+        warn!("Platform report send still running after {}ms - not waiting longer", budget.as_millis());
+    }
+}
+
+/// Most SHUTDOWN waits for the last invocation's report send.
+const SHUTDOWN_REPORT_WAIT_MS: u64 = 1_000;
+
+/// Tracks the two in-flight `high`-tier sends: the INVOKE-time batch and the
+/// log flush. A batch still running at the function deadline
+/// is cut off, and its undelivered groups are buffered for retry; one still running after the
+/// SHUTDOWN wait is left running. Its breaker is
+/// `DEFAULT_BREAKER`, which the default tier's send paths consult too.
+static SEND_SCHEDULER: once_cell::sync::Lazy<crate::send::SendScheduler> =
+    // The one process-wide breaker, shared with the default-tier paths.
+    once_cell::sync::Lazy::new(|| crate::send::SendScheduler::new(DEFAULT_BREAKER.clone()));
+
+/// The process-wide breaker, one state per endpoint, used by both tiers (`SEND_SCHEDULER` holds
+/// it too). Follows the configured tier: high opens after 5 failures and skips 15 invokes, default after 10 and 30.
+pub(crate) static DEFAULT_BREAKER: once_cell::sync::Lazy<std::sync::Arc<crate::send::ConsecutiveFailureBreaker>> =
+    once_cell::sync::Lazy::new(|| {
+        std::sync::Arc::new(crate::send::ConsecutiveFailureBreaker::for_tier(crate::send::SendTier::from_env()))
+    });
+
+/// Default tier retries for an endpoint only run while its breaker is closed.
+fn default_breaker_closed(kind: crate::send::SendKind) -> bool {
+    use crate::send::CircuitBreaker;
+    DEFAULT_BREAKER.state(kind) == crate::send::BreakerState::Closed
+}
+
+/// One earlier request's un-sent data, taken out of `REQUEST_DATA` once the invoke is known
+/// to be long.
+struct PendingGroup {
+    request_id: String,
+    invoked_function_arn: String,
+    payloads: Vec<Vec<u8>>,
+    report: Option<String>,
+    /// Set once the payload POSTs were handed to their per-type tasks. From then on a
+    /// cancel cleans that group up per type (`inflight`), not as a whole.
+    started: std::sync::atomic::AtomicBool,
+}
+
+/// The batch currently in flight. The id ties the log lines of one batch together
+/// (start, failures, outcome); the start time lets a batch that outlives
+/// `batch_max_age_ms` stop blocking new ones.
+struct InFlightBatch {
+    id: String,
+    started_at: std::time::Instant,
+}
+
+static IN_FLIGHT_BATCH: once_cell::sync::Lazy<Mutex<Option<InFlightBatch>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(None));
+
+static NEXT_BATCH_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// What the in-flight batch is working on, kept only so a batch the function's deadline cuts
+/// off can be put back:
+/// the groups, and the owner id its POSTs are registered under in `inflight`. How far
+/// it got is the scheduler's cursor.
+struct BatchMeta {
+    owner: u64,
+    groups: Arc<Vec<PendingGroup>>,
+}
+
+static BATCH_META: once_cell::sync::Lazy<Mutex<Option<BatchMeta>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(None));
+
+/// Set once the agent has delivered a payload in this sandbox. An
+/// uninstrumented function never sends one, so waiting for it would be wasted.
+static AGENT_PAYLOAD_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Write-ahead copy of the log batch about to be flushed. `LogProcessor::flush()`
+/// drains its batch before sending, so an abort would otherwise lose it; this
+/// snapshot, taken before the spawn, is what `handle_logs_outcome` requeues on
+/// `TimedOut`. Cleared once the flush is resolved either way.
+struct LogBatchWriteAhead {
+    batch: Vec<crate::newrelic::payload::LogMessage>,
+    request_id: String,
+}
+
+static LOG_BATCH_WRITE_AHEAD: once_cell::sync::Lazy<Mutex<Option<LogBatchWriteAhead>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(None));
+
+fn buffer_group(group: &PendingGroup) {
+    for payload in &group.payloads {
+        buffer_failed_agent_payload(payload, &group.request_id, &group.invoked_function_arn);
+    }
+    if let Some(report) = &group.report {
+        buffer_failed_platform_report(report.clone(), &group.request_id, &group.invoked_function_arn);
+    }
+}
+
+/// Take every other request's payloads and report. The current request is
+/// excluded: its handler is still producing its own payload.
+fn take_pending_groups(current_request_id: &str) -> Vec<PendingGroup> {
+    let ids: Vec<String> = REQUEST_DATA
+        .iter()
+        .filter(|entry| entry.key() != current_request_id)
+        .map(|entry| entry.key().clone())
+        .collect();
+
+    let mut groups = Vec::new();
+    for request_id in ids {
+        let payloads = get_agent_buffer(&request_id)
+            .and_then(|buf| buf.lock().ok().map(|mut b| std::mem::take(&mut *b)))
+            .unwrap_or_default();
+        let report = remove_pending_report(&request_id);
+        let invoked_function_arn = get_request_context(&request_id)
+            .and_then(|ctx| ctx.lock().ok().map(|c| c.invoked_function_arn.clone()))
+            .filter(|arn| !arn.is_empty())
+            .unwrap_or_else(crate::get_global_fallback_arn);
+        cleanup_request_processing_state_internal(&request_id, false);
+
+        // A short invoke without an error is dropped, whenever its data got here.
+        if crate::send::short_invoke::get(&request_id) == Some(crate::send::short_invoke::ShortOutcome::Dropped) {
+            continue;
+        }
+        if !payloads.is_empty() || report.is_some() {
+            groups.push(PendingGroup {
+                request_id,
+                invoked_function_arn,
+                payloads,
+                report,
+                started: std::sync::atomic::AtomicBool::new(false),
+            });
+        }
+    }
+    // Reports the listener kept: they ride with their request's payload when it is still
+    // here, alone when the payload already left.
+    for stashed in take_stashed_reports(current_request_id) {
+        if crate::send::short_invoke::get(&stashed.request_id) == Some(crate::send::short_invoke::ShortOutcome::Dropped) {
+            continue;
+        }
+        match groups.iter_mut().find(|g| g.request_id == stashed.request_id && g.report.is_none()) {
+            Some(group) => group.report = Some(stashed.report),
+            None => groups.push(PendingGroup {
+                request_id: stashed.request_id,
+                invoked_function_arn: stashed.invoked_function_arn,
+                payloads: Vec::new(),
+                report: Some(stashed.report),
+                started: std::sync::atomic::AtomicBool::new(false),
+            }),
+        }
+    }
+    groups
+}
+
+/// A `platform.report` the telemetry listener received and did not send. In the high tier the
+/// listener never sends it: it answers Lambda's delivery request only after the send, and a
+/// slow Metric API POST there held back the next batch of events, `runtimeDone` with it. The
+/// next INVOKE's batch sends it instead, after that request's payloads.
+pub(crate) struct StashedReport {
+    pub(crate) request_id: String,
+    pub(crate) report: String,
+    pub(crate) invoked_function_arn: String,
+}
+
+static STASHED_REPORTS: once_cell::sync::Lazy<std::sync::Mutex<Vec<StashedReport>>> =
+    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(Vec::new()));
+
+/// Same bound as the failed-report buffer: past it the oldest report is dropped.
+const MAX_STASHED_REPORTS: usize = 100;
+
+/// Whether the listener keeps reports for the batch (high tier, APM mode, not LMI).
+static REPORTS_RIDE_THE_BATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_reports_ride_the_batch(on: bool) {
+    REPORTS_RIDE_THE_BATCH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn reports_ride_the_batch() -> bool {
+    REPORTS_RIDE_THE_BATCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn stash_lock() -> std::sync::MutexGuard<'static, Vec<StashedReport>> {
+    STASHED_REPORTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Keep a report for the next batch. Called by the listener instead of sending it.
+pub fn stash_platform_report(request_id: &str, report: String) {
+    let invoked_function_arn = get_request_context(request_id)
+        .and_then(|ctx| ctx.lock().ok().map(|c| c.invoked_function_arn.clone()))
+        .filter(|arn| !arn.is_empty())
+        .unwrap_or_else(crate::get_global_fallback_arn);
+    let mut stash = stash_lock();
+    if stash.len() >= MAX_STASHED_REPORTS {
+        let dropped = stash.remove(0);
+        warn!(
+            "Stashed platform-report buffer full ({}) - dropping the report of request {} (the oldest) to make room for request {}",
+            MAX_STASHED_REPORTS, dropped.request_id, request_id
+        );
+    }
+    stash.push(StashedReport { request_id: request_id.to_string(), report, invoked_function_arn });
+}
+
+/// Take every kept report except the running request's: its own batch is still to come.
+pub(crate) fn take_stashed_reports(current_request_id: &str) -> Vec<StashedReport> {
+    // One guard for take and write-back: a report stashed in between would be overwritten.
+    let mut stash = stash_lock();
+    let (keep, take): (Vec<_>, Vec<_>) = std::mem::take(&mut *stash)
+        .into_iter()
+        .partition(|s| s.request_id == current_request_id);
+    *stash = keep;
+    take
+}
+
+/// Discard the report kept for `request_id` (a short invoke that is dropped).
+fn drop_stashed_report(request_id: &str) {
+    stash_lock().retain(|stashed| stashed.request_id != request_id);
+}
+
+/// SHUTDOWN has no next batch: hand what is kept to the failed-report buffer, which the
+/// shutdown retry sends.
+fn drain_stashed_reports_into_retry_buffer() {
+    for stashed in take_stashed_reports("") {
+        if crate::send::short_invoke::get(&stashed.request_id) == Some(crate::send::short_invoke::ShortOutcome::Dropped) {
+            continue;
+        }
+        buffer_failed_platform_report(stashed.report, &stashed.request_id, &stashed.invoked_function_arn);
+    }
+}
+
+/// Sends one group at a time and buffers its own failures, so the task never
+/// loses data by itself and needs no one to clean up after it. Nothing aborts it.
+async fn send_pending_groups(
+    batch_id: String,
+    owner: u64,
+    groups: Arc<Vec<PendingGroup>>,
+    cursor: Arc<std::sync::atomic::AtomicUsize>,
+    config: Arc<ExtensionConfig>,
+    global_log_processor: Arc<LogProcessor>,
+    apm_app: crate::apm::SharedApmApp,
+) -> crate::send::SendOutcome {
+    // Every POST this batch starts is registered under `owner`, so it can be cancelled.
+    crate::apm::inflight::scope(owner, async move {
+        send_groups(batch_id, groups, cursor, config, global_log_processor, apm_app).await
+    })
+    .await
+}
+
+async fn send_groups(
+    batch_id: String,
+    groups: Arc<Vec<PendingGroup>>,
+    cursor: Arc<std::sync::atomic::AtomicUsize>,
+    config: Arc<ExtensionConfig>,
+    global_log_processor: Arc<LogProcessor>,
+    apm_app: crate::apm::SharedApmApp,
+) -> crate::send::SendOutcome {
+    let mut all_sent = true;
+    for group in groups.iter() {
+        for payload in &group.payloads {
+            extract_and_coordinate_trace_id(payload, &group.request_id, &config, &global_log_processor).await;
+        }
+
+        // Clone out: a read lock held across the POSTs would block a reconnect.
+        let app = apm_app.read().await.clone();
+        let sent = if let Some(app) = app {
+            send_group(&app, group).await
+        } else {
+            buffer_group(group);
+            false
+        };
+        all_sent &= sent;
+        cursor.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    if !all_sent {
+        warn!("APM mode (high): batch {} had failures; the failed data is buffered for retry", batch_id);
+    }
+    if all_sent {
+        crate::send::SendOutcome::Success
+    } else {
+        crate::send::SendOutcome::Failure
+    }
+}
+
+/// Failed types the per-type tasks buffered for `request_id` since `since`. A type
+/// that got 202 leaves no entry, so zero means every type landed. Entries from
+/// earlier retries keep their old `failed_at` and are not counted. Approximate if a
+/// background retry drains the buffer at the same moment, which only hides a failure
+/// that is already being retried.
+fn buffered_failures_since(request_id: &str, since: chrono::DateTime<chrono::Utc>) -> usize {
+    crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER
+        .lock()
+        .map_or(0, |buffer| {
+            buffer
+                .iter()
+                .filter(|item| item.request_id == request_id && item.failed_at >= since)
+                .count()
+        })
+}
+
+/// `false` if anything failed. The failed data is already buffered: whole payloads
+/// when nothing was sent, individual types when only some failed.
+///
+/// The payload POSTs go to the APM collector and the report POST to the Metric API: different
+/// hosts, nothing needs one before the other, so they go out at the same time and the group
+/// takes one round trip, not two.
+async fn send_group(app: &crate::apm::ApmApp, group: &PendingGroup) -> bool {
+    send_group_in_parallel(send_group_payloads(app, group), send_group_report(app, group)).await
+}
+
+/// Runs a group's two sends together; the group is sent only if both were.
+async fn send_group_in_parallel(
+    payloads: impl std::future::Future<Output = bool>,
+    report: impl std::future::Future<Output = bool>,
+) -> bool {
+    let (payloads_sent, report_sent) = tokio::join!(payloads, report);
+    payloads_sent && report_sent
+}
+
+/// The group's agent payloads, one POST per telemetry type, all at once.
+async fn send_group_payloads(app: &crate::apm::ApmApp, group: &PendingGroup) -> bool {
+    if group.payloads.is_empty() {
+        return true;
+    }
+    let started = chrono::Utc::now();
+    // The merged send hands every type to its own task before its first await, so
+    // this flag and that hand-off cannot be split by a cancel.
+    group.started.store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = app
+        .process_merged_agent_payloads(group.payloads.clone(), &group.request_id, &group.invoked_function_arn)
+        .await;
+    if let Err(e) = result {
+        warn!("Agent payload send failed for {}: {} - buffering", group.request_id, e);
+        for payload in &group.payloads {
+            buffer_failed_agent_payload(payload, &group.request_id, &group.invoked_function_arn);
+        }
+        return false;
+    }
+    // The merged send returns Ok even when some types failed, so ask the buffer.
+    let failed = buffered_failures_since(&group.request_id, started);
+    if failed > 0 {
+        warn!("{} type(s) of {} failed and were buffered for retry", failed, group.request_id);
+        return false;
+    }
+    true
+}
+
+/// The group's platform-report metrics (Metric API). They ride *inside* the `ApmCollector`
+/// batch, so the same circuit breaker gates them as the agent payloads (this runs inside the
+/// `SEND_SCHEDULER.spawn(ApmCollector)` task), and on open `buffer_group` buffers payloads and
+/// report together.
+async fn send_group_report(app: &crate::apm::ApmApp, group: &PendingGroup) -> bool {
+    let Some(report) = &group.report else { return true };
+    match app.send_platform_report_metrics_outcome(report, &group.invoked_function_arn).await {
+        Ok(Some(false)) => {
+            // Failed; the Metric API buffer already holds it for retry.
+            warn!("Report metrics send failed for {} - buffered for retry", group.request_id);
+            false
+        }
+        Ok(_) => true,
+        Err(e) => {
+            warn!("Report metrics send failed for {}: {} - buffering", group.request_id, e);
+            buffer_failed_platform_report(report.clone(), &group.request_id, &group.invoked_function_arn);
+            false
+        }
+    }
+}
+
+/// `high` tier, once the invoke is known to be long (not before: a short invoke starts
+/// nothing): start sending what earlier invocations left behind, so the round-trips
+/// overlap this invocation's handler instead of following it.
+async fn spawn_pending_batch(
+    current_request_id: &str,
+    config: &Arc<ExtensionConfig>,
+    global_log_processor: &Arc<LogProcessor>,
+    apm_app: &crate::apm::SharedApmApp,
+) {
+    // One batch at a time: the previous one may be left running across a freeze.
+    // If it is still going, skip this round; the data waits for the next INVOKE.
+    if let Some(outcome) = SEND_SCHEDULER
+        .resolve_pending_no_abort(crate::send::SendKind::ApmCollector)
+        .await
+    {
+        if outcome.result == crate::send::DispatchResult::StillRunning {
+            let max_age = Duration::from_millis(config.extension.batch_max_age_ms);
+            if !batch_exceeded_max_age(max_age) {
+                return;
+            }
+            warn!("APM mode (high): previous batch still running after {}ms - detaching it", max_age.as_millis());
+            SEND_SCHEDULER.detach(crate::send::SendKind::ApmCollector).await;
+        } else {
+            log_batch_outcome(&outcome);
+        }
+    }
+
+    let groups = take_pending_groups(current_request_id);
+    if groups.is_empty() {
+        return;
+    }
+    if groups.iter().any(|g| !g.payloads.is_empty()) {
+        AGENT_PAYLOAD_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    // Shared with the send task so the data can still be buffered if the circuit
+    // breaker refuses to spawn it.
+    let groups = Arc::new(groups);
+    let owner = NEXT_BATCH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let batch_id = format!("b{owner}");
+    let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    info!(
+        "APM mode (high): batch {} started: {} request(s), {} payload chunk(s), {} report(s)",
+        batch_id,
+        groups.len(),
+        groups.iter().map(|g| g.payloads.len()).sum::<usize>(),
+        groups.iter().filter(|g| g.report.is_some()).count()
+    );
+    let send: crate::send::BoxedSend = Box::pin(send_pending_groups(
+        batch_id.clone(),
+        owner,
+        groups.clone(),
+        cursor.clone(),
+        config.clone(),
+        global_log_processor.clone(),
+        apm_app.clone(),
+    ));
+    let spawned = SEND_SCHEDULER
+        .spawn(crate::send::SendKind::ApmCollector, send, Some(cursor.clone()))
+        .await;
+    if spawned {
+        if let Ok(mut in_flight) = IN_FLIGHT_BATCH.lock() {
+            *in_flight = Some(InFlightBatch { id: batch_id, started_at: std::time::Instant::now() });
+        }
+        if let Ok(mut meta) = BATCH_META.lock() {
+            *meta = Some(BatchMeta { owner, groups });
+        }
+    } else {
+        // Circuit breaker open for the APM collector (decided inside
+        // `SendScheduler::spawn`): nothing was spawned. Buffer the groups, payloads
+        // and report together, for the retry loops to pick up later.
+        debug!(
+            "APM mode (high): circuit breaker open for APM collector - buffering batch {} ({} group(s))",
+            batch_id,
+            groups.len()
+        );
+        groups.iter().for_each(buffer_group);
+    }
+}
+
+/// What a cancelled batch had not delivered goes back to the normal retry buffers,
+/// with retry count 0: deferring is not a failure. Groups before `resolved_cursor` are
+/// done. A group whose POSTs were already handed out is not re-buffered whole (that would
+/// repeat the types that landed): `inflight` buffers just its unfinished types, and only
+/// its report, sent at the same time but not tracked there, is still ours.
+fn buffer_unresolved_groups(groups: &[PendingGroup], resolved_cursor: usize) {
+    for (index, group) in groups.iter().enumerate().skip(resolved_cursor) {
+        if index == resolved_cursor && group.started.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(report) = &group.report {
+                buffer_failed_platform_report(report.clone(), &group.request_id, &group.invoked_function_arn);
+            }
+        } else {
+            buffer_group(group);
+        }
+    }
+}
+
+/// The batch's outcome after a bounded wait (the function's deadline).
+/// A batch that finished needs nothing but its outcome logged. One the wait cut off is stopped, and
+/// whatever it had not delivered goes back to the normal retry buffers: groups before the
+/// cursor are done, types that already got an answer are never resent. Returns whether
+/// the batch was cut off.
+fn finish_batch_outcome(outcome: &crate::send::DispatchOutcome) -> bool {
+    let meta = BATCH_META.lock().ok().and_then(|mut m| m.take());
+    if outcome.result != crate::send::DispatchResult::TimedOut {
+        log_batch_outcome(outcome);
+        return false;
+    }
+    if let Ok(mut in_flight) = IN_FLIGHT_BATCH.lock() {
+        *in_flight = None;
+    }
+    let Some(meta) = meta else { return true };
+    let stopped = crate::apm::inflight::abort_owner(meta.owner);
+    buffer_unresolved_groups(&meta.groups, outcome.cursor.unwrap_or(0));
+    warn!(
+        "APM mode (high): batch reached its wait deadline - {} POST(s) stopped, unsent data kept for retry",
+        stopped
+    );
+    true
+}
+
+/// Whether an invocation is short enough that nothing should be sent for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InvokeLength {
+    Short,
+    NotShort,
+}
+
+/// Runs the INVOKE-time retries, but only once the invoke is known not to be short.
+type InvokeRetries = Box<dyn FnOnce() + Send>;
+
+/// How long the agent says the invocation's transaction took: the `duration` (seconds) of
+/// the first transaction event in its payload.
+fn transaction_duration(telemetry: &std::collections::HashMap<String, Vec<serde_json::Value>>) -> Option<Duration> {
+    let events = telemetry.get("analytic_event_data")?.get(2)?.as_array()?;
+    let seconds = events.first()?.get(0)?.get("duration")?.as_f64()?;
+    (seconds >= 0.0).then(|| Duration::from_secs_f64(seconds))
+}
+
+/// What an agent payload says about the current invocation.
+enum PayloadSignal {
+    /// It belongs to another request (a late payload routed here): not a signal.
+    OtherRequest,
+    /// How long the agent measured the transaction.
+    Took(Duration),
+    /// It is this invocation's payload but carries no duration.
+    NoDuration,
+}
+
+fn read_payload_signal(payload_bytes: &[u8], request_id: &str) -> PayloadSignal {
+    if let Some(owner) = crate::apm::payload_parser::extract_request_id_from_payload_bytes(payload_bytes) {
+        if owner != request_id {
+            return PayloadSignal::OtherRequest;
+        }
+    }
+    match crate::apm::payload_parser::parse_agent_payload_cached(payload_bytes) {
+        Ok(parsed) => transaction_duration(&parsed.0).map_or(PayloadSignal::NoDuration, PayloadSignal::Took),
+        Err(_) => PayloadSignal::NoDuration,
+    }
+}
+
+/// Decide whether this invocation is short, as soon as a signal allows and no later than
+/// `threshold` plus the Telemetry API's worst delivery lag (an event can arrive that much
+/// after it happened, so waiting less could mistake a short invoke for a long one).
+///
+/// Whichever signal comes first decides, and it supplies the duration:
+/// - the agent's payload for this request: written as the invocation ends with no
+///   buffering, so it arrives well before `runtimeDone`, and it carries the transaction's
+///   own duration (without the agent's post-code work);
+/// - `platform.runtimeDone`: Lambda's own `durationMs` when the event has one, else how
+///   long it took to reach us.
+///
+/// Neither signal consumes the `runtimeDone` notify permit, so the normal wait afterwards
+/// still works.
+async fn detect_short_invoke(
+    request_id: &str,
+    state: &request::RequestProcessingState,
+    threshold: Duration,
+    invoke_start: tokio::time::Instant,
+) -> InvokeLength {
+    if threshold.is_zero() {
+        return InvokeLength::NotShort;
+    }
+    let verdict = |took: Duration| if took < threshold { InvokeLength::Short } else { InvokeLength::NotShort };
+    let window = threshold + Duration::from_millis(crate::runtime::TELEMETRY_BUFFER_TIMEOUT_MS);
+    let mut payload_judged = false;
+    loop {
+        let elapsed = invoke_start.elapsed();
+        if !payload_judged {
+            let first = state.agent_buffer.lock().ok().and_then(|b| b.first().cloned());
+            if let Some(bytes) = first {
+                payload_judged = true; // judge each arrival once; parsing is not free
+                match read_payload_signal(&bytes, request_id) {
+                    PayloadSignal::Took(took) => return verdict(took),
+                    PayloadSignal::NoDuration => return verdict(elapsed),
+                    PayloadSignal::OtherRequest => {}
+                }
+            }
+        }
+        if request::get_runtime_done_elapsed_ms(request_id).is_some() {
+            let ran = request::get_runtime_done_duration_ms(request_id)
+                .map_or(elapsed, |ms| Duration::from_secs_f64(ms.max(0.0) / 1000.0));
+            return verdict(ran);
+        }
+        if elapsed >= window {
+            return InvokeLength::NotShort;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+fn batch_exceeded_max_age(max_age: Duration) -> bool {
+    IN_FLIGHT_BATCH
+        .lock()
+        .ok()
+        .and_then(|batch| batch.as_ref().map(|b| b.started_at))
+        .is_some_and(|started| started.elapsed() >= max_age)
+}
+
+/// SHUTDOWN: there is no next invocation to defer to, so wait (bounded by
+/// Lambda's 2s limit) for the last batch, and leave it running if it is slow.
+async fn wait_for_pending_agent_batch(wait: Duration) {
+    let done = SEND_SCHEDULER
+        .wait_finished(&[crate::send::SendKind::ApmCollector], wait)
+        .await;
+    if let Some(outcome) = done.get(&crate::send::SendKind::ApmCollector) {
+        log_batch_outcome(outcome);
+    }
+}
+
+/// A finished batch has nothing left to clean up: each failure was buffered by
+/// the task that hit it. This only records which batch finished and how.
+fn log_batch_outcome(outcome: &crate::send::DispatchOutcome) {
+    let finished = IN_FLIGHT_BATCH.lock().ok().and_then(|mut b| b.take());
+    let (id, took_ms) = finished.map_or(("?".to_string(), 0), |b| (b.id, b.started_at.elapsed().as_millis()));
+    match outcome.result {
+        crate::send::DispatchResult::Sent => {
+            info!("APM mode (high): batch {} finished, all data delivered ({}ms since start)", id, took_ms);
+        }
+        crate::send::DispatchResult::Failed => {
+            warn!("APM mode (high): batch {} finished with failures, buffered for retry ({}ms since start)", id, took_ms);
+        }
+        other => debug!("APM mode (high): batch {} ended as {:?}", id, other),
+    }
+}
+
+/// Spawn this invocation's log flush into `SEND_SCHEDULER`, unconditionally —
+/// logs are never tier-gated (unlike agent payload): they were already
+/// unconditionally detached before `SendTier` existed, and stay that way
+/// regardless of `default`/`high`. What changes is *tracking*: instead of
+/// pure fire-and-forget (never checked again), the flush is now resolved —
+/// without ever being aborted — at the start of the next invocation (see
+/// `resolve_pending_logs`) or at `SHUTDOWN`.
+///
+/// Guards against ever running two log flushes concurrently: if
+/// `has_pending` says one is still running (`StillRunning` from a previous
+/// `resolve_pending_logs` call), this skips spawning a new one entirely —
+/// new logs simply stay in `LogProcessor`'s own batch to go out on the
+/// *next* flush, same as if the threshold-triggered auto-flush path were
+/// still in progress.
+async fn spawn_log_flush(log_processor: &Arc<LogProcessor>, request_id: &str) {
+    if SEND_SCHEDULER.has_pending(crate::send::SendKind::Logs).await {
+        debug!(
+            "APM mode: previous log flush still running — new logs for {} stay batched for the next flush",
+            request_id
+        );
+        return;
+    }
+    // Nothing to send: skip before the breaker is asked, so an empty flush never settles the
+    // HalfOpen probe (the default tier releases it in the same case).
+    if log_processor.is_drained() && log_processor.failed_logs_buffer_len() == 0 {
+        return;
+    }
+
+    // Write-ahead snapshot, taken *before* the send is spawned — see
+    // `LogBatchWriteAhead`'s doc for why this (not `flush()`'s own internal
+    // drain) is what survives an abort.
+    let write_ahead_batch = log_processor.snapshot_batch_for_write_ahead();
+    match LOG_BATCH_WRITE_AHEAD.lock() {
+        Ok(mut guard) => {
+            if guard.is_some() {
+                warn!(
+                    "APM mode (high): overwriting unresolved LOG_BATCH_WRITE_AHEAD for {} — \
+                     the shared-budget resolve should have cleared it first",
+                    request_id
+                );
+            }
+            *guard = Some(LogBatchWriteAhead {
+                batch: write_ahead_batch,
+                request_id: request_id.to_string(),
+            });
+        }
+        Err(e) => error!("LOG_BATCH_WRITE_AHEAD lock poisoned, dropping write-ahead snapshot: {}", e),
+    }
+
+    let log_processor_clone = log_processor.clone();
+    let request_id_clone = request_id.to_string();
+    let send: crate::send::BoxedSend = Box::pin(async move {
+        let failures_before = crate::logs::processor::log_send_failure_count();
+        match log_processor_clone.flush().await {
+            // flush() is Ok even when a chunk failed; the counter shows that.
+            Ok(()) if crate::logs::processor::log_send_failure_count() > failures_before => crate::send::SendOutcome::Failure,
+            Ok(()) => crate::send::SendOutcome::Success,
+            Err(e) => {
+                error!("Failed to flush logs for request {}: {}", request_id_clone, e);
+                crate::send::SendOutcome::Failure
+            }
+        }
+    });
+    let spawned = SEND_SCHEDULER.spawn(crate::send::SendKind::Logs, send, None).await;
+    if !spawned {
+        // Circuit breaker Open for logs (decided inside SendScheduler::spawn):
+        // nothing was spawned. Clear the write-ahead we staged; the logs stay
+        // in LogProcessor's own batch and go out on the next flush — same as
+        // the has_pending skip above, nothing is lost.
+        if let Ok(mut guard) = LOG_BATCH_WRITE_AHEAD.lock() {
+            *guard = None;
+        }
+        debug!(
+            "APM mode (high): circuit breaker open for logs — flush skipped, logs for {} stay batched",
+            request_id
+        );
+    }
+}
+
+/// Resolve whatever log flush is pending from a previous invocation, if any —
+/// called unconditionally at the start of every invocation and at `SHUTDOWN`,
+/// regardless of `send_tier` (logs are never tier-gated — see
+/// `spawn_log_flush`). Never aborts: a still-running flush is left exactly
+/// alone (see `SendScheduler::resolve_pending_no_abort`'s doc for why —
+/// `LogProcessor::flush`'s chunk list lives in a purely local variable with
+/// no externally visible progress, unlike the agent-payload batch, so
+/// killing it mid-flight would lose data with nothing to buffer).
+///
+/// No buffering happens here even on `Failed`: `LogProcessor::flush` already
+/// buffers its own per-chunk send failures into its internal
+/// `failed_logs_buffer` (see `send_and_clear_batch_simple`) — this function
+/// only needs to observe and log the outcome, not act on it.
+async fn resolve_pending_logs(log_processor: &Arc<LogProcessor>, request_id: &str) {
+    let Some(outcome) = SEND_SCHEDULER
+        .resolve_pending_no_abort(crate::send::SendKind::Logs)
+        .await
+    else {
+        return;
+    };
+    handle_logs_outcome(&outcome, log_processor, request_id);
+}
+
+/// Shared by `resolve_pending_logs` (never aborts) and the abort-capable
+/// `runtimeDone` resolve, so `TimedOut` is only reachable from the latter.
+/// Always clears `LOG_BATCH_WRITE_AHEAD` before returning, resolved either
+/// way (sent, failed-internally, or requeued on timeout) — it must never
+/// outlive the outcome it was recorded for.
+fn handle_logs_outcome(
+    outcome: &crate::send::DispatchOutcome,
+    log_processor: &Arc<LogProcessor>,
+    request_id: &str,
+) {
+    // Still running: the write-ahead must survive until the flush really resolves.
+    if outcome.result == crate::send::DispatchResult::StillRunning {
+        return;
+    }
+    let write_ahead = match LOG_BATCH_WRITE_AHEAD.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(e) => {
+            error!("LOG_BATCH_WRITE_AHEAD lock poisoned: {}", e);
+            None
+        }
+    };
+
+    match outcome.result {
+        crate::send::DispatchResult::Sent => {
+            debug!(
+                "APM mode: log flush for {} completed successfully",
+                request_id
+            );
+        }
+        crate::send::DispatchResult::Failed => {
+            debug!(
+                "APM mode: log flush for {} had failures, already buffered internally",
+                request_id
+            );
+        }
+        crate::send::DispatchResult::TimedOut => {
+            // Recover via the write-ahead snapshot taken before this send
+            // was spawned — see `LogBatchWriteAhead`'s doc. Uses the
+            // snapshot's own request_id (the invocation that spawned the
+            // send), not this call's `request_id` (which, at SHUTDOWN, is
+            // literally the string "shutdown") — attribution must follow
+            // the data, not the caller.
+            if let Some(write_ahead) = &write_ahead {
+                log_processor.requeue_aborted_batch(write_ahead.batch.clone(), &write_ahead.request_id);
+            } else {
+                warn!(
+                    "APM mode: log flush for {} timed out but LOG_BATCH_WRITE_AHEAD was \
+                     empty — nothing to re-queue, logs in that batch are lost",
+                    request_id
+                );
+            }
+        }
+        other @ crate::send::DispatchResult::StillRunning => {
+            // Unreachable: StillRunning is handled before this match.
+            warn!(
+                "APM mode: unexpected {:?} resolving log flush for {}",
+                other, request_id
+            );
+        }
+    }
+}
 
 /// Event loop: handles cold start (first invoke) and warm starts (subsequent invokes)
 pub async fn run_infinite_event_loop(
@@ -254,7 +1298,13 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                 // Retry buffered telemetry on each invoke. APM telemetry needs a live session
                 // (run_id), so it only fires when apm_app is Some. Metric API is license-key-only
                 // and retries unconditionally.
-                if components.apm_mode_enabled
+                // The high tier runs these same retries later, once the invoke is known not
+                // to be short (see `run_invoke_retries`); the default tier runs them here.
+                let is_high = components.config.extension.send_tier == crate::send::SendTier::High;
+                let collector_retry_allowed = default_breaker_closed(crate::send::SendKind::ApmCollector);
+                if !is_high
+                    && collector_retry_allowed
+                    && components.apm_mode_enabled
                     && crate::apm::telemetry_buffer::get_buffer_count() > 0
                     && components.apm_app.read().await.is_some()
                 {
@@ -268,7 +1318,7 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                     let apm_client = components.apm_client.clone();
                     let license_key = components.config.new_relic.license_key.clone().unwrap_or_default();
                     tokio::spawn(async move {
-                        crate::apm::telemetry_buffer::retry_buffered_telemetry(
+                        crate::apm::telemetry_buffer::retry_newest_buffered_telemetry(
                             &apm_client,
                             &license_key,
                             cur_run_id.as_deref(),
@@ -278,13 +1328,15 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                     });
                 }
 
-                if components.apm_mode_enabled
+                if !is_high
+                    && default_breaker_closed(crate::send::SendKind::MetricApi)
+                    && components.apm_mode_enabled
                     && crate::apm::metric_api_buffer::get_metric_api_buffer_count() > 0
                 {
                     let apm_client = components.apm_client.clone();
                     let license_key = components.config.new_relic.license_key.clone().unwrap_or_default();
                     tokio::spawn(async move {
-                        crate::apm::metric_api_buffer::retry_buffered_metric_api(
+                        crate::apm::metric_api_buffer::retry_newest_buffered_metric_api(
                             &apm_client,
                             &license_key,
                         )
@@ -397,11 +1449,11 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                     *active_request = Some(request_id.clone());
                 }
 
-                // Retry any previously-failed agent payloads in the background so the
-                // HTTP round-trips happen during function execution, not post-runtime-done.
-                {
+                // Retry one previously-failed agent payload (the newest) in the background so the
+                // HTTP round-trip happens during function execution, not post-runtime-done.
+                if !is_high && collector_retry_allowed {
                     let apm = components.apm_app.clone();
-                    tokio::spawn(retry_failed_agent_payloads(apm));
+                    tokio::spawn(retry_one_failed_agent_payload(apm));
                 }
 
                 // Create per-request state (platform_processor, agent_buffer, context)
@@ -430,9 +1482,11 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                     }
                 }
 
-                components
-                    .global_log_processor
-                    .start_invocation_retry();
+                if is_high || default_breaker_closed(crate::send::SendKind::Logs) {
+                    components
+                        .global_log_processor
+                        .start_invocation_retry();
+                }
 
                 // Process pre-invoke logs FIRST (add metadata and move to batch)
                 components
@@ -460,7 +1514,17 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                     let apm_app = components.apm_app.clone();
                     let current_request_id = request_id.clone();
 
+                    let is_high = config.extension.send_tier == crate::send::SendTier::High;
+
                     async move {
+                        // high delivers earlier requests' data via spawn_pending_batch.
+                        if is_high {
+                            return;
+                        }
+                        // The data stays buffered while the collector breaker is not closed.
+                        if !default_breaker_closed(crate::send::SendKind::ApmCollector) {
+                            return;
+                        }
                         process_pending_agent_payloads(
                             &config,
                             &global_log_processor,
@@ -477,19 +1541,40 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                 let global_log_processor_clone = components.global_log_processor.clone();
                 let apm_app_clone = components.apm_app.clone();
 
+                // High tier: the INVOKE-time retries wait until the invoke is known not to be short.
+                let invoke_retries: Option<InvokeRetries> = if is_high {
+                    let apm_app = components.apm_app.clone();
+                    let apm_client = components.apm_client.clone();
+                    let license_key = components.config.new_relic.license_key.clone().unwrap_or_default();
+                    let apm_mode_enabled = components.apm_mode_enabled;
+                    Some(Box::new(move || {
+                        tokio::spawn(run_invoke_retries(apm_app, apm_client, license_key, apm_mode_enabled));
+                    }))
+                } else {
+                    None
+                };
+
                 let current_task = tokio::spawn(async move {
-                    process_apm_request(
+                    process_apm_request_with(
                         request_id_clone,
                         invoked_function_arn_clone,
                         config_clone,
                         global_log_processor_clone,
                         apm_app_clone,
                         deadline_ms,
+                        invoke_retries,
                     )
                     .await;
                 });
 
-                if components.config.extension.pipeline_flush {
+                if components.config.extension.send_tier == crate::send::SendTier::High {
+                    // pending_task is a no-op for high (see above); only the
+                    // current request is awaited, bounded by its own send budget. Never
+                    // pipelined: the high tier waits for its sends before /next.
+                    if let Err(e) = current_task.await {
+                        error!("Error in APM request processing: {}", e);
+                    }
+                } else if components.config.extension.pipeline_flush {
                     let combined = tokio::spawn(async move {
                         let (r1, r2) = tokio::join!(current_task, pending_task);
                         if let Err(e) = r1 { error!("Error in APM request processing: {}", e); }
@@ -564,149 +1649,53 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                 let mut shutdown_diagnostic: Option<ShutdownDropDiagnostic> = None;
 
                 let shutdown_result = tokio::time::timeout(Duration::from_millis(SHUTDOWN_TIMEOUT_MS - SHUTDOWN_DIAG_RESERVE_MS), async {
-                if components.config.extension.pipeline_flush {
-                    for handle in pending_flush_handles.drain(..) {
-                        debug!("APM shutdown: awaiting in-flight pipeline flush");
-                        if let Err(e) = handle.await {
-                            error!("Pipeline flush task panicked during APM shutdown: {}", e);
-                        }
-                    }
-                }
+                // SHUTDOWN has about two seconds in total, so everything that does not depend on
+                // something else runs at the same time.
 
-                // Synthesize and send error based on shutdown reason (to APM collector)
-                if let Some((last_request_id, last_arn)) = LAST_REQUEST_CONTEXT.lock().ok().and_then(|guard| guard.clone()) {
-                    let apm_app_guard = components.apm_app.read().await;
-                    if let Some(ref app) = *apm_app_guard {
-                        send_error_for_shutdown_reason(app, shutdown_reason, &last_request_id, &last_arn, &components.config).await;
-                    } else {
-                        // Drop the read lock before calling write().await on the same RwLock —
-                        // holding a read guard while awaiting a write lock on the same lock deadlocks.
-                        drop(apm_app_guard);
+                // 1. The only prerequisite: a session, if we have none (the sends below need it).
+                shutdown_reconnect_if_needed(components).await;
 
-                        // If APM was permanently disabled (auth rejected), a reconnect
-                        // cannot succeed — don't waste the shutdown budget. The data is
-                        // lost, which the earlier error log already recorded.
-                        if crate::apm::connection::is_handshake_fatal() {
-                            error!("APM permanently disabled (auth rejected) — shutdown error event DROPPED");
-                        } else {
-                        // One last synchronous attempt during shutdown — sandbox is still active
-                        // for the duration of the SHUTDOWN handler so no freeze risk.
-                        debug!("APM not connected at shutdown — attempting final sync reconnect");
-                        let lambda_function_name = components.config.aws.function_name.clone();
-                        let function_name = std::env::var("NEW_RELIC_APP_NAME")
-                            .ok()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| lambda_function_name.clone());
-                        let shutdown_app = crate::apm::ApmApp::new(
-                            components.config.new_relic.license_key.clone().unwrap_or_default(),
-                            components.config.new_relic.apm_host.clone(),
-                            components.config.new_relic.metric_endpoint.clone(),
-                            components.apm_client.clone(),
-                            function_name,
-                            lambda_function_name,
-                            components.config.aws.function_version.clone().unwrap_or_else(|| "$LATEST".to_string()),
-                            components.config.aws.account_id.clone(),
-                            components.config.aws.region.clone(),
-                            // Lambda gives ~2s for SHUTDOWN; cap to avoid being killed mid-flight.
-                            components.config.new_relic.apm_handshake_timeout_secs.min(2),
-                            components.config.deployment,
-                        )
-                        .await;
-
-                        match shutdown_app {
-                            Ok(app) => {
-                                info!("APM reconnect succeeded during shutdown - Entity GUID: {}", app.get_entity_guid());
-                                send_error_for_shutdown_reason(&app, shutdown_reason, &last_request_id, &last_arn, &components.config).await;
-                                let mut w = components.apm_app.write().await;
-                                *w = Some(app);
-                            }
-                            Err(e) => {
-                                // Shutdown is the last chance to flush; a failure here means
-                                // the shutdown error event is permanently lost — log as error.
-                                error!("APM not connected at shutdown and final reconnect failed: {} - shutdown error event DROPPED", e);
-                            }
-                        }
-                        }
-                    }
-                }
-
-                // Yield to let the IPC pipe collector task route any last in-flight
-                // payloads before we collect from REQUEST_DATA below. The collector
-                // runs in a separate tokio task; two yields ensure items already in
-                // the mpsc channel are routed before the shutdown collect.
+                // Let the IPC pipe collector route last in-flight payloads before we take them;
+                // it runs in its own task, so two yields let items already in the channel through.
                 tokio::task::yield_now().await;
                 tokio::task::yield_now().await;
 
-                // CRITICAL: Process ALL remaining pending agent payloads before shutdown
-                debug!("APM mode shutdown: Processing all remaining agent payloads");
+                // 2. No network: take the buffered payloads, extract their trace ids so logs held
+                // for them are stamped, and release logs whose payload never arrived (untagged,
+                // the last chance before the sandbox dies).
+                let payloads = shutdown_take_payloads();
+                for payload in &payloads {
+                    extract_and_coordinate_trace_id(
+                        &payload.bytes,
+                        &payload.request_id,
+                        &components.config,
+                        &components.global_log_processor,
+                    )
+                    .await;
+                }
+                components.global_log_processor.flush_pending_logs_unstamped();
+
+                // 3. All the sending, at once: the error event, every payload, every pending
+                // report, the last invocation's report (default tier), the high tier's last
+                // batch, the log flushes, and any pipeline flushes still running.
+                tokio::join!(
+                    shutdown_await_pipeline_flushes(&mut pending_flush_handles, components.config.extension.pipeline_flush),
+                    shutdown_send_error_event(components, shutdown_reason.clone()),
+                    shutdown_send_payloads(components, &payloads),
+                    shutdown_send_reports(components),
+                    wait_for_report_sends(Duration::from_millis(SHUTDOWN_REPORT_WAIT_MS)),
+                    shutdown_drain_high_tier(components),
+                    shutdown_flush_logs(components),
+                );
 
                 // Distinct request_ids (invocations) whose telemetry we could not
                 // deliver — used to build the single shutdown summary below.
                 let mut dropped_request_ids: std::collections::BTreeSet<String> =
                     std::collections::BTreeSet::new();
 
-                // Check all request buffers for unsent payloads
-                let all_request_ids: Vec<String> = REQUEST_DATA
-                    .iter()
-                    .map(|entry| entry.key().clone())
-                    .collect();
-                
-                if !all_request_ids.is_empty() {
-                    debug!("APM mode shutdown: Found {} request(s) with potential unsent payloads", all_request_ids.len());
-                    
-                    for request_id in all_request_ids {
-                        if let Some(buffer) = get_agent_buffer(&request_id) {
-                            let payloads = {
-                                if let Ok(mut buf) = buffer.lock() {
-                                    std::mem::take(&mut *buf)
-                                } else {
-                                    Vec::new()
-                                }
-                            };
-                            
-                            if !payloads.is_empty() {
-                                info!("APM mode shutdown: Sending {} unsent payload(s) for request: {}", payloads.len(), request_id);
-                                
-                                let invoked_function_arn = get_request_context(&request_id)
-                                    .and_then(|ctx_ref| {
-                                        ctx_ref.lock()
-                                            .ok()
-                                            .map(|ctx| ctx.invoked_function_arn.clone())
-                                            .filter(|arn| !arn.is_empty())
-                                    })
-                                    .unwrap_or_else(crate::get_global_fallback_arn);
-                                
-                                for payload_bytes in payloads {
-                                    // process_and_send_agent_payload always returns Ok and
-                                    // logs its own outcome, so we don't branch on Err here.
-                                    //
-                                    // Also deliberately not adding to dropped_request_ids here:
-                                    // the retry below might still redeliver this payload, and
-                                    // dropped_request_ids is never pruned, so an early insert
-                                    // could wrongly mark a later-delivered request as dropped.
-                                    // The accounting happens once, after retries run, from the
-                                    // actual buffer contents (see buffered_agent_payload_request_ids below).
-                                    let _ = process_and_send_agent_payload(
-                                        &payload_bytes,
-                                        &request_id,
-                                        &invoked_function_arn,
-                                        &components.global_log_processor,
-                                        &components.config,
-                                        &components.apm_app,
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    debug!("APM mode shutdown: No pending agent payloads to process");
-                }
-
-                // Any logs still held for a request whose payload never arrived (true
-                // orphans) get flushed now, untagged — last chance before the sandbox dies.
-                components.global_log_processor.flush_pending_logs_unstamped();
-
+                // 4. One last retry of whatever failed above (the three buffers are independent,
+                // so they are retried together), so the drop count below reflects only what
+                // genuinely could not be delivered.
                 debug!("APM mode shutdown: Retrying all buffered telemetry");
                 let license_key = components.config.new_relic.license_key.clone().unwrap_or_default();
                 let (cur_run_id, cur_collector_host) = {
@@ -716,22 +1705,16 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                         None => (None, None),
                     }
                 };
-                crate::apm::telemetry_buffer::retry_buffered_telemetry(
-                    &components.apm_client,
-                    &license_key,
-                    cur_run_id.as_deref(),
-                    cur_collector_host.as_deref(),
-                )
-                .await;
-                crate::apm::metric_api_buffer::retry_buffered_metric_api(
-                    &components.apm_client,
-                    &license_key,
-                )
-                .await;
-                // Final attempt for failed agent payloads too (APM collector), so the
-                // drop count below reflects only what genuinely couldn't be delivered.
-                // Keeps FAILED_AGENT_PAYLOADS symmetric with the two buffers above.
-                retry_failed_agent_payloads(components.apm_app.clone()).await;
+                tokio::join!(
+                    crate::apm::telemetry_buffer::retry_buffered_telemetry(
+                        &components.apm_client,
+                        &license_key,
+                        cur_run_id.as_deref(),
+                        cur_collector_host.as_deref(),
+                    ),
+                    crate::apm::metric_api_buffer::retry_buffered_metric_api(&components.apm_client, &license_key),
+                    retry_failed_agent_payloads(components.apm_app.clone()),
+                );
 
                 // Gather every request_id whose data is still un-delivered:
                 //  - agent payloads buffered while disconnected (the main bucket),
@@ -803,54 +1786,6 @@ pub async fn execute_apm_mode_event_loop(components: &mut ExtensionComponents) -
                         request_id_count: affected,
                         item_count: remaining_count,
                     });
-                }
-
-                // Process any pending platform.report lines as metrics (APM mode)
-                let all_pending_reports: Vec<(String, String)> = REQUEST_DATA
-                    .iter()
-                    .filter_map(|entry| {
-                        entry.pending_report.as_ref().map(|report| {
-                            (entry.key().clone(), report.clone())
-                        })
-                    })
-                    .collect();
-
-                if !all_pending_reports.is_empty() {
-                    debug!("APM mode shutdown: Found {} pending platform.report(s) to send as metrics", all_pending_reports.len());
-
-                    let apm_app_guard = components.apm_app.read().await;
-                    if let Some(ref app) = *apm_app_guard {
-                        for (request_id, report_line) in all_pending_reports {
-                            debug!("APM mode shutdown: Sending platform report metrics for request: {}", request_id);
-
-                            let shutdown_arn = LAST_REQUEST_CONTEXT.lock().ok()
-                                .and_then(|g| g.clone().map(|(_, arn)| arn))
-                                .unwrap_or_default();
-                            // send_platform_report_metrics always returns Ok (permanent-drop
-                            // and buffered-for-retry are Ok too, by design) and already logs
-                            // its own accurate outcome internally — don't re-log here.
-                            let _ = app.send_platform_report_metrics(&report_line, &shutdown_arn).await;
-
-                            // Remove pending report after sending
-                            remove_pending_report(&request_id);
-                        }
-                    } else {
-                        warn!("APM mode shutdown: APM app not initialized - cannot send platform metrics");
-                    }
-                } else {
-                    debug!("APM mode shutdown: No pending platform.report lines to process");
-                }
-
-                // Emergency flush of pre-invoke buffer (logs from INIT phase if shutdown before first INVOKE)
-                if let Err(e) = components.global_log_processor.flush_pre_invoke_buffer_on_shutdown().await {
-                    error!("APM mode shutdown: Failed to flush pre-invoke buffer: {}", e);
-                }
-
-                // Shutdown drain: flush + re-flush any entries pushed back into
-                // failed_logs_buffer by send failures in the flush itself. Bounded by
-                // MAX_RETRIES (via per-entry retry_count filter in start_invocation_retry).
-                if let Err(e) = components.global_log_processor.flush_on_shutdown().await {
-                    error!("APM mode shutdown: Failed to flush logs: {}", e);
                 }
                 }).await;
 
@@ -960,8 +1895,9 @@ pub async fn execute_standard_mode_event_loop(components: &mut ExtensionComponen
 
                 error_synthesis::clear_sent_errors_for_request(&request_id);
 
-                // Spawn error and telemetry retries into the background so they run during
-                // function execution, not pre-invoke. Lambda freeze suspends the tokio runtime,
+                // Spawn the error retry into the background so it runs during
+                // function execution, not pre-invoke. (Buffered telemetry is retried above, one
+                // invocation at a time and only while the breaker is closed.) Lambda freeze suspends the tokio runtime,
                 // so sleeping/retrying tasks are paused and resume cleanly on unfreeze —
                 // retry counts are only incremented on actual HTTP failures, not on suspensions.
                 {
@@ -971,20 +1907,6 @@ pub async fn execute_standard_mode_event_loop(components: &mut ExtensionComponen
                         error_synthesis::retry_failed_errors(&nr, &cfg).await;
                     });
                 }
-                {
-                    let apm_client = components.apm_client.clone();
-                    let license_key = components.config.new_relic.license_key.clone();
-                    tokio::spawn(async move {
-                        crate::apm::telemetry_buffer::retry_buffered_telemetry(
-                            &apm_client,
-                            license_key.as_deref().unwrap_or(""),
-                            None,
-                            None,
-                        )
-                        .await;
-                    });
-                }
-
                 if is_cold_start && components.config.new_relic.add_version_detail_tags {
                     tag_lambda_function_once(invoked_function_arn.clone(), &components.config);
                 }
@@ -1303,6 +2225,7 @@ fn format_elapsed_for_log(elapsed_ms: Option<i64>) -> String {
     }
 }
 
+#[cfg(test)]
 pub async fn process_apm_request(
     request_id: String,
     invoked_function_arn: String,
@@ -1310,6 +2233,21 @@ pub async fn process_apm_request(
     global_log_processor: Arc<LogProcessor>,
     apm_app: crate::apm::SharedApmApp,
     deadline_ms: i64,
+) {
+    process_apm_request_with(request_id, invoked_function_arn, config, global_log_processor, apm_app, deadline_ms, None).await;
+}
+
+/// `invoke_retries` is the high tier's INVOKE-time retries of earlier failures: held back
+/// until the invoke is known not to be short. The default tier passes `None` and runs
+/// its retries inline, as before.
+async fn process_apm_request_with(
+    request_id: String,
+    invoked_function_arn: String,
+    config: Arc<ExtensionConfig>,
+    global_log_processor: Arc<LogProcessor>,
+    apm_app: crate::apm::SharedApmApp,
+    deadline_ms: i64,
+    invoke_retries: Option<InvokeRetries>,
 ) {
     debug!("APM mode: Starting processing for request: {}", request_id);
 
@@ -1339,15 +2277,178 @@ pub async fn process_apm_request(
         .platform_processor
         .process_invoke_event(&request_id, &invoked_function_arn);
 
+    match config.extension.send_tier {
+        crate::send::SendTier::Default => {
+            process_apm_request_default(
+                &request_id,
+                &invoked_function_arn,
+                &config,
+                &global_log_processor,
+                &apm_app,
+                deadline_ms,
+                &state,
+            ).await;
+        }
+        crate::send::SendTier::High => {
+            process_apm_request_high(
+                &request_id,
+                &config,
+                &global_log_processor,
+                &apm_app,
+                deadline_ms,
+                &state,
+                invoke_retries,
+            ).await;
+        }
+    }
+    // Agent payloads arrive via the named pipe independently and are already sent above.
+    // Late agent payloads will be caught by the warm-start pending-payload logic.
+
+    cleanup_request_processing_state_internal(&request_id, true);
+
+
+    debug!(
+        "APM mode: Completed processing for request: {}",
+        request_id
+    );
+}
+
+/// Default tier: send an invocation's agent payload(s) to the APM collector in the background.
+/// The handle yields (all sent, the payloads). A payload that could not be sent is buffered for
+/// retry inside the task, so nothing is lost if the caller ignores the result.
+fn spawn_default_agent_send(
+    request_id: &str,
+    invoked_function_arn: &str,
+    config: &Arc<ExtensionConfig>,
+    global_log_processor: &Arc<LogProcessor>,
+    apm_app: &crate::apm::SharedApmApp,
+    agent_payloads: Vec<Vec<u8>>,
+) -> tokio::task::JoinHandle<(bool, Vec<Vec<u8>>, bool)> {
+    let request_id_clone = request_id.to_string();
+    let config_clone = config.clone();
+    let global_log_processor_clone = global_log_processor.clone();
+    let apm_app_clone = apm_app.clone();
+    let invoked_function_arn_clone = invoked_function_arn.to_string();
+
+    tokio::spawn(async move {
+        // Trace-id extraction is per-chunk (independent of telemetry-map
+        // merging) — same as process_pending_agent_payloads's identical step.
+        for payload_bytes in &agent_payloads {
+            extract_and_coordinate_trace_id(
+                payload_bytes,
+                &request_id_clone,
+                &config_clone,
+                &global_log_processor_clone,
+            )
+            .await;
+        }
+
+        // Merge mergeable event-list types across all of this request's
+        // buffered chunks into one collector POST per type, rather than one
+        // POST per chunk per type — mirrors process_pending_agent_payloads's
+        // identical call for the previous-invocation drain path. Before this,
+        // only that drain path got the batching win; this same-invoke path
+        // (the common case) still sent one POST per chunk per type.
+        // Clone out of the lock and drop it right away — don't hold a read
+        // lock across the send below, or it blocks a reconnect from writing.
+        let app_owned = apm_app_clone.read().await.clone();
+        let send_started = chrono::Utc::now();
+        let all_sent = if let Some(app) = app_owned {
+            let send_result = app.process_merged_agent_payloads(agent_payloads.clone(), &request_id_clone, &invoked_function_arn_clone).await;
+            send_result.is_ok()
+        } else {
+            false
+        };
+        // The merged send is Ok even when a type's POST failed (it buffers that type itself),
+        // so the buffer says whether every type landed. This is what the breaker counts.
+        let delivered = all_sent && buffered_failures_since(&request_id_clone, send_started) == 0;
+
+        if !all_sent {
+            // On failure the payloads are buffered into FAILED_AGENT_PAYLOADS
+            // (never silently dropped); the global retry loop resends them on a
+            // later invoke / at shutdown. Mirrors process_pending_agent_payloads's
+            // identical fallback when apm_app isn't ready or the merged send errors.
+            for payload_bytes in &agent_payloads {
+                buffer_failed_agent_payload(payload_bytes, &request_id_clone, &invoked_function_arn_clone);
+            }
+        }
+        (all_sent, agent_payloads, delivered)
+    })
+}
+
+/// Wait until the agent has put a payload in this request's buffer. The agent writes it as the
+/// invocation ends, about 25 ms (the Telemetry API's buffering window) before `runtimeDone` is
+/// delivered, so this is the earliest moment the upload can start. Never returns if no payload
+/// comes: callers race it against `runtimeDone`.
+async fn wait_for_agent_payload(state: &request::RequestProcessingState) {
+    loop {
+        // Register before checking, so a push between the check and the await is not missed.
+        let mut notified = std::pin::pin!(request::AGENT_PAYLOAD_NOTIFY.notified());
+        notified.as_mut().enable();
+        if state.agent_buffer.lock().map(|b| !b.is_empty()).unwrap_or(false) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// `SendTier::Default`: the pipeline_flush-based path of `main`, pre-`SendScheduler`, kept so
+/// the default tier behaves as `main` does. One addition: an agent payload that arrives before
+/// `runtimeDone` is uploaded at once (`spawn_default_agent_send`), so later chunks may go out as a
+/// second POST set.
+#[allow(clippy::too_many_lines)]
+async fn process_apm_request_default(
+    request_id: &String,
+    invoked_function_arn: &String,
+    config: &Arc<ExtensionConfig>,
+    global_log_processor: &Arc<LogProcessor>,
+    apm_app: &crate::apm::SharedApmApp,
+    deadline_ms: i64,
+    state: &request::RequestProcessingState,
+) {
+    use crate::send::CircuitBreaker;
+    let collector = crate::send::SendKind::ApmCollector;
+    // One check per invocation: false while open, true for the single retry after the skip window.
+    let collector_permit = DEFAULT_BREAKER.allow_send(collector);
+    let breaker_allows = collector_permit.is_some();
+    let breaker_resolved = std::sync::atomic::AtomicBool::new(false);
+    let logs_permit = DEFAULT_BREAKER.allow_send(crate::send::SendKind::Logs);
+
     // Wait for the handler to actually finish (platform.runtimeDone) BEFORE deciding
-    // whether the agent payload / platform.report have arrived. Checking any earlier
-    // (as this used to, right here at INVOKE time) makes Flow 1 below structurally
-    // unreachable: the customer's handler — and the agent's own payload flush — can't
-    // have produced anything yet. Bounded by the invocation's own remaining deadline,
-    // so this can never outlive the function. Always runs regardless of
-    // NEW_RELIC_EXTENSION_SEND_FUNCTION_LOGS (unlike wait_for_runtime_done_with_grace
-    // below, which is purely about log-flush grace and is allowed to skip waiting).
-    let runtime_done_signaled = wait_for_runtime_done(&request_id, deadline_ms).await;
+    // whether the platform.report has arrived. Bounded by the invocation's own remaining
+    // deadline. Always runs regardless of NEW_RELIC_EXTENSION_SEND_FUNCTION_LOGS.
+    //
+    // The agent writes its payload as the invocation ends, about 25 ms (the Telemetry API's
+    // buffering window) before runtimeDone is delivered. If APM already has a session when the
+    // payload arrives, upload it at once instead of idling until runtimeDone. Without a session
+    // (or if runtimeDone comes first) the flow below decides, exactly as before.
+    let mut runtime_done = std::pin::pin!(wait_for_runtime_done(request_id, deadline_ms));
+    let mut early_send = None;
+    let runtime_done_signaled = tokio::select! {
+        signaled = &mut runtime_done => signaled,
+        () = wait_for_agent_payload(state) => {
+            // While the breaker is open the payload stays put and is buffered below, not uploaded.
+            if breaker_allows && apm_app.read().await.is_some() {
+                let payloads = state.agent_buffer.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
+                if !payloads.is_empty() {
+                    debug!(
+                        "APM mode: agent payload arrived before runtimeDone for {} - uploading now ({} payload(s))",
+                        request_id,
+                        payloads.len()
+                    );
+                    early_send = Some(spawn_default_agent_send(
+                        request_id,
+                        invoked_function_arn,
+                        config,
+                        global_log_processor,
+                        apm_app,
+                        payloads,
+                    ));
+                }
+            }
+            (&mut runtime_done).await
+        }
+    };
 
     // APM mode: Check if run_id is available
     let has_run_id = {
@@ -1368,58 +2469,28 @@ pub async fn process_apm_request(
     // Flow 1: run_id and agent payload both available — send now.
     // Flow 2: run_id not available yet — re-buffer for the next invocation.
     // Flow 3: nothing buffered yet.
-    let send_agent_task = if has_run_id && got_payload {
+    let send_agent_task = if has_run_id && got_payload && !breaker_allows {
+        debug!(
+            "APM mode: circuit breaker open - buffering {} agent payload(s) for request {}",
+            agent_payloads.len(), request_id
+        );
+        for payload_bytes in &agent_payloads {
+            buffer_failed_agent_payload(payload_bytes, request_id, invoked_function_arn);
+        }
+        None
+    } else if has_run_id && got_payload {
         debug!(
             "APM mode: run_id available + agent payload arrived ({} payload(s)) - sending immediately",
             agent_payloads.len()
         );
-        let request_id_clone = request_id.clone();
-        let config_clone = config.clone();
-        let global_log_processor_clone = global_log_processor.clone();
-        let apm_app_clone = apm_app.clone();
-        let agent_payloads_clone = agent_payloads.clone();
-        let invoked_function_arn_clone = invoked_function_arn.clone();
-
-        Some(tokio::spawn(async move {
-            // Trace-id extraction is per-chunk (independent of telemetry-map
-            // merging) — same as process_pending_agent_payloads's identical step.
-            for payload_bytes in &agent_payloads_clone {
-                extract_and_coordinate_trace_id(
-                    payload_bytes,
-                    &request_id_clone,
-                    &config_clone,
-                    &global_log_processor_clone,
-                )
-                .await;
-            }
-
-            // Merge mergeable event-list types across all of this request's
-            // buffered chunks into one collector POST per type, rather than one
-            // POST per chunk per type — mirrors process_pending_agent_payloads's
-            // identical call for the previous-invocation drain path. Before this,
-            // only that drain path got the batching win; this same-invoke path
-            // (the common case) still sent one POST per chunk per type.
-            // Clone out of the lock and drop it right away — don't hold a read
-            // lock across the send below, or it blocks a reconnect from writing.
-            let app_owned = apm_app_clone.read().await.clone();
-            let all_sent = if let Some(app) = app_owned {
-                let send_result = app.process_merged_agent_payloads(agent_payloads_clone.clone(), &request_id_clone, &invoked_function_arn_clone).await;
-                send_result.is_ok()
-            } else {
-                false
-            };
-
-            if !all_sent {
-                // On failure the payloads are buffered into FAILED_AGENT_PAYLOADS
-                // (never silently dropped); the global retry loop resends them on a
-                // later invoke / at shutdown. Mirrors process_pending_agent_payloads's
-                // identical fallback when apm_app isn't ready or the merged send errors.
-                for payload_bytes in &agent_payloads_clone {
-                    buffer_failed_agent_payload(payload_bytes, &request_id_clone, &invoked_function_arn_clone);
-                }
-            }
-            (all_sent, agent_payloads_clone)
-        }))
+        Some(spawn_default_agent_send(
+            request_id,
+            invoked_function_arn,
+            config,
+            global_log_processor,
+            apm_app,
+            agent_payloads.clone(),
+        ))
     } else {
         // Flow 2 or 3: Either no run_id yet, or no payload yet
         if !has_run_id && got_payload {
@@ -1428,7 +2499,7 @@ pub async fn process_apm_request(
                 agent_payloads.len(), request_id
             );
             // Put payloads back in buffer to send when run_id arrives
-            if let Some(buffer_ref) = get_agent_buffer(&request_id) {
+            if let Some(buffer_ref) = get_agent_buffer(request_id) {
                 if let Ok(mut buffer) = buffer_ref.lock() {
                     buffer.extend(agent_payloads);
                 }
@@ -1458,14 +2529,23 @@ pub async fn process_apm_request(
         // genuinely completes — with its own result observed — before this
         // invocation returns to /next, instead of racing the sandbox freeze in
         // the background.
-        if let Some(handle) = send_agent_task {
+        for handle in early_send.into_iter().chain(send_agent_task) {
             match handle.await {
-                Ok((success, payloads)) => {
+                Ok((success, payloads, delivered)) => {
+                    let outcome = if delivered { crate::send::SendOutcome::Success } else { crate::send::SendOutcome::Failure };
+                    if let Some(permit) = collector_permit {
+                        DEFAULT_BREAKER.record_result(collector, permit, outcome);
+                    }
+                    breaker_resolved.store(true, std::sync::atomic::Ordering::Relaxed);
                     if !success && !payloads.is_empty() {
                         debug!("APM mode: agent send had failures — unsent payloads buffered for retry (next invoke / shutdown)");
                     }
                 }
                 Err(e) => {
+                    if let Some(permit) = collector_permit {
+                        DEFAULT_BREAKER.record_result(collector, permit, crate::send::SendOutcome::Failure);
+                    }
+                    breaker_resolved.store(true, std::sync::atomic::Ordering::Relaxed);
                     error!("Agent send task failed: {}", e);
                 }
             }
@@ -1482,10 +2562,9 @@ pub async fn process_apm_request(
             // across an HTTP POST and risk blocking a reconnect's write lock.
             let app_owned = apm_app.read().await.clone();
             if let Some(app) = app_owned {
-                // send_platform_report_metrics always returns Ok (permanent-drop and
-                // buffered-for-retry are Ok too, by design) and already logs its own
-                // accurate outcome internally — don't re-log here.
-                let _ = app.send_platform_report_metrics(&report_line, &invoked_function_arn).await;
+                // Logs its own outcome; a failed send is buffered by the Metric API path, as
+                // before. While the Metric API breaker is open the metrics are buffered unsent.
+                let _ = crate::telemetry::listener::send_report_through_breaker(&app, request_id, &report_line, invoked_function_arn).await;
             } else {
                 warn!("APM mode: APM app not ready - cannot send platform metrics for {}", request_id);
             }
@@ -1510,7 +2589,24 @@ pub async fn process_apm_request(
         .await;
 
         // Wait for logs and platform to complete before returning
-        let log_flushing = global_log_processor.flush();
+        let log_flushing = async {
+            let logs_kind = crate::send::SendKind::Logs;
+            let Some(logs_permit) = logs_permit else {
+                debug!("APM mode: circuit breaker open for logs - flush skipped, logs for {} stay batched", request_id);
+                return Ok(());
+            };
+            let nothing_to_send = global_log_processor.is_drained() && global_log_processor.failed_logs_buffer_len() == 0;
+            let failures_before = crate::logs::processor::log_send_failure_count();
+            let result = global_log_processor.flush().await;
+            if nothing_to_send {
+                DEFAULT_BREAKER.release_probe(logs_kind, logs_permit);
+            } else if result.is_err() || crate::logs::processor::log_send_failure_count() > failures_before {
+                DEFAULT_BREAKER.record_result(logs_kind, logs_permit, crate::send::SendOutcome::Failure);
+            } else {
+                DEFAULT_BREAKER.record_result(logs_kind, logs_permit, crate::send::SendOutcome::Success);
+            }
+            result
+        };
         let platform_flushing = state.platform_processor.flush();
 
         let (log_result, platform_result) = tokio::join!(
@@ -1526,17 +2622,233 @@ pub async fn process_apm_request(
         }
     };
 
-    tokio::join!(agent_send_fut, report_send_fut, log_flush_fut);
+    // Report sends the listener started in the background: /next waits for them too.
+    let reports_in_flight_fut = wait_for_report_sends(Duration::from_millis(bounded_wait_budget_ms(
+        deadline_ms,
+        MAX_SEND_WAIT_MS,
+    )));
 
-    // Agent payloads arrive via the named pipe independently and are already sent above.
-    // Late agent payloads will be caught by the warm-start pending-payload logic.
+    tokio::join!(agent_send_fut, report_send_fut, log_flush_fut, reports_in_flight_fut);
 
-    cleanup_request_processing_state_internal(&request_id, true);
+    // The retry was allowed but nothing was sent this invocation: give it back.
+    if let Some(permit) = collector_permit.filter(|_| !breaker_resolved.load(std::sync::atomic::Ordering::Relaxed)) {
+        DEFAULT_BREAKER.release_probe(collector, permit);
+    }
+}
 
-    debug!(
-        "APM mode: Completed processing for request: {}",
-        request_id
+/// What one invocation cost, logged once per invoke so the placeholder timings can
+/// be set from real numbers (billed time is what `waited_ms` adds).
+struct InvokeTiming {
+    handler_ms: u128,
+    waited_ms: u128,
+    short_invoke: bool,
+    /// The function's deadline cut a send off before it finished.
+    deadline_cut: bool,
+    /// Lambda's own `metrics.durationMs` from `runtimeDone`, when it had arrived.
+    runtime_done_ms: Option<f64>,
+}
+
+fn log_invoke_timing(request_id: &str, t: &InvokeTiming) {
+    info!(
+        "APM high timing: request={} handler_ms={} runtime_done_ms={} short_invoke={} waited_ms={} deadline_cut={}",
+        request_id,
+        t.handler_ms,
+        t.runtime_done_ms.map_or_else(|| "n/a".to_string(), |ms| format!("{ms:.1}")),
+        t.short_invoke,
+        t.waited_ms,
+        t.deadline_cut
     );
+}
+
+/// Whether a short invoke recorded an error: the agent reported error events, Lambda's
+/// `runtimeDone` status is not success, or the invoke logged at ERROR level.
+fn short_invoke_had_error(
+    request_id: &str,
+    state: &request::RequestProcessingState,
+    log_processor: &Arc<LogProcessor>,
+) -> bool {
+    let payloads = state.agent_buffer.lock().map(|b| b.clone()).unwrap_or_default();
+    request::runtime_done_failed(request_id)
+        || log_processor.has_error_log_for(request_id)
+        || payloads.iter().any(|bytes| payload_has_errors(bytes))
+}
+
+/// Whether an agent payload carries error events (`error_event_data`) or traced errors
+/// (`error_data`).
+fn payload_has_errors(payload_bytes: &[u8]) -> bool {
+    let Ok(parsed) = crate::apm::payload_parser::parse_agent_payload_cached(payload_bytes) else {
+        return false;
+    };
+    telemetry_has_errors(&parsed.0)
+}
+
+fn telemetry_has_errors(telemetry: &std::collections::HashMap<String, Vec<serde_json::Value>>) -> bool {
+    let non_empty = |key: &str, index: usize| {
+        telemetry
+            .get(key)
+            .and_then(|data| data.get(index))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    };
+    non_empty("error_event_data", 2) || non_empty("error_data", 1)
+}
+
+/// A short invoke is decided: nothing is sent or held for it. Without an error its own
+/// agent payload, report and logs are dropped; with one they are kept for the next long
+/// invoke's batch (logs: ERROR level only). Either way the verdict is remembered, so data
+/// of this request that arrives later is treated the same. Earlier invokes' data is not
+/// touched. Returns whether an error was recorded.
+fn handle_short_invoke(
+    request_id: &str,
+    state: &request::RequestProcessingState,
+    log_processor: &Arc<LogProcessor>,
+) -> bool {
+    use crate::send::short_invoke::{mark, ShortOutcome};
+
+    let had_error = short_invoke_had_error(request_id, state, log_processor);
+    if had_error {
+        mark(request_id, ShortOutcome::ErrorKept);
+        log_processor.apply_short_invoke(request_id, true);
+        info!("APM mode (high): short invoke {} recorded an error - its data goes with the next long invoke", request_id);
+    } else {
+        mark(request_id, ShortOutcome::Dropped);
+        if let Ok(mut buffer) = state.agent_buffer.lock() {
+            buffer.clear();
+        }
+        remove_pending_report(request_id);
+        drop_stashed_report(request_id);
+        log_processor.apply_short_invoke(request_id, false);
+        debug!("APM mode (high): short invoke {} had no error - its data is dropped", request_id);
+    }
+    had_error
+}
+
+/// The longest any wait in the high tier may last; the function's own deadline cuts it
+/// shorter in practice.
+const MAX_SEND_WAIT_MS: u64 = 15 * 60 * 1_000;
+
+/// `SendTier::High`. By default every invoke is sent (`short_invoke_threshold_ms` is 0). When a
+/// customer sets a threshold, nothing is sent until the invoke is known to be long (the agent's
+/// own duration, or `runtimeDone`, past it). A short invoke then sends nothing and is not held:
+/// its own data is dropped unless it recorded an error.
+/// A long invoke then sends everything earlier invokes left (agent payloads, platform
+/// reports, logs) in parallel with the handler, and `/next` waits until all of it is
+/// done, bounded only by the function's own deadline.
+async fn process_apm_request_high(
+    request_id: &str,
+    config: &Arc<ExtensionConfig>,
+    global_log_processor: &Arc<LogProcessor>,
+    apm_app: &crate::apm::SharedApmApp,
+    deadline_ms: i64,
+    state: &request::RequestProcessingState,
+    invoke_retries: Option<InvokeRetries>,
+) {
+    let invoke_start = tokio::time::Instant::now();
+
+    // Collect last invoke's log flush if it finished; never abort it here.
+    resolve_pending_logs(global_log_processor, request_id).await;
+
+    let threshold = Duration::from_millis(config.extension.short_invoke_threshold_ms);
+    if detect_short_invoke(request_id, state, threshold, invoke_start).await == InvokeLength::Short {
+        handle_short_invoke(request_id, state, global_log_processor);
+        log_invoke_timing(request_id, &InvokeTiming {
+            handler_ms: invoke_start.elapsed().as_millis(),
+            waited_ms: 0,
+            short_invoke: true,
+            deadline_cut: false,
+            runtime_done_ms: request::get_runtime_done_duration_ms(request_id),
+        });
+        return;
+    }
+
+    // Long invoke: everything from earlier invokes starts now, all at once. Earlier
+    // failures may be retried too.
+    spawn_pending_batch(request_id, config, global_log_processor, apm_app).await;
+    if let Some(retries) = invoke_retries {
+        retries();
+    }
+    spawn_log_flush(global_log_processor, request_id).await;
+
+    let wait_started = tokio::time::Instant::now();
+    let _ = wait_for_runtime_done(request_id, deadline_ms).await;
+    let handler = invoke_start.elapsed();
+    debug!(
+        "APM mode (high): runtimeDone for {} reached the extension {}ms after INVOKE (waited {}ms for it, Lambda's own handler time: {})",
+        request_id,
+        handler.as_millis(),
+        wait_started.elapsed().as_millis(),
+        request::get_runtime_done_duration_ms(request_id).map_or_else(|| "n/a".to_string(), |ms| format!("{ms:.1}ms")),
+    );
+
+    // The sends may take as long as they need, but never past the function's own deadline.
+    let hold_started = tokio::time::Instant::now();
+    let hard_deadline = hold_started + Duration::from_millis(bounded_wait_budget_ms(deadline_ms, MAX_SEND_WAIT_MS));
+    let window_until = hard_deadline.min(
+        hold_started + Duration::from_millis(config.extension.payload_window_ms),
+    );
+    wait_for_own_payload(request_id, state, config, global_log_processor, apm_app, window_until).await;
+
+    let mut outcomes = SEND_SCHEDULER
+        .resolve_pending_shared_budget(
+            &[crate::send::SendKind::ApmCollector, crate::send::SendKind::Logs],
+            hard_deadline.saturating_duration_since(tokio::time::Instant::now()),
+        )
+        .await;
+    let batch_cut = outcomes
+        .remove(&crate::send::SendKind::ApmCollector)
+        .is_some_and(|outcome| finish_batch_outcome(&outcome));
+    let logs_cut = match outcomes.remove(&crate::send::SendKind::Logs) {
+        Some(outcome) => {
+            handle_logs_outcome(&outcome, global_log_processor, request_id);
+            outcome.result == crate::send::DispatchResult::TimedOut
+        }
+        None => false,
+    };
+    log_invoke_timing(request_id, &InvokeTiming {
+        handler_ms: handler.as_millis(),
+        waited_ms: hold_started.elapsed().as_millis(),
+        short_invoke: false,
+        deadline_cut: batch_cut || logs_cut,
+        runtime_done_ms: request::get_runtime_done_duration_ms(request_id),
+    });
+}
+
+/// Waiting for this request's own payload only matters for log correlation:
+/// the payload ships with the next batch either way, but it carries the
+/// trace.id our held logs are waiting for. So wait only when logs are actually
+/// held and an agent is known to exist; otherwise the answer is "don't".
+async fn wait_for_own_payload(
+    request_id: &str,
+    state: &request::RequestProcessingState,
+    config: &Arc<ExtensionConfig>,
+    global_log_processor: &Arc<LogProcessor>,
+    apm_app: &crate::apm::SharedApmApp,
+    until: tokio::time::Instant,
+) {
+    let buffered = || state.agent_buffer.lock().map(|b| !b.is_empty()).unwrap_or(false);
+
+    let expected = config.new_relic.collect_trace_id
+        && config.extension.send_function_logs
+        && AGENT_PAYLOAD_SEEN.load(std::sync::atomic::Ordering::Relaxed)
+        && global_log_processor.has_held_logs_for(request_id)
+        && apm_app.read().await.is_some();
+    if !expected {
+        return;
+    }
+
+    // No arrival signal exists, so poll; the window is only a few ms.
+    while !buffered() {
+        if tokio::time::Instant::now() >= until {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    // Peek, don't take: the payload still ships in the next batch.
+    let payloads = state.agent_buffer.lock().map(|b| b.clone()).unwrap_or_default();
+    for payload in &payloads {
+        extract_and_coordinate_trace_id(payload, request_id, config, global_log_processor).await;
+    }
 }
 
 /// Core wait, shared by every caller that needs to know when the handler has actually
@@ -1659,6 +2971,194 @@ async fn wait_for_runtime_done_with_grace(
         }
     }
     // else: wait_for_runtime_done already logged the deadline-reached case.
+}
+
+/// One agent payload still buffered when SHUTDOWN arrives.
+struct ShutdownPayload {
+    request_id: String,
+    arn: String,
+    bytes: Vec<u8>,
+}
+
+/// SHUTDOWN: take every agent payload still buffered. A short invoke that was decided to be
+/// dropped is skipped, even if its payload came late.
+fn shutdown_take_payloads() -> Vec<ShutdownPayload> {
+    let request_ids: Vec<String> = REQUEST_DATA.iter().map(|entry| entry.key().clone()).collect();
+    let mut taken = Vec::new();
+    for request_id in request_ids {
+        if crate::send::short_invoke::get(&request_id) == Some(crate::send::short_invoke::ShortOutcome::Dropped) {
+            continue;
+        }
+        let Some(buffer) = get_agent_buffer(&request_id) else { continue };
+        let payloads = buffer.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
+        if payloads.is_empty() {
+            continue;
+        }
+        info!("APM mode shutdown: Sending {} unsent payload(s) for request: {}", payloads.len(), request_id);
+        let arn = get_request_context(&request_id)
+            .and_then(|ctx| ctx.lock().ok().map(|c| c.invoked_function_arn.clone()).filter(|arn| !arn.is_empty()))
+            .unwrap_or_else(crate::get_global_fallback_arn);
+        taken.extend(payloads.into_iter().map(|bytes| ShutdownPayload {
+            request_id: request_id.clone(),
+            arn: arn.clone(),
+            bytes,
+        }));
+    }
+    taken
+}
+
+/// SHUTDOWN, only when APM is not connected: one last attempt to connect, because the sends
+/// below need a session. Nothing else can start until this is done.
+async fn shutdown_reconnect_if_needed(components: &ExtensionComponents) {
+    if components.apm_app.read().await.is_some() {
+        return;
+    }
+    if crate::apm::connection::is_handshake_fatal() {
+        // A reconnect cannot succeed after a permanent auth rejection - don't spend the budget.
+        error!("APM permanently disabled (auth rejected) — shutdown error event DROPPED");
+        return;
+    }
+    // The sandbox stays active for the whole SHUTDOWN handler, so there is no freeze risk.
+    debug!("APM not connected at shutdown — attempting final sync reconnect");
+    let lambda_function_name = components.config.aws.function_name.clone();
+    let function_name = std::env::var("NEW_RELIC_APP_NAME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| lambda_function_name.clone());
+    let shutdown_app = crate::apm::ApmApp::new(
+        components.config.new_relic.license_key.clone().unwrap_or_default(),
+        components.config.new_relic.apm_host.clone(),
+        components.config.new_relic.metric_endpoint.clone(),
+        components.apm_client.clone(),
+        function_name,
+        lambda_function_name,
+        components.config.aws.function_version.clone().unwrap_or_else(|| "$LATEST".to_string()),
+        components.config.aws.account_id.clone(),
+        components.config.aws.region.clone(),
+        // Lambda gives ~2s for SHUTDOWN; cap to avoid being killed mid-flight.
+        components.config.new_relic.apm_handshake_timeout_secs.min(2),
+        components.config.deployment,
+    )
+    .await;
+    match shutdown_app {
+        Ok(app) => {
+            info!("APM reconnect succeeded during shutdown - Entity GUID: {}", app.get_entity_guid());
+            *components.apm_app.write().await = Some(app);
+        }
+        Err(e) => {
+            // Shutdown is the last chance to flush; a failure here means the shutdown error
+            // event is permanently lost - log as error.
+            error!("APM not connected at shutdown and final reconnect failed: {} - shutdown error event DROPPED", e);
+        }
+    }
+}
+
+/// SHUTDOWN: send the error event that matches the shutdown reason, if there is a session.
+async fn shutdown_send_error_event(components: &ExtensionComponents, shutdown_reason: runtime::ShutdownReason) {
+    let Some((last_request_id, last_arn)) = LAST_REQUEST_CONTEXT.lock().ok().and_then(|guard| guard.clone()) else {
+        return;
+    };
+    // Clone out: a read lock held across the POST would block a reconnect.
+    let app = components.apm_app.read().await.clone();
+    if let Some(app) = app {
+        send_error_for_shutdown_reason(&app, shutdown_reason, &last_request_id, &last_arn, &components.config).await;
+    }
+}
+
+/// SHUTDOWN: send every buffered agent payload, all at once.
+async fn shutdown_send_payloads(components: &ExtensionComponents, payloads: &[ShutdownPayload]) {
+    // process_and_send_agent_payload always returns Ok and logs its own outcome. The drop
+    // accounting is done once, afterwards, from the real buffer contents.
+    let sends: Vec<BoxedFuture<'_, ()>> = payloads
+        .iter()
+        .map(|p| {
+            Box::pin(async move {
+                let _ = process_and_send_agent_payload(
+                    &p.bytes,
+                    &p.request_id,
+                    &p.arn,
+                    &components.global_log_processor,
+                    &components.config,
+                    &components.apm_app,
+                )
+                .await;
+            }) as BoxedFuture<'_, ()>
+        })
+        .collect();
+    join_all_concurrently(sends).await;
+}
+
+/// Every `platform.report` that is still waiting to be sent (request id, report line).
+fn shutdown_pending_reports() -> Vec<(String, String)> {
+    REQUEST_DATA
+        .iter()
+        .filter_map(|entry| entry.pending_report.as_ref().map(|report| (entry.key().clone(), report.clone())))
+        .collect()
+}
+
+/// SHUTDOWN: send every pending `platform.report` as metrics. They go out together in as few
+/// Metric API requests as the size limit allows (normally one), not one request per report.
+async fn shutdown_send_reports(components: &ExtensionComponents) {
+    let reports = shutdown_pending_reports();
+    if reports.is_empty() {
+        debug!("APM mode shutdown: No pending platform.report lines to process");
+        return;
+    }
+    debug!("APM mode shutdown: Found {} pending platform.report(s) to send as metrics", reports.len());
+    let Some(app) = components.apm_app.read().await.clone() else {
+        warn!("APM mode shutdown: APM app not initialized - cannot send platform metrics");
+        return;
+    };
+    let arn = LAST_REQUEST_CONTEXT
+        .lock()
+        .ok()
+        .and_then(|g| g.clone().map(|(_, arn)| arn))
+        .unwrap_or_default();
+    let lines: Vec<(String, String)> = reports.iter().map(|(_, line)| (line.clone(), arn.clone())).collect();
+    // Always handled: a failed send is buffered for retry inside, so each report is done with.
+    app.send_platform_reports_batched(&lines).await;
+    for (request_id, _) in &reports {
+        remove_pending_report(request_id);
+    }
+}
+
+/// SHUTDOWN, high tier only: there is no next invocation to defer to, so settle the last batch
+/// and retry the platform reports it left behind.
+async fn shutdown_drain_high_tier(components: &ExtensionComponents) {
+    if components.config.extension.send_tier != crate::send::SendTier::High {
+        return;
+    }
+    wait_for_pending_agent_batch(Duration::from_millis(components.config.extension.shutdown_batch_wait_ms)).await;
+    drain_stashed_reports_into_retry_buffer();
+    retry_failed_platform_reports(components.apm_app.clone()).await;
+}
+
+/// SHUTDOWN: flush every log. The steps share the log processor's batch, so they stay in order.
+async fn shutdown_flush_logs(components: &ExtensionComponents) {
+    if components.config.extension.send_tier == crate::send::SendTier::High {
+        resolve_pending_logs(&components.global_log_processor, "shutdown").await;
+    }
+    // Logs from INIT, if shutdown came before the first INVOKE.
+    if let Err(e) = components.global_log_processor.flush_pre_invoke_buffer_on_shutdown().await {
+        error!("APM mode shutdown: Failed to flush pre-invoke buffer: {}", e);
+    }
+    // Flush, and re-flush any entries a send failure pushed back; bounded by MAX_RETRIES.
+    if let Err(e) = components.global_log_processor.flush_on_shutdown().await {
+        error!("APM mode shutdown: Failed to flush logs: {}", e);
+    }
+}
+
+/// SHUTDOWN: wait for pipeline flushes that were started during earlier invocations.
+async fn shutdown_await_pipeline_flushes(handles: &mut Vec<tokio::task::JoinHandle<()>>, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    for handle in handles.drain(..) {
+        debug!("APM shutdown: awaiting in-flight pipeline flush");
+        if let Err(e) = handle.await {
+            error!("Pipeline flush task panicked during APM shutdown: {}", e);
+        }
+    }
 }
 
 /// Sends the appropriate APM error event for a given shutdown reason.
@@ -2437,10 +3937,14 @@ pub(crate) async fn process_pending_agent_payloads(
             // process_apm_request's agent-payload send fix.
             let app_owned = apm_app.read().await.clone();
             if let Some(app) = app_owned {
-                // send_platform_report_metrics always returns Ok (permanent-drop and
-                // buffered-for-retry are Ok too, by design) and already logs its own
-                // accurate outcome internally — don't re-log here.
-                let _ = app.send_platform_report_metrics(&report_line, &invoked_function_arn).await;
+                // Logs its own outcome; a failed send is buffered by the Metric API path, as
+                // before. While the Metric API breaker is open the metrics are buffered unsent.
+                // LMI has no breaker by design, so it sends directly, as on `main`.
+                if config.deployment.is_lmi() {
+                    let _ = app.send_platform_report_metrics(&report_line, &invoked_function_arn).await;
+                } else {
+                    let _ = crate::telemetry::listener::send_report_through_breaker(&app, &request_id, &report_line, &invoked_function_arn).await;
+                }
             }
 
             // Remove pending report after sending
@@ -2639,6 +4143,17 @@ pub(crate) fn buffer_failed_agent_payload(
     }
 }
 
+/// What happened to one buffered agent payload during a retry pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryPayloadOutcome {
+    Success,
+    Failed,
+    /// APM had no session yet: kept buffered, not a failed send.
+    NotConnected,
+    /// Dropped for being absurdly old.
+    Skipped,
+}
+
 /// Retry failed agent payloads via the APM collector (APM mode only).
 ///
 /// `FAILED_AGENT_PAYLOADS` is populated solely by the APM payload path
@@ -2648,12 +4163,51 @@ pub(crate) fn buffer_failed_agent_payload(
 /// Payloads that still can't be sent (APM not connected) stay buffered for the next
 /// invoke / shutdown. Mirrors the Err→re-buffer convention of the initial send path.
 async fn retry_failed_agent_payloads(apm_app: crate::apm::SharedApmApp) {
-    let mut retry_successful_count = 0;
-    let mut retry_failed_count = 0;
+    retry_failed_agent_payloads_limited(apm_app, None).await;
+}
 
+/// Take up to `limit` payloads from the buffer, newest first (LIFO). The buffer is
+/// appended to as payloads fail, so the newest entries are at the end.
+/// `None` takes everything (shutdown flush, default tier). The returned vector is
+/// ordered newest to oldest; whatever is not taken stays buffered.
+fn take_failed_payloads_newest_first(
+    buf: &mut Vec<FailedAgentPayload>,
+    limit: Option<usize>,
+) -> Vec<FailedAgentPayload> {
+    let keep = match limit {
+        Some(n) => buf.len().saturating_sub(n),
+        None => 0,
+    };
+    let mut taken = buf.split_off(keep);
+    taken.reverse();
+    taken
+}
+
+/// Put a payload whose retry did not succeed back in the buffer. After a limited (one per
+/// invoke) retry it goes to the OLDEST end, so a payload that keeps failing (for example one
+/// the collector rejects as too large) cannot sit at the newest slot and block every older
+/// payload: the next invoke tries the next newest instead. A full flush keeps the old order.
+fn requeue_failed_payload(buf: &mut Vec<FailedAgentPayload>, payload: FailedAgentPayload, to_oldest_end: bool) {
+    push_failed_payload_capped(buf, payload);
+    if to_oldest_end && buf.len() > 1 {
+        buf.rotate_right(1);
+    }
+}
+
+/// Invoke-time retry (both tiers): send at most ONE buffered payload per invoke,
+/// newest first, so the retry stays small alongside the invoke's own payload.
+/// Shutdown still flushes everything via `retry_failed_agent_payloads`.
+async fn retry_one_failed_agent_payload(apm_app: crate::apm::SharedApmApp) {
+    retry_failed_agent_payloads_limited(apm_app, Some(1)).await;
+}
+
+/// Retry buffered agent payloads, newest first. `limit` = `Some(n)` retries only the newest `n`
+/// (the rest stay buffered); `None` retries all. A payload that still fails is put back
+/// (see `requeue_failed_payload`).
+async fn retry_failed_agent_payloads_limited(apm_app: crate::apm::SharedApmApp, limit: Option<usize>) {
     let failed_payloads = {
         if let Ok(mut failed_payloads) = FAILED_AGENT_PAYLOADS.lock() {
-            std::mem::take(&mut *failed_payloads)
+            take_failed_payloads_newest_first(&mut failed_payloads, limit)
         } else {
             error!("Failed to lock FAILED_AGENT_PAYLOADS for retry");
             return;
@@ -2666,11 +4220,20 @@ async fn retry_failed_agent_payloads(apm_app: crate::apm::SharedApmApp) {
     }
 
     debug!(
-        "Retrying {} failed agent payloads during final flush",
-        failed_payloads.len()
+        "Retrying {} failed agent payload(s), newest first ({})",
+        failed_payloads.len(),
+        if limit.is_some() { "one per invoke" } else { "full flush" }
     );
 
-    for mut failed_payload in failed_payloads {
+    let limited = limit.is_some();
+
+    // Every payload is retried at once: a timeout on one must not make the others wait behind it.
+    let apm_app = &apm_app;
+    let outcomes = join_all_concurrently(
+        failed_payloads
+            .into_iter()
+            .map(|mut failed_payload| {
+                Box::pin(async move {
         failed_payload.retry_count += 1;
 
         // A sandbox lives at most ~30 min, so this 24h guard effectively never
@@ -2685,7 +4248,7 @@ async fn retry_failed_agent_payloads(apm_app: crate::apm::SharedApmApp) {
                 failed_payload.request_id
             );
             DROPPED_AGENT_PAYLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            continue;
+            return RetryPayloadOutcome::Skipped;
         }
 
         debug!(
@@ -2711,19 +4274,19 @@ async fn retry_failed_agent_payloads(apm_app: crate::apm::SharedApmApp) {
 
         match send_result {
             Some(Ok(())) => {
-                retry_successful_count += 1;
                 info!(
                     "Successfully retried agent payload for request {} (APM collector)",
                     failed_payload.request_id
                 );
+                RetryPayloadOutcome::Success
             }
             Some(Err(e)) => {
-                retry_failed_count += 1;
                 warn!("Failed to retry agent payload to APM collector: {}", e);
                 // Keep it buffered (capped) so it retries on the next invoke / reconnect.
                 if let Ok(mut failed_payloads) = FAILED_AGENT_PAYLOADS.lock() {
-                    push_failed_payload_capped(&mut failed_payloads, failed_payload);
+                    requeue_failed_payload(&mut failed_payloads, failed_payload, limited);
                 }
+                RetryPayloadOutcome::Failed
             }
             None => {
                 // APM not connected yet — not a failed send; keep buffered for later.
@@ -2732,11 +4295,18 @@ async fn retry_failed_agent_payloads(apm_app: crate::apm::SharedApmApp) {
                     failed_payload.request_id
                 );
                 if let Ok(mut failed_payloads) = FAILED_AGENT_PAYLOADS.lock() {
-                    push_failed_payload_capped(&mut failed_payloads, failed_payload);
+                    requeue_failed_payload(&mut failed_payloads, failed_payload, limited);
                 }
+                RetryPayloadOutcome::NotConnected
             }
         }
-    }
+                }) as BoxedFuture<'_, RetryPayloadOutcome>
+            })
+            .collect(),
+    )
+    .await;
+    let retry_successful_count = outcomes.iter().filter(|o| **o == RetryPayloadOutcome::Success).count();
+    let retry_failed_count = outcomes.iter().filter(|o| **o == RetryPayloadOutcome::Failed).count();
 
     if retry_successful_count > 0 || retry_failed_count > 0 {
         debug!(

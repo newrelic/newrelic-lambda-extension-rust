@@ -8,9 +8,11 @@
 
 pub mod app;
 pub mod collector;
+pub mod collector_url;
 pub mod connection;
 pub mod error_event;
 pub mod id_generator;
+pub mod inflight;
 pub mod metric_api_buffer;
 pub mod metric_converter;
 pub mod payload_parser;

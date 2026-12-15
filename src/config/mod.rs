@@ -27,7 +27,7 @@ const MAX_TRACE_ID_LOG_BUFFER_MAX: usize = 100_000;
 const DEFAULT_DATA_COLLECTION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Fallback used when `NEW_RELIC_HTTP_TIMEOUT` is set but not a valid duration string.
-const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_millis(2400);
+pub(crate) const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_millis(2400);
 
 /// Extension-controlled shutdown error classes, lowercased. These are the only
 /// classes `NEW_RELIC_EXTENSION_IGNORE_ERRORS`/`NEW_RELIC_EXTENSION_EXPECTED_ERRORS`
@@ -104,12 +104,13 @@ pub struct NewRelicConfig {
     /// `NEW_RELIC_APM_BLOCKING_AGENT_PAYLOAD`, which is APM-mode-only.
     pub synchronous_flush: bool,
     /// Total wall-clock budget for retrying a send, set via
-    /// `NEW_RELIC_DATA_COLLECTION_TIMEOUT`. `None` (the default, env var unset)
-    /// preserves the existing fixed-retry-count behavior unchanged. `Some(d)`
-    /// switches to retrying until `d` has elapsed instead of a fixed count.
+    /// `NEW_RELIC_DATA_COLLECTION_TIMEOUT`. Serverless-only: always `None` in APM
+    /// mode. `None` (the default, env var unset) preserves the existing
+    /// fixed-retry-count behavior unchanged. `Some(d)` switches to retrying until `d`
+    /// has elapsed instead of a fixed count.
     pub data_collection_timeout: Option<Duration>,
-    /// Per-request timeout, set via `NEW_RELIC_HTTP_TIMEOUT`. Opt-in, same as
-    /// data_collection_timeout.
+    /// Per-request timeout, set via `NEW_RELIC_HTTP_TIMEOUT`. Opt-in and
+    /// serverless-only, same as data_collection_timeout.
     pub http_timeout: Option<Duration>,
 }
 
@@ -167,6 +168,34 @@ pub struct ExtensionSettings {
     /// `error.expected: true` on the `TransactionError` event, excluding them from
     /// error rate/Apdex while keeping them visible in Errors Inbox. APM mode only.
     pub expected_errors: HashSet<String>,
+    /// `NEW_RELIC_EXTENSION_MODE` — `default` (existing `pipeline_flush`-based behavior,
+    /// completely unmodified) or `high` (the new `SendScheduler`-based path for
+    /// agent payload, logs, and platform-report metrics). Dual-path by design: `default`
+    /// routes through the exact pre-existing code, `high` through new code — not a
+    /// single pipeline configured by tier. Read once at startup.
+    pub send_tier: crate::send::SendTier,
+    /// `NEW_RELIC_EXTENSION_APM_SHORT_INVOKE_THRESHOLD_MS` — `high` tier only, opt-in. By
+    /// default (`0`) every invoke is sent. A customer who sets a duration makes any invocation
+    /// shorter than it (judged from the agent's payload or `runtimeDone`, whichever comes
+    /// first) a short invoke: nothing is sent or held for it. Unless it recorded an
+    /// error, its own telemetry is dropped; with an error its agent payload, report and
+    /// ERROR-level logs are kept for the next long invoke. Earlier invokes' data waits
+    /// untouched. Sending starts only once an invoke is known to be long. Default 0
+    /// (off), clamped to `[0, 1000]`.
+    pub short_invoke_threshold_ms: u64,
+    /// `NEW_RELIC_EXTENSION_APM_PAYLOAD_WINDOW_MS` — `high` tier only. Longest we wait
+    /// at `runtimeDone` for the request's own agent payload (only when its logs are held
+    /// for a trace id). Default 25, clamped to `[0, 250]`.
+    pub payload_window_ms: u64,
+    /// `NEW_RELIC_EXTENSION_APM_BATCH_MAX_AGE_MS` — `high` tier only. A batch still
+    /// running after this long is detached (not aborted) so it cannot block new ones.
+    /// Default 30000, clamped to `[1000, 300000]`.
+    pub batch_max_age_ms: u64,
+    /// `NEW_RELIC_EXTENSION_APM_SHUTDOWN_WAIT_MS` — `high` tier only. Longest SHUTDOWN
+    /// waits for the last batch; Lambda allows external extensions 2000 ms in total.
+    /// Default 2000 (the whole Shutdown phase), clamped to `[0, 2000]`. It is a ceiling, not a
+    /// delay: SHUTDOWN returns as soon as the batch finishes.
+    pub shutdown_batch_wait_ms: u64,
 }
 
 /// Configuration struct that matches the credentials module expectations
@@ -311,6 +340,11 @@ impl Default for ExtensionSettings {
             lmi_flush_interval_ms: 30_000,
             ignore_errors: HashSet::new(),
             expected_errors: HashSet::new(),
+            send_tier: crate::send::SendTier::Default,
+            short_invoke_threshold_ms: 0,
+            payload_window_ms: 25,
+            batch_max_age_ms: 30_000,
+            shutdown_batch_wait_ms: 2_000,
         }
     }
 }
@@ -396,6 +430,18 @@ pub(crate) fn parse_duration(raw: &str) -> Option<Duration> {
         _ => return None,
     };
     Some(Duration::from_millis(millis as u64))
+}
+
+/// Milliseconds from an env var: unset or not a number falls back to `default`,
+/// and the result is clamped to `[min, max]` so a typo can't disable a safety bound.
+fn env_ms(name: &str, default: u64, min: u64, max: u64) -> u64 {
+    parse_ms(env::var(name).ok().as_deref(), default, min, max)
+}
+
+pub(crate) fn parse_ms(raw: Option<&str>, default: u64, min: u64, max: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+        .clamp(min, max)
 }
 
 impl ExtensionConfig {
@@ -593,6 +639,15 @@ impl ExtensionConfig {
         let extension_logs_enabled_str = env::var("NEW_RELIC_EXTENSION_LOGS_ENABLED").unwrap_or_else(|_| "true".to_string());
         config.extension.extension_logs_enabled = parse_bool(&extension_logs_enabled_str);
 
+        // NEW_RELIC_EXTENSION_MODE: default|high. Unknown/missing values fall back to
+        // Default inside SendTier::from_env itself (warns, never panics).
+        config.extension.send_tier = crate::send::SendTier::from_env();
+
+        config.extension.short_invoke_threshold_ms = env_ms("NEW_RELIC_EXTENSION_APM_SHORT_INVOKE_THRESHOLD_MS", 0, 0, 1000);
+        config.extension.payload_window_ms = env_ms("NEW_RELIC_EXTENSION_APM_PAYLOAD_WINDOW_MS", 25, 0, 250);
+        config.extension.batch_max_age_ms = env_ms("NEW_RELIC_EXTENSION_APM_BATCH_MAX_AGE_MS", 30_000, 1_000, 300_000);
+        config.extension.shutdown_batch_wait_ms = env_ms("NEW_RELIC_EXTENSION_APM_SHUTDOWN_WAIT_MS", 2_000, 0, 2_000);
+
         // Parse NEW_RELIC_RUNTIME_DONE_GRACE_MS once at startup. Clamp to [0, 2000].
         // Default 25 ms — matches the Telemetry API buffer flush window.
         config.extension.runtime_done_grace_ms = env::var("NEW_RELIC_RUNTIME_DONE_GRACE_MS")
@@ -644,6 +699,31 @@ impl ExtensionConfig {
                  will not get pipeline_flush's billed-duration savings on those invocations. This is \
                  intentional: the delivery guarantee takes precedence over the throughput optimization."
             );
+        }
+
+        // The high tier is APM-only: elsewhere it is the default tier.
+        if config.extension.send_tier == crate::send::SendTier::High && !config.new_relic.apm_lambda_mode {
+            warn!("NEW_RELIC_EXTENSION_MODE=high is APM-only and is ignored outside NEW_RELIC_APM_LAMBDA_MODE");
+            config.extension.send_tier = crate::send::SendTier::Default;
+        }
+
+        // Both timeouts are serverless-only: APM mode uses the fixed send timeouts and retry counts.
+        if config.new_relic.apm_lambda_mode {
+            if config.new_relic.data_collection_timeout.take().is_some() {
+                warn!("NEW_RELIC_DATA_COLLECTION_TIMEOUT is serverless-only and is ignored in APM mode");
+            }
+            if config.new_relic.http_timeout.take().is_some() {
+                warn!("NEW_RELIC_HTTP_TIMEOUT is serverless-only and is ignored in APM mode");
+            }
+        }
+
+        // The high tier waits for its sends before /next; a pipelined flush would skip that wait.
+        if config.extension.pipeline_flush
+            && config.new_relic.apm_lambda_mode
+            && config.extension.send_tier == crate::send::SendTier::High
+        {
+            warn!("NEW_RELIC_EXTENSION_PIPELINE_FLUSH=true is ignored with NEW_RELIC_EXTENSION_MODE=high");
+            config.extension.pipeline_flush = false;
         }
 
         config

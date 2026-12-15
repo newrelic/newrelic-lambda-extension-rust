@@ -1546,6 +1546,11 @@ fn test_extension_settings_all_fields() {
         lmi_flush_interval_ms: 30_000,
         ignore_errors: std::collections::HashSet::new(),
         expected_errors: std::collections::HashSet::new(),
+        send_tier: crate::send::SendTier::Default,
+        short_invoke_threshold_ms: 10,
+        payload_window_ms: 25,
+        batch_max_age_ms: 30_000,
+        shutdown_batch_wait_ms: 2_000,
     };
     
     assert!(settings.send_function_logs);
@@ -2095,6 +2100,83 @@ fn test_synchronous_flush_and_pipeline_flush_both_enabled_is_representable() {
     });
 }
 
+#[test]
+#[serial]
+fn test_high_tier_turns_pipeline_flush_off_and_default_tier_keeps_it() {
+    // The high tier waits for its sends before /next; a pipelined flush would skip that wait.
+    with_full_clean_env(|| {
+        env::set_var("NEW_RELIC_EXTENSION_PIPELINE_FLUSH", "true");
+        env::set_var("NEW_RELIC_EXTENSION_MODE", "high");
+        assert!(ExtensionConfig::from_env().extension.pipeline_flush, "serverless mode ignores the tier and keeps it");
+        env::set_var("NEW_RELIC_APM_LAMBDA_MODE", "true");
+        assert!(!ExtensionConfig::from_env().extension.pipeline_flush, "high tier forces it off");
+        env::set_var("NEW_RELIC_EXTENSION_MODE", "default");
+        assert!(ExtensionConfig::from_env().extension.pipeline_flush, "default tier keeps it");
+        env::remove_var("NEW_RELIC_APM_LAMBDA_MODE");
+        env::remove_var("NEW_RELIC_EXTENSION_MODE");
+        env::remove_var("NEW_RELIC_EXTENSION_PIPELINE_FLUSH");
+    });
+}
+
+#[test]
+#[serial]
+fn test_high_tier_is_apm_only() {
+    with_full_clean_env(|| {
+        env::set_var("NEW_RELIC_EXTENSION_MODE", "high");
+        assert_eq!(ExtensionConfig::from_env().extension.send_tier, crate::send::SendTier::Default, "serverless ignores high");
+        env::set_var("NEW_RELIC_APM_LAMBDA_MODE", "true");
+        assert_eq!(ExtensionConfig::from_env().extension.send_tier, crate::send::SendTier::High, "APM keeps high");
+        env::remove_var("NEW_RELIC_APM_LAMBDA_MODE");
+        env::remove_var("NEW_RELIC_EXTENSION_MODE");
+    });
+}
+
+#[test]
+#[serial]
+fn test_apm_mode_ignores_http_and_data_collection_timeouts_in_both_tiers() {
+    with_full_clean_env(|| {
+        env::set_var("NEW_RELIC_DATA_COLLECTION_TIMEOUT", "3000");
+        env::set_var("NEW_RELIC_HTTP_TIMEOUT", "3000");
+        env::set_var("NEW_RELIC_APM_LAMBDA_MODE", "true");
+        for tier in ["default", "high"] {
+            env::set_var("NEW_RELIC_EXTENSION_MODE", tier);
+            let config = ExtensionConfig::from_env();
+            assert_eq!(config.new_relic.data_collection_timeout, None, "{tier}");
+            assert_eq!(config.new_relic.http_timeout, None, "{tier}");
+        }
+        env::remove_var("NEW_RELIC_EXTENSION_MODE");
+        env::remove_var("NEW_RELIC_APM_LAMBDA_MODE");
+        env::remove_var("NEW_RELIC_HTTP_TIMEOUT");
+        env::remove_var("NEW_RELIC_DATA_COLLECTION_TIMEOUT");
+    });
+}
+
+#[test]
+#[serial]
+fn test_serverless_keeps_http_and_data_collection_timeouts() {
+    with_full_clean_env(|| {
+        env::set_var("NEW_RELIC_DATA_COLLECTION_TIMEOUT", "3000");
+        env::set_var("NEW_RELIC_HTTP_TIMEOUT", "3000");
+        let config = ExtensionConfig::from_env();
+        assert!(config.new_relic.data_collection_timeout.is_some());
+        assert!(config.new_relic.http_timeout.is_some());
+        env::remove_var("NEW_RELIC_HTTP_TIMEOUT");
+        env::remove_var("NEW_RELIC_DATA_COLLECTION_TIMEOUT");
+    });
+}
+
+#[test]
+#[serial]
+fn test_apm_mode_leaves_unset_timeouts_none() {
+    with_full_clean_env(|| {
+        env::set_var("NEW_RELIC_APM_LAMBDA_MODE", "true");
+        let config = ExtensionConfig::from_env();
+        assert_eq!(config.new_relic.data_collection_timeout, None);
+        assert_eq!(config.new_relic.http_timeout, None);
+        env::remove_var("NEW_RELIC_APM_LAMBDA_MODE");
+    });
+}
+
 // ============================================================================
 // NEW_RELIC_DATA_COLLECTION_TIMEOUT / NEW_RELIC_HTTP_TIMEOUT
 // ============================================================================
@@ -2275,6 +2357,49 @@ fn test_from_env_http_timeout_invalid_value_falls_back_to_default() {
     });
 }
 
+
+#[test]
+#[serial]
+fn test_short_invoke_threshold_is_off_by_default() {
+    // 0 = every invoke is sent; a customer opts in to dropping short invokes by setting a duration.
+    assert_eq!(ExtensionSettings::default().short_invoke_threshold_ms, 0);
+    with_full_clean_env(|| {
+        assert_eq!(ExtensionConfig::from_env().extension.short_invoke_threshold_ms, 0);
+    });
+}
+
+#[test]
+#[serial]
+fn test_short_invoke_threshold_env_trims_and_bounds() {
+    with_full_clean_env(|| {
+        let var = "NEW_RELIC_EXTENSION_APM_SHORT_INVOKE_THRESHOLD_MS";
+        env::set_var(var, " 20");
+        assert_eq!(ExtensionConfig::from_env().extension.short_invoke_threshold_ms, 20);
+        env::set_var(var, "5000");
+        assert_eq!(ExtensionConfig::from_env().extension.short_invoke_threshold_ms, 1000);
+        env::set_var(var, "junk");
+        assert_eq!(ExtensionConfig::from_env().extension.short_invoke_threshold_ms, 0, "an invalid value leaves it off");
+    });
+}
+
+#[test]
+fn test_high_tier_timing_defaults() {
+    let s = ExtensionSettings::default();
+    assert_eq!(
+        (s.payload_window_ms, s.batch_max_age_ms, s.shutdown_batch_wait_ms),
+        (25, 30_000, 2_000)
+    );
+}
+
+#[test]
+fn test_parse_ms_falls_back_and_clamps() {
+    assert_eq!(crate::config::parse_ms(None, 100, 0, 1_000), 100, "unset uses the default");
+    assert_eq!(crate::config::parse_ms(Some("abc"), 100, 0, 1_000), 100, "not a number uses the default");
+    assert_eq!(crate::config::parse_ms(Some(" 250 "), 100, 0, 1_000), 250, "whitespace is tolerated");
+    assert_eq!(crate::config::parse_ms(Some("99999"), 100, 0, 1_000), 1_000, "clamped to the max");
+    assert_eq!(crate::config::parse_ms(Some("5"), 100, 1_000, 5_000), 1_000, "clamped to the min");
+    assert_eq!(crate::config::parse_ms(Some("-3"), 100, 0, 1_000), 100, "negative is not a number here");
+}
 
 #[test]
 fn log_filter_falls_back_to_info_for_an_unparseable_level_and_honours_a_valid_one() {

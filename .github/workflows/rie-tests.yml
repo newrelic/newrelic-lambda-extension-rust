@@ -1,0 +1,43 @@
+name: RIE Tests
+
+# Runs the real extension binary under the Lambda Runtime Interface Emulator against a fake
+# New Relic backend (error handling, retry buffers, circuit breaker). See rie-tests/.
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", "Cargo.toml", "Cargo.lock", "rie-tests/**", "scripts/newrelic_lambda_wrapper.py", ".github/workflows/rie-tests.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["src/**", "Cargo.toml", "Cargo.lock", "rie-tests/**", "scripts/newrelic_lambda_wrapper.py", ".github/workflows/rie-tests.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rie-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rie:
+    name: RIE (error handling + circuit breaker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python -m pip install pytest
+
+      # The tests build the Docker images themselves (the extension is compiled inside Docker).
+      - name: Run RIE tests
+        run: python -m pytest rie-tests -q
+
+      - name: Show container logs on failure
+        if: failure()
+        run: docker ps -a --format '{{.Names}}' | grep '^nr-rie-' | xargs -r -n1 docker logs --tail 200

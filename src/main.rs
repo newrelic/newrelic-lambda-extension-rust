@@ -21,6 +21,7 @@ mod runtime;
 mod request;
 mod event_loop;
 mod event_loop_lmi;
+mod send;
 mod error_synthesis;
 #[cfg(test)]
 mod log_hygiene_tests;
@@ -466,6 +467,7 @@ async fn perform_one_time_initialization(
     // Mirror the disabled-telemetry set into the apm module so code paths without
     // ExtensionConfig in scope (telemetry listener) can honor the customer's exclusions.
     apm::collector::set_disabled_telemetry(config.new_relic.apm_disabled_telemetry.clone());
+    apm::collector::set_high_tier_sends(newrelic::client::is_high_tier(&config));
 
     let (apm_app, processor_factory, temp_log_processor, telemetry_listener_address) =
         if config.new_relic.apm_lambda_mode {
@@ -573,6 +575,11 @@ async fn perform_one_time_initialization(
                 temp_log_processor.set_fallback_arn(arn);
             }
 
+            crate::event_loop::set_reports_ride_the_batch(
+                config.extension.send_tier == crate::send::SendTier::High
+                    && config.new_relic.apm_lambda_mode
+                    && !config.deployment.is_lmi(),
+            );
             let telemetry_listener_address =
                 start_listener_for_config(&config, temp_log_processor.clone(), temp_platform_processor).await;
 
@@ -599,6 +606,11 @@ async fn perform_one_time_initialization(
                 temp_log_processor.set_fallback_arn(arn);
             }
 
+            crate::event_loop::set_reports_ride_the_batch(
+                config.extension.send_tier == crate::send::SendTier::High
+                    && config.new_relic.apm_lambda_mode
+                    && !config.deployment.is_lmi(),
+            );
             let telemetry_listener_address =
                 start_listener_for_config(&config, temp_log_processor.clone(), temp_platform_processor).await;
 

@@ -655,6 +655,62 @@ mod tests {
         clear_request_state();
     }
 
+    // platform.start can create the request's slot before the INVOKE is handled (the listener
+    // does it in APM mode). Whatever reached that slot first must survive the INVOKE.
+    fn processor_factory_for_slot_tests() -> Arc<ProcessorFactory> {
+        let config = Arc::new(crate::config::ExtensionConfig::default());
+        let newrelic_client = Arc::new(crate::newrelic::client::NewRelicClient::new(&config));
+        let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+        Arc::new(ProcessorFactory::new(newrelic_client, config, apm_app))
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_runtime_done_that_arrives_before_the_invoke_is_not_lost() {
+        clear_request_state();
+        let id = "slot-runtime-done-first";
+        ensure_lmi_request_slot(id); // platform.start reached the listener first
+        record_runtime_done_with_duration(id, Some(13.2)); // then runtimeDone, before INVOKE
+
+        let _state = create_request_processing_state(id, "arn:test", &processor_factory_for_slot_tests()); // INVOKE
+
+        assert!(get_runtime_done_elapsed_ms(id).is_some(), "the arrival time survives, so short detection can use it");
+        assert_eq!(get_runtime_done_duration_ms(id), Some(13.2));
+        let notify = get_runtime_done_notify(id).expect("registered");
+        let woke = tokio::time::timeout(std::time::Duration::from_millis(100), notify.notified()).await;
+        assert!(woke.is_ok(), "the wake-up must not be lost, or the extension waits for the whole deadline");
+        clear_request_state();
+    }
+
+    #[test]
+    #[serial]
+    fn payloads_that_reached_the_slot_before_the_invoke_are_kept() {
+        clear_request_state();
+        let id = "slot-payload-first";
+        ensure_lmi_request_slot(id);
+        get_agent_buffer(id).expect("slot").lock().unwrap().push(vec![1, 2, 3]);
+
+        let state = create_request_processing_state(id, "arn:test", &processor_factory_for_slot_tests());
+
+        assert_eq!(state.agent_buffer.lock().unwrap().clone(), vec![vec![1u8, 2, 3]], "the state sees the payload");
+        assert_eq!(get_agent_buffer(id).expect("registered").lock().unwrap().len(), 1, "and so does the global entry");
+        clear_request_state();
+    }
+
+    #[test]
+    #[serial]
+    fn the_invoke_sets_the_arn_and_context_on_an_existing_slot() {
+        clear_request_state();
+        let id = "slot-arn";
+        ensure_lmi_request_slot(id);
+
+        let state = create_request_processing_state(id, "arn:from-invoke", &processor_factory_for_slot_tests());
+
+        assert_eq!(state.context.lock().unwrap().invoked_function_arn, "arn:from-invoke");
+        assert_eq!(get_request_context(id).unwrap().lock().unwrap().invoked_function_arn, "arn:from-invoke");
+        clear_request_state();
+    }
+
     // ========================================================================
     // cleanup_old_request_buffers tests
     // ========================================================================
@@ -724,6 +780,41 @@ mod tests {
         // Old request should be cleaned up
         assert!(REQUEST_DATA.get("old-req").is_none());
 
+        clear_request_state();
+    }
+
+    // A short invoke marked Dropped must stay dropped: its late payload is not moved
+    // to the failed buffer, where a later long invoke would send it.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn test_cleanup_old_request_buffers_does_not_requeue_a_dropped_short_invoke() {
+        use crate::send::short_invoke::{mark, ShortOutcome};
+        clear_request_state();
+        let id = "old-dropped-short";
+        REQUEST_DATA.insert(id.to_string(), RequestData {
+            context: Arc::new(Mutex::new(InvocationContext::default())),
+            agent_buffer: Arc::new(Mutex::new(vec![vec![1, 2, 3]])),
+            pending_report: None,
+            creation_invocation: 0,
+            runtime_done_notify: Arc::new(tokio::sync::Notify::new()),
+            runtime_done_at_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            pending_send_handles: Arc::new(Mutex::new(Vec::new())),
+            invoked_function_arn: "arn:test".to_string(),
+        });
+        for _ in 0..10 {
+            increment_invocation_counter();
+        }
+        mark(id, ShortOutcome::Dropped);
+        let mut config = crate::config::ExtensionConfig::default();
+        config.new_relic.apm_lambda_mode = true;
+        let client = Arc::new(crate::newrelic::client::NewRelicClient::new_noop());
+
+        cleanup_old_request_buffers(client, Arc::new(config)).await;
+
+        let requeued = crate::event_loop::FAILED_AGENT_PAYLOADS.lock().unwrap().iter().any(|p| p.request_id == id);
+        assert!(!requeued, "a dropped short invoke's late payload must not be buffered for resend");
+        assert!(REQUEST_DATA.get(id).is_none(), "the stale entry is still evicted");
+        crate::event_loop::FAILED_AGENT_PAYLOADS.lock().unwrap().retain(|p| p.request_id != id);
         clear_request_state();
     }
 
@@ -1687,6 +1778,24 @@ mod tests {
     // ========================================================================
     // record_prefired_runtime_done + request_data_len
     // ========================================================================
+
+    #[test]
+    #[serial]
+    fn runtime_done_duration_is_stored_readable_and_cleared_with_the_request() {
+        clear_request_state();
+
+        record_runtime_done_with_duration("req-dur-1", Some(7.5));
+        record_runtime_done_with_duration("req-dur-2", None);
+
+        assert_eq!(get_runtime_done_duration_ms("req-dur-1"), Some(7.5));
+        assert_eq!(get_runtime_done_duration_ms("req-dur-2"), None, "no duration in the event means none stored");
+
+        cleanup_request_processing_state_internal("req-dur-1", false);
+        assert_eq!(get_runtime_done_duration_ms("req-dur-1"), None, "a full cleanup drops it");
+
+        PREFIRED_RUNTIME_DONE.clear();
+        clear_request_state();
+    }
 
     #[test]
     #[serial]

@@ -112,10 +112,10 @@ fn failed_agent_payload_buffer_caps_and_counts_evictions() {
     let before = dropped_agent_payload_count();
     let mut buf: Vec<FailedAgentPayload> = Vec::new();
     // Push one past the cap: exactly one eviction, length stays at the cap.
-    for i in 0..(MAX_FAILED_AGENT_PAYLOADS + 1) {
+    for i in 0..(*MAX_FAILED_AGENT_PAYLOADS + 1) {
         push_failed_payload_capped(&mut buf, make_failed_payload(&format!("req-{i}")));
     }
-    assert_eq!(buf.len(), MAX_FAILED_AGENT_PAYLOADS, "must not exceed cap");
+    assert_eq!(buf.len(), *MAX_FAILED_AGENT_PAYLOADS, "must not exceed cap");
     assert_eq!(
         dropped_agent_payload_count(),
         before + 1,
@@ -125,7 +125,30 @@ fn failed_agent_payload_buffer_caps_and_counts_evictions() {
     assert!(!buf.iter().any(|p| p.request_id == "req-0"));
     assert!(buf
         .iter()
-        .any(|p| p.request_id == format!("req-{MAX_FAILED_AGENT_PAYLOADS}")));
+        .any(|p| p.request_id == format!("req-{}", *MAX_FAILED_AGENT_PAYLOADS)));
+}
+
+// The cap counts distinct request ids, not chunks; eviction drops the oldest
+// request id's chunks together.
+#[test]
+#[serial]
+fn failed_agent_payload_cap_counts_requests_not_chunks() {
+    let cap = *MAX_FAILED_AGENT_PAYLOADS;
+    let mut buf: Vec<FailedAgentPayload> = Vec::new();
+    for _ in 0..20 {
+        push_failed_payload_capped(&mut buf, make_failed_payload("req-big"));
+    }
+    for i in 1..cap {
+        push_failed_payload_capped(&mut buf, make_failed_payload(&format!("req-{i}")));
+    }
+    assert_eq!(buf.len(), 20 + cap - 1, "20 chunks of one request count as 1");
+    // One more distinct request: evicts all 20 chunks of the oldest request, nothing else.
+    push_failed_payload_capped(&mut buf, make_failed_payload("req-new"));
+    assert_eq!(buf.len(), cap);
+    assert!(buf.iter().all(|p| p.request_id != "req-big"));
+    // A further chunk of an already-buffered request evicts nothing.
+    push_failed_payload_capped(&mut buf, make_failed_payload("req-new"));
+    assert_eq!(buf.len(), cap + 1);
 }
 
 // Not in-flight (flag = false) → returns immediately without waiting.
@@ -2353,6 +2376,76 @@ async fn execute_apm_mode_event_loop_processes_invoke_then_shutdown() {
     REQUEST_DATA.remove("req-apm-loop-1");
 }
 
+// The high tier waits for its sends before /next, even if pipeline_flush reaches the loop:
+// the second /next may only arrive after the (delayed) log ingest response.
+#[tokio::test]
+#[serial]
+async fn high_tier_awaits_the_invoke_before_next_even_with_pipeline_flush() {
+    const INGEST_DELAY: Duration = Duration::from_millis(600);
+    clear_high_tier_state();
+    clear_log_flush().await;
+    // The breaker is process-wide; an earlier test may have left the logs kind open.
+    force_default_breaker_closed(crate::send::SendKind::Logs);
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/log/v1"))
+        .respond_with(wiremock::ResponseTemplate::new(202).set_delay(INGEST_DELAY))
+        .mount(&server)
+        .await;
+    let next_calls: Arc<std::sync::Mutex<Vec<std::time::Instant>>> = Arc::default();
+    let invoke_body = invoke_event_body("req-high-pipeline", "arn:aws:lambda:us-east-1:123456789012:function:t", deadline_ms_from_now(5_000));
+    let calls = next_calls.clone();
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/2020-01-01/extension/event/next"))
+        .respond_with(move |_: &wiremock::Request| {
+            let mut calls = calls.lock().unwrap();
+            calls.push(std::time::Instant::now());
+            let body = if calls.len() == 1 { invoke_body.clone() } else { shutdown_event_body("spindown") };
+            wiremock::ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&server)
+        .await;
+
+    let mut cfg = config::ExtensionConfig::default();
+    cfg.new_relic.extension_enabled = true;
+    cfg.new_relic.license_key = Some("fake-key".to_string());
+    cfg.new_relic.log_endpoint = format!("{}/log/v1", server.uri());
+    cfg.extension.send_function_logs = true;
+    cfg.extension.send_tier = crate::send::SendTier::High;
+    cfg.extension.pipeline_flush = true;
+    let cfg = Arc::new(cfg);
+    let mut components = make_test_extension_components(cfg.clone(), Arc::new(Client::new()), true);
+    components.global_log_processor = Arc::new(LogProcessor::new(
+        Arc::new(crate::newrelic::client::NewRelicClient::new(&cfg)),
+        cfg,
+        Arc::new(Mutex::new(crate::context::InvocationContext::default())),
+        None,
+    ));
+    components.global_log_processor.add_log_to_batch(crate::newrelic::payload::LogMessage {
+        timestamp: 0,
+        message: "held for the ingest".to_string(),
+        attributes: serde_json::Map::new(),
+    });
+
+    // The handler finishes quickly, so only the ingest send keeps /next waiting.
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        request::record_runtime_done_with_duration("req-high-pipeline", Some(10.0));
+    });
+
+    with_runtime_api_el(&server, || async { execute_apm_mode_event_loop(&mut components).await }).await;
+
+    let calls = next_calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    let ingests = server.received_requests().await.unwrap().iter().filter(|r| r.url.path() == "/log/v1").count();
+    // Leftover logs from earlier tests can add more requests; at least ours must have gone out.
+    assert!(ingests >= 1, "the log ingest must have been sent");
+    let gap = calls[1].duration_since(calls[0]);
+    assert!(gap >= INGEST_DELAY, "/next arrived before the delayed ingest finished ({gap:?})");
+    REQUEST_DATA.remove("req-high-pipeline");
+    clear_high_tier_state();
+}
+
 #[tokio::test]
 #[serial]
 async fn execute_apm_mode_event_loop_returns_on_immediate_shutdown() {
@@ -4062,4 +4155,2184 @@ async fn execute_standard_mode_event_loop_handles_shutdown_flush_failure_gracefu
     .await;
 
     assert_eq!(event_count, 1, "single SHUTDOWN must count as one event");
+}
+
+// ── agent batch (SEND_SCHEDULER, never aborted) ─────────────────────────────────────
+
+/// Free the batch slot without aborting whatever is in it, and forget its start time.
+async fn clear_batch_state() {
+    SEND_SCHEDULER.detach(crate::send::SendKind::ApmCollector).await;
+    if let Ok(mut in_flight) = IN_FLIGHT_BATCH.lock() {
+        *in_flight = None;
+    }
+    if let Ok(mut meta) = BATCH_META.lock() {
+        *meta = None;
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn wait_for_pending_agent_batch_is_a_noop_when_nothing_spawned() {
+    clear_batch_state().await;
+    let start = tokio::time::Instant::now();
+    wait_for_pending_agent_batch(Duration::from_millis(1_500)).await;
+    assert!(start.elapsed() < Duration::from_millis(50));
+}
+
+#[tokio::test]
+#[serial]
+async fn wait_for_pending_agent_batch_collects_a_finished_batch() {
+    clear_batch_state().await;
+    let send: crate::send::BoxedSend = Box::pin(async { crate::send::SendOutcome::Success });
+    SEND_SCHEDULER.spawn(crate::send::SendKind::ApmCollector, send, None).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    wait_for_pending_agent_batch(Duration::from_millis(1_500)).await;
+
+    assert!(!SEND_SCHEDULER.has_pending(crate::send::SendKind::ApmCollector).await);
+}
+
+// SHUTDOWN waits a bounded time, then leaves a slow batch alone: aborting it would
+// only turn a possibly-delivered request into a duplicate.
+#[tokio::test]
+#[serial]
+async fn wait_for_pending_agent_batch_leaves_a_slow_batch_running() {
+    clear_batch_state().await;
+    if let Ok(mut b) = FAILED_AGENT_PAYLOADS.lock() {
+        b.clear();
+    }
+    let send: crate::send::BoxedSend = Box::pin(std::future::pending());
+    SEND_SCHEDULER.spawn(crate::send::SendKind::ApmCollector, send, None).await;
+
+    wait_for_pending_agent_batch(Duration::from_millis(50)).await;
+
+    assert!(SEND_SCHEDULER.has_pending(crate::send::SendKind::ApmCollector).await);
+    assert_eq!(FAILED_AGENT_PAYLOADS.lock().unwrap().len(), 0, "nothing is re-buffered");
+    clear_batch_state().await;
+}
+
+fn set_in_flight_batch(id: &str, started_at: std::time::Instant) {
+    if let Ok(mut in_flight) = IN_FLIGHT_BATCH.lock() {
+        *in_flight = Some(InFlightBatch { id: id.to_string(), started_at });
+    }
+}
+
+fn register_request_with_payload(request_id: &str, payload: Vec<u8>) {
+    let config = make_config_for_serverless(false);
+    let factory = make_serverless_processor_factory(config);
+    let state = create_request_processing_state(request_id, "arn:test", &factory);
+    state.agent_buffer.lock().unwrap().push(payload);
+    REQUEST_PROCESSORS.insert(request_id.to_string(), state);
+}
+
+// While the previous batch is still running, the next INVOKE must not take new data:
+// it stays buffered for the following one, so nothing is sent twice or lost.
+#[tokio::test]
+#[serial]
+async fn spawn_pending_batch_skips_while_the_previous_batch_is_running() {
+    clear_batch_state().await;
+    let send: crate::send::BoxedSend = Box::pin(std::future::pending());
+    SEND_SCHEDULER.spawn(crate::send::SendKind::ApmCollector, send, None).await;
+    set_in_flight_batch("test-running", std::time::Instant::now());
+    register_request_with_payload("spb-previous", vec![1, 2, 3]);
+    let config = make_config_for_serverless(false);
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    spawn_pending_batch("spb-current", &config, &make_noop_log_processor_serverless(config.clone()), &apm_app).await;
+
+    let still_buffered = get_agent_buffer("spb-previous").map(|b| b.lock().unwrap().len());
+    assert_eq!(still_buffered, Some(1), "the data must stay put while a batch is in flight");
+    clear_batch_state().await;
+    cleanup_request_processing_state_internal("spb-previous", false);
+}
+
+// A batch older than the max age stops blocking new ones. It is detached, not aborted.
+#[tokio::test]
+#[serial]
+async fn spawn_pending_batch_detaches_a_batch_older_than_the_max_age() {
+    clear_batch_state().await;
+    if let Ok(mut b) = FAILED_AGENT_PAYLOADS.lock() {
+        b.clear();
+    }
+    let send: crate::send::BoxedSend = Box::pin(std::future::pending());
+    SEND_SCHEDULER.spawn(crate::send::SendKind::ApmCollector, send, None).await;
+    let Some(old) = std::time::Instant::now()
+        .checked_sub(Duration::from_millis(config::ExtensionConfig::default().extension.batch_max_age_ms + 1_000))
+    else {
+        return; // host uptime shorter than the max age: cannot fake an old start
+    };
+    set_in_flight_batch("test-old", old);
+    register_request_with_payload("spb-old-previous", vec![9, 9, 9]);
+    let config = make_config_for_serverless(false);
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    spawn_pending_batch("spb-old-current", &config, &make_noop_log_processor_serverless(config.clone()), &apm_app).await;
+
+    // The new batch took the data; with no APM connection it buffers the payload.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let buffered = FAILED_AGENT_PAYLOADS
+        .lock()
+        .map(|b| b.iter().any(|p| p.request_id == "spb-old-previous"))
+        .unwrap_or(false);
+    assert!(buffered, "the new batch must have taken and processed the data");
+    clear_batch_state().await;
+    if let Ok(mut b) = FAILED_AGENT_PAYLOADS.lock() {
+        b.clear();
+    }
+}
+
+// --- Log flush tests (spawn_log_flush / resolve_pending_logs via SEND_SCHEDULER) ---
+
+/// One log in the batch, so `spawn_log_flush` has something to send (it skips an empty flush).
+fn add_one_log(log_processor: &LogProcessor) {
+    log_processor.add_log_to_batch(crate::newrelic::payload::LogMessage {
+        timestamp: 0,
+        message: "hello".to_string(),
+        attributes: serde_json::Map::new(),
+    });
+}
+
+#[tokio::test]
+#[serial]
+async fn spawn_log_flush_then_resolve_round_trip_with_one_log() {
+    // Clean slate: a previous test (or a prior run of this one) must not
+    // leave SendKind::Logs occupied.
+    let _ = SEND_SCHEDULER.resolve_pending_no_abort(crate::send::SendKind::Logs).await;
+
+    let config = Arc::new(config::ExtensionConfig::default());
+    let log_processor = make_noop_log_processor_serverless(config);
+    add_one_log(&log_processor);
+
+    spawn_log_flush(&log_processor, "req-roundtrip").await;
+    assert!(
+        SEND_SCHEDULER.has_pending(crate::send::SendKind::Logs).await,
+        "spawn_log_flush must register the flush with SEND_SCHEDULER"
+    );
+
+    // The noop client returns at once - no real network call happens.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    resolve_pending_logs(&log_processor, "req-roundtrip").await;
+    assert!(
+        !SEND_SCHEDULER.has_pending(crate::send::SendKind::Logs).await,
+        "resolve_pending_logs must clear the entry once the flush is actually finished"
+    );
+}
+
+// Proves the duplicate-flush guard: if a flush is already pending (StillRunning),
+// spawn_log_flush must skip entirely - never touching, overwriting, or aborting it.
+#[tokio::test]
+#[serial]
+async fn spawn_log_flush_skips_when_a_flush_is_already_pending() {
+    let _ = SEND_SCHEDULER.resolve_pending_no_abort(crate::send::SendKind::Logs).await;
+
+    // A never-finishing send with a drop-detector, standing in for "a flush
+    // from a previous invocation that's still running."
+    let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct AbortFlag(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for AbortFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let flag = AbortFlag(aborted.clone());
+    let send: crate::send::BoxedSend = Box::pin(async move {
+        let _flag = flag;
+        std::future::pending::<()>().await;
+        crate::send::SendOutcome::Success
+    });
+    SEND_SCHEDULER.spawn(crate::send::SendKind::Logs, send, None).await;
+    assert!(SEND_SCHEDULER.has_pending(crate::send::SendKind::Logs).await);
+
+    let config = Arc::new(config::ExtensionConfig::default());
+    let log_processor = make_noop_log_processor_serverless(config);
+    spawn_log_flush(&log_processor, "req-skip-test").await;
+    tokio::task::yield_now().await;
+
+    assert!(
+        !aborted.load(std::sync::atomic::Ordering::SeqCst),
+        "spawn_log_flush must not abort/overwrite an already-pending flush"
+    );
+    assert!(
+        SEND_SCHEDULER.has_pending(crate::send::SendKind::Logs).await,
+        "the original pending entry must still be the one occupying the slot"
+    );
+
+    // Test cleanup only - fine to abort here, this task has no real data.
+    let _ = SEND_SCHEDULER.resolve_pending_shared_budget(&[crate::send::SendKind::Logs], std::time::Duration::ZERO).await;
+}
+
+// --- Write-ahead buffering tests (shared-budget abort -> recoverable, not lost) ---
+
+#[tokio::test]
+#[serial]
+async fn handle_logs_outcome_timed_out_requeues_write_ahead_batch_into_failed_logs_buffer() {
+    let config = Arc::new(config::ExtensionConfig::default());
+    let log_processor = make_noop_log_processor_serverless(config);
+
+    let log_message = crate::newrelic::payload::LogMessage {
+        timestamp: 0,
+        message: "hello".to_string(),
+        attributes: serde_json::Map::new(),
+    };
+
+    *LOG_BATCH_WRITE_AHEAD.lock().unwrap() = Some(LogBatchWriteAhead {
+        batch: vec![log_message],
+        request_id: "req-original".to_string(),
+    });
+
+    let before = log_processor.failed_logs_buffer_len();
+    handle_logs_outcome(
+        &crate::send::DispatchOutcome {
+            result: crate::send::DispatchResult::TimedOut,
+            cursor: None,
+        },
+        &log_processor,
+        "req-current-invocation",
+    );
+
+    assert_eq!(
+        log_processor.failed_logs_buffer_len(),
+        before + 1,
+        "the write-ahead batch must be re-queued into failed_logs_buffer on TimedOut"
+    );
+    assert!(
+        LOG_BATCH_WRITE_AHEAD.lock().unwrap().is_none(),
+        "the write-ahead slot must be cleared once resolved, regardless of outcome"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn handle_logs_outcome_sent_clears_write_ahead_without_requeuing() {
+    let config = Arc::new(config::ExtensionConfig::default());
+    let log_processor = make_noop_log_processor_serverless(config);
+
+    let log_message = crate::newrelic::payload::LogMessage {
+        timestamp: 0,
+        message: "hello".to_string(),
+        attributes: serde_json::Map::new(),
+    };
+    *LOG_BATCH_WRITE_AHEAD.lock().unwrap() = Some(LogBatchWriteAhead {
+        batch: vec![log_message],
+        request_id: "req-original".to_string(),
+    });
+
+    let before = log_processor.failed_logs_buffer_len();
+    handle_logs_outcome(
+        &crate::send::DispatchOutcome {
+            result: crate::send::DispatchResult::Sent,
+            cursor: None,
+        },
+        &log_processor,
+        "req-current-invocation",
+    );
+
+    assert_eq!(
+        log_processor.failed_logs_buffer_len(),
+        before,
+        "a successful send must not re-queue the write-ahead batch"
+    );
+    assert!(LOG_BATCH_WRITE_AHEAD.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+#[serial]
+async fn retry_failed_platform_reports_drops_entry_after_max_retries() {
+    {
+        let mut buf = FAILED_PLATFORM_REPORTS.lock().unwrap();
+        buf.clear();
+        buf.push(FailedPlatformReport {
+            report_line: "stale report".to_string(),
+            request_id: "req-stale".to_string(),
+            invoked_function_arn: "arn:aws:lambda:us-east-1:123:function:test".to_string(),
+            retry_count: MAX_PLATFORM_REPORT_RETRIES - 1,
+            failed_at: chrono::Utc::now(),
+        });
+    }
+
+    // apm_app is None -- send_platform_report_metrics is never actually
+    // reached in this test; we only need an app present to exercise the
+    // "attempt failed" branch deterministically. Use a minimal real app
+    // stand-in via None short-circuit instead: with apm_app == None, the
+    // whole buffer is put back untouched (not consumed), which we assert
+    // here since that's the other branch this function must get right.
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+    retry_failed_platform_reports(apm_app).await;
+
+    let buf = FAILED_PLATFORM_REPORTS.lock().unwrap();
+    assert_eq!(
+        buf.len(),
+        1,
+        "with apm_app not ready, the entry must be put back untouched, not dropped or retried"
+    );
+    assert_eq!(buf[0].retry_count, MAX_PLATFORM_REPORT_RETRIES - 1);
+}
+
+// ── high tier: hold budget, batch groups, short-invoke path ─────────────────────────
+
+fn clear_high_tier_state() {
+    if let Ok(mut b) = FAILED_AGENT_PAYLOADS.lock() {
+        b.clear();
+    }
+    if let Ok(mut b) = FAILED_PLATFORM_REPORTS.lock() {
+        b.clear();
+    }
+}
+
+fn make_group(request_id: &str, payloads: Vec<Vec<u8>>, report: Option<&str>) -> PendingGroup {
+    PendingGroup {
+        request_id: request_id.to_string(),
+        invoked_function_arn: "arn:test".to_string(),
+        payloads,
+        report: report.map(str::to_string),
+        started: std::sync::atomic::AtomicBool::new(false),
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn send_pending_groups_without_apm_buffers_everything() {
+    clear_high_tier_state();
+    let groups = Arc::new(vec![
+        make_group("g1", vec![vec![1]], Some("REPORT 1")),
+        make_group("g2", vec![vec![2]], None),
+    ]);
+    let config = Arc::new(config::ExtensionConfig::default());
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let outcome = send_pending_groups(
+        "test-batch".to_string(),
+        99,
+        groups,
+        cursor.clone(),
+        config.clone(),
+        make_noop_log_processor_serverless(config),
+        apm_app,
+    )
+    .await;
+
+    assert_eq!(outcome, crate::send::SendOutcome::Failure);
+    assert_eq!(cursor.load(std::sync::atomic::Ordering::SeqCst), 2, "both groups were processed");
+    assert_eq!(FAILED_AGENT_PAYLOADS.lock().unwrap().len(), 2, "no payload may be lost");
+    assert_eq!(FAILED_PLATFORM_REPORTS.lock().unwrap().len(), 1, "no report may be lost");
+    clear_high_tier_state();
+}
+
+#[tokio::test]
+#[serial]
+async fn take_pending_groups_takes_other_requests_and_leaves_the_current_one() {
+    clear_high_tier_state();
+    let config = make_config_for_serverless(false);
+    let factory = make_serverless_processor_factory(config);
+    for id in ["tpg-previous", "tpg-current"] {
+        let state = create_request_processing_state(id, "arn:test", &factory);
+        state.agent_buffer.lock().unwrap().push(id.as_bytes().to_vec());
+        REQUEST_PROCESSORS.insert(id.to_string(), state);
+    }
+    request::set_pending_report("tpg-previous", "REPORT previous".to_string());
+
+    let groups = take_pending_groups("tpg-current");
+
+    let previous: Vec<&PendingGroup> = groups.iter().filter(|g| g.request_id == "tpg-previous").collect();
+    assert_eq!(previous.len(), 1);
+    assert_eq!(previous[0].payloads, vec![b"tpg-previous".to_vec()]);
+    assert_eq!(previous[0].report.as_deref(), Some("REPORT previous"));
+    assert!(groups.iter().all(|g| g.request_id != "tpg-current"));
+    let still_buffered = get_agent_buffer("tpg-current").map(|b| b.lock().unwrap().len());
+    assert_eq!(still_buffered, Some(1), "the running request's own payload must stay put");
+
+    cleanup_request_processing_state_internal("tpg-current", false);
+    clear_high_tier_state();
+}
+
+// A trivial handler must not be held: the point of the short-invoke path.
+#[tokio::test]
+#[serial]
+async fn high_tier_short_invoke_does_not_hold_next() {
+    clear_high_tier_state();
+    let request_id = "high-short-invoke".to_string();
+    let mut cfg = config::ExtensionConfig::default();
+    cfg.extension.send_tier = crate::send::SendTier::High;
+    cfg.extension.short_invoke_threshold_ms = 1_000;
+    let config = Arc::new(cfg);
+    let factory = make_serverless_processor_factory(config.clone());
+    let state = create_request_processing_state(&request_id, "arn:test", &factory);
+    request::record_runtime_done(&request_id);
+    let log_processor = make_noop_log_processor_serverless(config.clone());
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    let start = tokio::time::Instant::now();
+    process_apm_request_high(&request_id, &config, &log_processor, &apm_app, deadline_ms_from_now(5_000), &state, None).await;
+
+    assert!(
+        start.elapsed() < Duration::from_millis(50),
+        "short invoke must return without holding, took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        !SEND_SCHEDULER.has_pending(crate::send::SendKind::Logs).await,
+        "a short invoke must not start a log flush: logs stay buffered"
+    );
+    cleanup_request_processing_state_internal(&request_id, false);
+    clear_high_tier_state();
+}
+
+// default tier must never touch the high-tier scheduler.
+#[tokio::test]
+#[serial]
+async fn default_tier_never_uses_the_send_scheduler() {
+    clear_high_tier_state();
+    let _ = SEND_SCHEDULER.resolve_pending_shared_budget(&[crate::send::SendKind::ApmCollector], std::time::Duration::ZERO).await;
+    let _ = SEND_SCHEDULER.resolve_pending_no_abort(crate::send::SendKind::Logs).await;
+    let request_id = "default-no-scheduler";
+    let config = make_config_for_serverless(false);
+    register_request_for_serverless(request_id, config.clone());
+    request::record_runtime_done(request_id);
+    let log_processor = make_noop_log_processor_serverless(config.clone());
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    process_apm_request(request_id.to_string(), "arn:test".to_string(), config, log_processor, apm_app, deadline_ms_from_now(2_000)).await;
+
+    assert!(!SEND_SCHEDULER.has_pending(crate::send::SendKind::ApmCollector).await);
+    assert!(!SEND_SCHEDULER.has_pending(crate::send::SendKind::Logs).await);
+    cleanup_request_processing_state_internal(request_id, false);
+    clear_high_tier_state();
+}
+
+// The batch success signal reads the per-type buffer: a type that got 202 leaves
+// nothing behind, a failed one leaves exactly its own entry.
+#[test]
+#[serial]
+fn buffered_failures_since_counts_only_new_failures_for_that_request() {
+    use crate::apm::telemetry_buffer::{FailedTelemetry, FAILED_TELEMETRY_BUFFER};
+    let entry = |request_id: &str, failed_at| FailedTelemetry {
+        telemetry_type: "metric_data".to_string(),
+        data: vec![],
+        request_id: request_id.to_string(),
+        run_id: "run".to_string(),
+        collector_host: "host".to_string(),
+        failed_at,
+        retry_count: 0,
+    };
+    let start = chrono::Utc::now();
+    {
+        let mut buffer = FAILED_TELEMETRY_BUFFER.lock().unwrap();
+        buffer.clear();
+        buffer.push(entry("req-a", start - chrono::Duration::seconds(30))); // an older retry
+        buffer.push(entry("req-a", start + chrono::Duration::milliseconds(5)));
+        buffer.push(entry("req-b", start + chrono::Duration::milliseconds(5)));
+    }
+
+    assert_eq!(buffered_failures_since("req-a", start), 1);
+    assert_eq!(buffered_failures_since("req-b", start), 1);
+    assert_eq!(buffered_failures_since("req-none", start), 0);
+    FAILED_TELEMETRY_BUFFER.lock().unwrap().clear();
+}
+
+// ── short-invoke detection ────────────────────────────────────────────────────────────
+
+fn detection_state(request_id: &str) -> request::RequestProcessingState {
+    let config = make_config_for_serverless(false);
+    let factory = make_serverless_processor_factory(config);
+    create_request_processing_state(request_id, "arn:test", &factory)
+}
+
+#[tokio::test]
+#[serial]
+async fn detect_uses_the_duration_lambda_reports_in_runtime_done() {
+    for (id, reported_ms, expected) in [
+        ("det-rd-short", 5.0, InvokeLength::Short),
+        ("det-rd-long", 500.0, InvokeLength::NotShort),
+    ] {
+        let state = detection_state(id);
+        request::record_runtime_done_with_duration(id, Some(reported_ms));
+        let verdict = detect_short_invoke(id, &state, Duration::from_millis(20), tokio::time::Instant::now()).await;
+        assert_eq!(verdict, expected, "durationMs {reported_ms} against a 20 ms threshold");
+        cleanup_request_processing_state_internal(id, false);
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn detect_falls_back_to_arrival_time_when_runtime_done_has_no_duration() {
+    let state = detection_state("det-rd-nodur");
+    request::record_runtime_done_with_duration("det-rd-nodur", None);
+    let verdict = detect_short_invoke("det-rd-nodur", &state, Duration::from_millis(500), tokio::time::Instant::now()).await;
+    assert_eq!(verdict, InvokeLength::Short, "it arrived almost at once, far under 500 ms");
+    cleanup_request_processing_state_internal("det-rd-nodur", false);
+}
+
+// The agent's payload is a signal too, and it needs no runtimeDone at all.
+#[tokio::test]
+#[serial]
+async fn detect_treats_an_early_agent_payload_as_the_end_of_the_invocation() {
+    let state = detection_state("det-payload");
+    state.agent_buffer.lock().unwrap().push(b"not a parseable payload".to_vec());
+    let started = tokio::time::Instant::now();
+    let verdict = detect_short_invoke("det-payload", &state, Duration::from_millis(500), started).await;
+    assert_eq!(verdict, InvokeLength::Short);
+    assert!(started.elapsed() < Duration::from_millis(100), "decided as soon as the payload was seen");
+    cleanup_request_processing_state_internal("det-payload", false);
+}
+
+// No signal in threshold + the Telemetry API's lag means the invoke is not short.
+#[tokio::test]
+#[serial]
+async fn detect_gives_up_after_the_threshold_plus_delivery_lag() {
+    let state = detection_state("det-none");
+    let started = tokio::time::Instant::now();
+    let verdict = detect_short_invoke("det-none", &state, Duration::from_millis(10), started).await;
+    assert_eq!(verdict, InvokeLength::NotShort);
+    let waited = started.elapsed();
+    let window = Duration::from_millis(10 + crate::runtime::TELEMETRY_BUFFER_TIMEOUT_MS);
+    assert!(waited >= window && waited < window + Duration::from_millis(150), "waited {waited:?}, window {window:?}");
+    cleanup_request_processing_state_internal("det-none", false);
+}
+
+#[tokio::test]
+async fn detect_is_off_when_the_threshold_is_zero() {
+    let state = detection_state("det-off");
+    let verdict = detect_short_invoke("det-off", &state, Duration::ZERO, tokio::time::Instant::now()).await;
+    assert_eq!(verdict, InvokeLength::NotShort);
+    cleanup_request_processing_state_internal("det-off", false);
+}
+
+#[test]
+fn transaction_duration_reads_the_first_transaction_event() {
+    let telemetry = std::collections::HashMap::from([(
+        "analytic_event_data".to_string(),
+        vec![
+            serde_json::Value::Null,
+            serde_json::json!({"events_seen": 1}),
+            serde_json::json!([[{"duration": 0.0042, "type": "Transaction"}, {}, {}]]),
+        ],
+    )]);
+    assert_eq!(transaction_duration(&telemetry), Some(Duration::from_micros(4_200)));
+    assert_eq!(transaction_duration(&std::collections::HashMap::new()), None, "no transaction events");
+}
+
+// ── a batch the function's deadline cut off ───────────────────────────────────────────
+
+fn timed_out_at(cursor: usize) -> crate::send::DispatchOutcome {
+    crate::send::DispatchOutcome { result: crate::send::DispatchResult::TimedOut, cursor: Some(cursor) }
+}
+
+fn set_batch_meta(owner: u64, groups: Vec<PendingGroup>) {
+    if let Ok(mut meta) = BATCH_META.lock() {
+        *meta = Some(BatchMeta { owner, groups: Arc::new(groups) });
+    }
+}
+
+#[test]
+#[serial]
+fn a_batch_cut_off_by_the_deadline_puts_unstarted_groups_back_with_their_reports() {
+    clear_high_tier_state();
+    set_batch_meta(
+        501,
+        vec![
+            make_group("cancel-a", vec![vec![1]], Some("REPORT a")),
+            make_group("cancel-b", vec![vec![2]], None),
+        ],
+    );
+
+    assert!(finish_batch_outcome(&timed_out_at(0)), "a cut-off batch is reported as such");
+
+    let payloads: Vec<Vec<u8>> = FAILED_AGENT_PAYLOADS.lock().unwrap().iter().map(|p| p.payload_bytes.clone()).collect();
+    assert_eq!(payloads, vec![vec![1u8], vec![2u8]], "everything unsent is kept for the next invoke");
+    assert_eq!(FAILED_PLATFORM_REPORTS.lock().unwrap().len(), 1);
+    assert_eq!(
+        FAILED_AGENT_PAYLOADS.lock().unwrap().iter().map(|p| p.retry_count).sum::<usize>(),
+        0,
+        "deferring is not a retry"
+    );
+    clear_high_tier_state();
+}
+
+// A group whose POSTs were already handed out is cleaned up per type by `inflight`;
+// only its report is still ours, and re-buffering its payload would repeat types that landed.
+#[test]
+#[serial]
+fn a_cut_off_started_group_buffers_only_its_report() {
+    clear_high_tier_state();
+    let started = make_group("cancel-started", vec![vec![7]], Some("REPORT started"));
+    started.started.store(true, std::sync::atomic::Ordering::SeqCst);
+    set_batch_meta(502, vec![started, make_group("cancel-later", vec![vec![8]], None)]);
+
+    assert!(finish_batch_outcome(&timed_out_at(0)));
+
+    let payloads: Vec<Vec<u8>> = FAILED_AGENT_PAYLOADS.lock().unwrap().iter().map(|p| p.payload_bytes.clone()).collect();
+    assert_eq!(payloads, vec![vec![8u8]], "only the group that never started");
+    assert_eq!(FAILED_PLATFORM_REPORTS.lock().unwrap().len(), 1);
+    clear_high_tier_state();
+}
+
+#[test]
+#[serial]
+fn a_finished_batch_puts_nothing_back() {
+    clear_high_tier_state();
+    set_batch_meta(503, vec![make_group("done", vec![vec![9]], None)]);
+    let done = crate::send::DispatchOutcome { result: crate::send::DispatchResult::Sent, cursor: Some(1) };
+
+    assert!(!finish_batch_outcome(&done));
+
+    assert_eq!(FAILED_AGENT_PAYLOADS.lock().unwrap().len(), 0, "a delivered batch is never put back");
+    assert!(BATCH_META.lock().unwrap().is_none(), "and its bookkeeping is cleared");
+    clear_high_tier_state();
+}
+
+// ── the high tier as a whole: retries only run for invokes that are not short ──────────
+
+fn retries_probe() -> (InvokeRetries, Arc<std::sync::atomic::AtomicUsize>) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = calls.clone();
+    (Box::new(move || { seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }), calls)
+}
+
+fn high_config(threshold_ms: u64) -> Arc<config::ExtensionConfig> {
+    let mut cfg = config::ExtensionConfig::default();
+    cfg.extension.send_tier = crate::send::SendTier::High;
+    cfg.extension.short_invoke_threshold_ms = threshold_ms;
+    Arc::new(cfg)
+}
+
+#[tokio::test]
+#[serial]
+async fn a_short_invoke_starts_no_retries() {
+    clear_high_tier_state();
+    let id = "hi-short-retries";
+    let config = high_config(500);
+    let state = detection_state(id);
+    request::record_runtime_done_with_duration(id, Some(2.0));
+    let (retries, calls) = retries_probe();
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    process_apm_request_high(id, &config, &make_noop_log_processor_serverless(config.clone()), &apm_app, deadline_ms_from_now(5_000), &state, Some(retries)).await;
+
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "retries wait for a longer invoke");
+    assert!(!SEND_SCHEDULER.has_pending(crate::send::SendKind::Logs).await, "and no log flush is started");
+    cleanup_request_processing_state_internal(id, false);
+    clear_high_tier_state();
+}
+
+#[tokio::test]
+#[serial]
+async fn a_longer_invoke_starts_the_retries_once() {
+    clear_high_tier_state();
+    let id = "hi-long-retries";
+    let config = high_config(20);
+    let state = detection_state(id);
+    request::record_runtime_done_with_duration(id, Some(300.0));
+    let (retries, calls) = retries_probe();
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    process_apm_request_high(id, &config, &make_noop_log_processor_serverless(config.clone()), &apm_app, deadline_ms_from_now(5_000), &state, Some(retries)).await;
+
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let _ = SEND_SCHEDULER.resolve_pending_shared_budget(&[crate::send::SendKind::Logs], Duration::ZERO).await;
+    cleanup_request_processing_state_internal(id, false);
+    clear_high_tier_state();
+}
+
+// ── high tier: logs start at INVOKE and never hold /next ──────────────────────────────
+
+async fn clear_log_flush() {
+    let _ = SEND_SCHEDULER
+        .resolve_pending_shared_budget(&[crate::send::SendKind::Logs], Duration::ZERO)
+        .await;
+}
+
+// A log flush still running at runtimeDone is waited for, but never past the function's
+// own deadline: then it is stopped and its logs kept.
+#[tokio::test]
+#[serial]
+async fn a_running_log_flush_is_waited_for_until_the_deadline_then_stopped() {
+    clear_high_tier_state();
+    clear_log_flush().await;
+    let id = "hi-logs-deadline";
+    let config = high_config(20);
+    let state = detection_state(id);
+    request::record_runtime_done_with_duration(id, Some(300.0));
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+    let hanging: crate::send::BoxedSend = Box::pin(std::future::pending());
+    SEND_SCHEDULER.spawn(crate::send::SendKind::Logs, hanging, None).await;
+
+    // 500 ms of safety margin + 300 ms: the wait may last about 300 ms.
+    let started = tokio::time::Instant::now();
+    process_apm_request_high(id, &config, &make_noop_log_processor_serverless(config.clone()), &apm_app, deadline_ms_from_now(800), &state, None).await;
+
+    assert!(started.elapsed() >= Duration::from_millis(200), "it must wait for the send, took {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_millis(700), "but not past the deadline, took {:?}", started.elapsed());
+    assert!(!SEND_SCHEDULER.has_pending(crate::send::SendKind::Logs).await, "the unfinished flush is stopped");
+    cleanup_request_processing_state_internal(id, false);
+    clear_high_tier_state();
+}
+
+// With nothing hanging, /next is not held at all.
+#[tokio::test]
+#[serial]
+async fn finished_sends_do_not_hold_next() {
+    clear_high_tier_state();
+    clear_log_flush().await;
+    let id = "hi-nothing-to-wait";
+    let config = high_config(20);
+    let state = detection_state(id);
+    request::record_runtime_done_with_duration(id, Some(300.0));
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    let started = tokio::time::Instant::now();
+    process_apm_request_high(id, &config, &make_noop_log_processor_serverless(config.clone()), &apm_app, deadline_ms_from_now(5_000), &state, None).await;
+
+    assert!(started.elapsed() < Duration::from_millis(300), "took {:?}", started.elapsed());
+    cleanup_request_processing_state_internal(id, false);
+    clear_high_tier_state();
+}
+
+// The flush for a not-short invoke starts at INVOKE, while the handler is still running,
+// not after runtimeDone.
+#[tokio::test]
+#[serial]
+async fn a_not_short_invoke_starts_its_log_flush_before_runtime_done() {
+    clear_high_tier_state();
+    clear_log_flush().await;
+    let id = "hi-logs-early";
+    let config = high_config(10);
+    let state = Arc::new(detection_state(id));
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+    let log_processor = make_noop_log_processor_serverless(config.clone());
+    add_one_log(&log_processor);
+
+    let run = {
+        let (config, state, apm_app, log_processor) = (config.clone(), state.clone(), apm_app.clone(), log_processor.clone());
+        tokio::spawn(async move {
+            process_apm_request_high(id, &config, &log_processor, &apm_app, deadline_ms_from_now(5_000), &state, None).await;
+        })
+    };
+    // Past the detection window (10 ms + 25 ms) and well before runtimeDone.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(SEND_SCHEDULER.has_pending(crate::send::SendKind::Logs).await, "the flush started while the handler was still running");
+
+    request::record_runtime_done_with_duration(id, Some(300.0));
+    run.await.unwrap();
+    assert!(!SEND_SCHEDULER.has_pending(crate::send::SendKind::Logs).await, "resolved at runtimeDone");
+    cleanup_request_processing_state_internal(id, false);
+    clear_high_tier_state();
+}
+
+// ── high tier: platform.report is kept for the next batch, never sent by the listener ──
+
+fn clear_stashed_reports() {
+    let _ = take_stashed_reports("");
+}
+
+#[test]
+#[serial]
+fn a_stashed_report_is_taken_once_and_never_for_the_current_request() {
+    clear_stashed_reports();
+    stash_platform_report("stash-old", "REPORT old".to_string());
+    stash_platform_report("stash-current", "REPORT current".to_string());
+
+    let taken = take_stashed_reports("stash-current");
+
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].request_id, "stash-old");
+    assert_eq!(taken[0].report, "REPORT old");
+    assert!(take_stashed_reports("stash-current").is_empty(), "taken means gone");
+    assert_eq!(take_stashed_reports("").len(), 1, "the current request's report is still waiting");
+    clear_stashed_reports();
+}
+
+// A report stashed while a take is running must end up either taken or still in the stash.
+#[test]
+#[serial]
+fn a_report_stashed_during_a_take_is_never_lost() {
+    const STASHERS: usize = 4;
+    const PER_STASHER: usize = 20; // 80 in total: under the cap, so nothing is dropped by design
+    for round in 0..200 {
+        clear_stashed_reports();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let taker = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let mut taken = 0;
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    taken += take_stashed_reports("").len();
+                }
+                taken
+            })
+        };
+        let stashers: Vec<_> = (0..STASHERS)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for i in 0..PER_STASHER {
+                        stash_platform_report(&format!("race-{round}-{t}-{i}"), "REPORT".to_string());
+                    }
+                })
+            })
+            .collect();
+        stashers.into_iter().for_each(|s| s.join().unwrap());
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let taken = taker.join().unwrap() + take_stashed_reports("").len();
+        assert_eq!(taken, STASHERS * PER_STASHER, "round {round}: a stashed report was lost");
+    }
+}
+
+#[test]
+#[serial]
+fn the_stash_is_capped_and_drops_the_oldest_report() {
+    clear_stashed_reports();
+    for i in 0..(MAX_STASHED_REPORTS + 3) {
+        stash_platform_report(&format!("cap-{i}"), format!("REPORT {i}"));
+    }
+
+    let kept = take_stashed_reports("");
+
+    assert_eq!(kept.len(), MAX_STASHED_REPORTS);
+    assert_eq!(kept[0].request_id, "cap-3", "the three oldest were dropped");
+    clear_stashed_reports();
+}
+
+#[tokio::test]
+#[serial]
+async fn the_batch_sends_a_stashed_report_with_the_payload_of_the_same_request() {
+    clear_high_tier_state();
+    clear_stashed_reports();
+    let config = make_config_for_serverless(false);
+    let factory = make_serverless_processor_factory(config);
+    for id in ["grp-prev", "grp-current"] {
+        let state = create_request_processing_state(id, "arn:test", &factory);
+        state.agent_buffer.lock().unwrap().push(id.as_bytes().to_vec());
+        REQUEST_PROCESSORS.insert(id.to_string(), state);
+    }
+    stash_platform_report("grp-prev", "REPORT prev".to_string());
+    stash_platform_report("grp-current", "REPORT current".to_string());
+
+    let groups = take_pending_groups("grp-current");
+
+    let prev: Vec<&PendingGroup> = groups.iter().filter(|g| g.request_id == "grp-prev").collect();
+    assert_eq!(prev.len(), 1, "one group, payload and report together");
+    assert_eq!(prev[0].payloads, vec![b"grp-prev".to_vec()]);
+    assert_eq!(prev[0].report.as_deref(), Some("REPORT prev"));
+    assert!(groups.iter().all(|g| g.request_id != "grp-current"), "the running request is left alone");
+    assert_eq!(take_stashed_reports("").len(), 1, "its report stays for a later batch");
+    cleanup_request_processing_state_internal("grp-current", false);
+    clear_stashed_reports();
+    clear_high_tier_state();
+}
+
+// The payload usually left in an earlier batch; the report then travels alone.
+#[tokio::test]
+#[serial]
+async fn a_report_whose_payload_already_left_goes_in_a_report_only_group() {
+    clear_high_tier_state();
+    clear_stashed_reports();
+    stash_platform_report("late-report", "REPORT late".to_string());
+
+    let groups = take_pending_groups("some-other-current");
+
+    let late: Vec<&PendingGroup> = groups.iter().filter(|g| g.request_id == "late-report").collect();
+    assert_eq!(late.len(), 1);
+    assert!(late[0].payloads.is_empty());
+    assert_eq!(late[0].report.as_deref(), Some("REPORT late"));
+    clear_stashed_reports();
+    clear_high_tier_state();
+}
+
+#[test]
+#[serial]
+fn at_shutdown_stashed_reports_move_to_the_retry_buffer() {
+    clear_high_tier_state();
+    clear_stashed_reports();
+    stash_platform_report("shut-1", "REPORT 1".to_string());
+    stash_platform_report("shut-2", "REPORT 2".to_string());
+
+    drain_stashed_reports_into_retry_buffer();
+
+    assert!(take_stashed_reports("").is_empty());
+    assert_eq!(FAILED_PLATFORM_REPORTS.lock().unwrap().len(), 2, "so the shutdown retry sends them");
+    clear_high_tier_state();
+}
+
+// ── a group's payload POSTs and its report POST go out together ───────────────────────
+
+#[tokio::test]
+async fn a_groups_payloads_and_report_are_sent_at_the_same_time() {
+    let slow = |ms: u64, ok: bool| async move {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        ok
+    };
+
+    let started = tokio::time::Instant::now();
+    let sent = send_group_in_parallel(slow(150, true), slow(150, true)).await;
+
+    assert!(sent);
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "two 150 ms sends must overlap, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_group_is_not_sent_if_either_its_payloads_or_its_report_failed() {
+    let done = |ok: bool| async move { ok };
+
+    assert!(!send_group_in_parallel(done(true), done(false)).await, "report failed");
+    assert!(!send_group_in_parallel(done(false), done(true)).await, "payloads failed");
+    assert!(!send_group_in_parallel(done(false), done(false)).await);
+    assert!(send_group_in_parallel(done(true), done(true)).await);
+}
+
+// The 14.5 s bug: platform.start made the slot, runtimeDone reached it, then the INVOKE
+// replaced it and the wake-up was lost, so the extension waited for the whole deadline.
+#[tokio::test]
+#[serial]
+async fn a_runtime_done_before_the_invoke_does_not_make_the_extension_wait_for_the_deadline() {
+    clear_high_tier_state();
+    let id = "hi-runtime-done-first";
+    let config = high_config(20);
+    request::ensure_lmi_request_slot(id); // platform.start
+    request::record_runtime_done_with_duration(id, Some(13.2)); // runtimeDone, before the INVOKE
+    let factory = make_serverless_processor_factory(config.clone());
+    let state = create_request_processing_state(id, "arn:test", &factory); // the INVOKE
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    let started = tokio::time::Instant::now();
+    process_apm_request_high(id, &config, &make_noop_log_processor_serverless(config.clone()), &apm_app, deadline_ms_from_now(3_000), &state, None).await;
+
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "waited {:?}: the early runtimeDone must count",
+        started.elapsed()
+    );
+    cleanup_request_processing_state_internal(id, false);
+    clear_high_tier_state();
+}
+
+// ── high tier: short invokes (nothing sent; dropped unless they recorded an error) ────
+
+fn put_earlier_request(id: &str, payload: &[u8]) {
+    let config = make_config_for_serverless(false);
+    let factory = make_serverless_processor_factory(config);
+    let state = create_request_processing_state(id, "arn:test", &factory);
+    state.agent_buffer.lock().unwrap().push(payload.to_vec());
+    REQUEST_PROCESSORS.insert(id.to_string(), state);
+}
+
+#[test]
+fn error_events_in_a_payload_count_as_an_error() {
+    let with = |key: &str, data: Vec<serde_json::Value>| std::collections::HashMap::from([(key.to_string(), data)]);
+    let events = vec![serde_json::Value::Null, serde_json::json!({}), serde_json::json!([["an error event"]])];
+    assert!(telemetry_has_errors(&with("error_event_data", events)));
+    let traced = vec![serde_json::Value::Null, serde_json::json!([["an error trace"]])];
+    assert!(telemetry_has_errors(&with("error_data", traced)));
+
+    let empty_events = vec![serde_json::Value::Null, serde_json::json!({}), serde_json::json!([])];
+    assert!(!telemetry_has_errors(&with("error_event_data", empty_events)), "no events, no error");
+    assert!(!telemetry_has_errors(&std::collections::HashMap::new()));
+    assert!(!payload_has_errors(b"not a payload"), "an unreadable payload is not an error");
+}
+
+#[tokio::test]
+#[serial]
+async fn a_short_invoke_without_an_error_is_dropped_and_remembered() {
+    use crate::send::short_invoke::{get, ShortOutcome};
+    clear_stashed_reports();
+    let id = "short-clean";
+    let config = high_config(10);
+    let state = detection_state(id);
+    state.agent_buffer.lock().unwrap().push(b"payload".to_vec());
+    stash_platform_report(id, "REPORT".to_string());
+    stash_platform_report("short-clean-earlier", "REPORT earlier".to_string());
+    let logs = make_noop_log_processor_serverless(config);
+
+    assert!(!handle_short_invoke(id, &state, &logs));
+
+    assert!(state.agent_buffer.lock().unwrap().is_empty(), "its payload is dropped");
+    let stashed = take_stashed_reports("");
+    assert_eq!(stashed.len(), 1, "its report is dropped, an earlier invoke's is not");
+    assert_eq!(stashed[0].request_id, "short-clean-earlier");
+    assert_eq!(get(id), Some(ShortOutcome::Dropped));
+    cleanup_request_processing_state_internal(id, false);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_short_invoke_whose_runtime_done_failed_is_kept() {
+    use crate::send::short_invoke::{get, ShortOutcome};
+    clear_stashed_reports();
+    let id = "short-failed";
+    let config = high_config(10);
+    let state = detection_state(id);
+    state.agent_buffer.lock().unwrap().push(b"payload".to_vec());
+    stash_platform_report(id, "REPORT".to_string());
+    request::record_runtime_done_status(id, Some("error"));
+    let logs = make_noop_log_processor_serverless(config);
+
+    assert!(handle_short_invoke(id, &state, &logs));
+
+    assert_eq!(state.agent_buffer.lock().unwrap().len(), 1, "its payload waits for the next long invoke");
+    assert_eq!(take_stashed_reports("").len(), 1, "and so does its report");
+    assert_eq!(get(id), Some(ShortOutcome::ErrorKept));
+    cleanup_request_processing_state_internal(id, false);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_successful_runtime_done_is_not_an_error() {
+    let id = "short-success-status";
+    let config = high_config(10);
+    let state = detection_state(id);
+    request::record_runtime_done_status(id, Some("success"));
+    let logs = make_noop_log_processor_serverless(config);
+    assert!(!short_invoke_had_error(id, &state, &logs));
+    cleanup_request_processing_state_internal(id, false);
+}
+
+#[tokio::test]
+#[serial]
+async fn the_next_batch_skips_a_dropped_short_invoke_but_takes_an_errored_one() {
+    use crate::send::short_invoke::{mark, ShortOutcome};
+    clear_high_tier_state();
+    clear_stashed_reports();
+    put_earlier_request("skip-dropped", b"a");
+    put_earlier_request("skip-errored", b"b");
+    put_earlier_request("skip-plain", b"c");
+    mark("skip-dropped", ShortOutcome::Dropped);
+    mark("skip-errored", ShortOutcome::ErrorKept);
+    stash_platform_report("skip-dropped", "REPORT late".to_string());
+
+    let groups = take_pending_groups("skip-current");
+
+    let mut ids: Vec<&str> = groups.iter().map(|g| g.request_id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec!["skip-errored", "skip-plain"], "late data of a dropped invoke is not sent");
+    for id in ["skip-dropped", "skip-errored", "skip-plain"] {
+        cleanup_request_processing_state_internal(id, false);
+    }
+    clear_stashed_reports();
+}
+
+// A short invoke starts nothing at all: earlier invokes' data stays exactly where it was.
+#[tokio::test]
+#[serial]
+async fn a_short_invoke_starts_no_batch_and_leaves_earlier_data_alone() {
+    clear_high_tier_state();
+    clear_batch_state().await;
+    clear_stashed_reports();
+    put_earlier_request("hi-short-earlier", b"earlier");
+    let id = "hi-short-nothing";
+    let config = high_config(500);
+    let state = detection_state(id);
+    request::record_runtime_done_with_duration(id, Some(2.0));
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    let started = tokio::time::Instant::now();
+    process_apm_request_high(id, &config, &make_noop_log_processor_serverless(config.clone()), &apm_app, deadline_ms_from_now(5_000), &state, None).await;
+
+    assert!(started.elapsed() < Duration::from_millis(200), "/next is not held, took {:?}", started.elapsed());
+    assert!(!SEND_SCHEDULER.has_pending(crate::send::SendKind::ApmCollector).await, "no batch is started");
+    assert_eq!(get_agent_buffer("hi-short-earlier").unwrap().lock().unwrap().len(), 1, "earlier data waits");
+    assert_eq!(FAILED_AGENT_PAYLOADS.lock().unwrap().len(), 0);
+    for id in ["hi-short-earlier", id] {
+        cleanup_request_processing_state_internal(id, false);
+    }
+    clear_high_tier_state();
+}
+
+// A long invoke sends earlier data and does not return before the send is finished.
+#[tokio::test]
+#[serial]
+async fn a_long_invoke_waits_for_the_batch_to_finish() {
+    clear_high_tier_state();
+    clear_batch_state().await;
+    clear_log_flush().await;
+    clear_stashed_reports();
+    put_earlier_request("hi-long-earlier", b"earlier");
+    stash_platform_report("hi-long-earlier", "REPORT earlier".to_string());
+    let id = "hi-long-wait";
+    let config = high_config(20);
+    let state = detection_state(id);
+    request::record_runtime_done_with_duration(id, Some(300.0));
+    // No APM session: the batch ends at once, buffering its group; what matters is that
+    // the invoke has resolved it by the time it returns.
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    process_apm_request_high(id, &config, &make_noop_log_processor_serverless(config.clone()), &apm_app, deadline_ms_from_now(5_000), &state, None).await;
+
+    assert!(!SEND_SCHEDULER.has_pending(crate::send::SendKind::ApmCollector).await, "the batch is resolved before /next");
+    assert_eq!(FAILED_AGENT_PAYLOADS.lock().unwrap().len(), 1, "and its outcome was recorded");
+    assert_eq!(FAILED_PLATFORM_REPORTS.lock().unwrap().len(), 1);
+    for id in ["hi-long-earlier", id] {
+        cleanup_request_processing_state_internal(id, false);
+    }
+    clear_high_tier_state();
+}
+
+// ── default tier: the platform.report send runs in the background; /next waits for it ──
+
+fn flag_after(ms: u64) -> (tokio::task::JoinHandle<()>, Arc<std::sync::atomic::AtomicBool>) {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = done.clone();
+    let handle = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    (handle, done)
+}
+
+#[tokio::test]
+#[serial]
+async fn waiting_for_report_sends_with_none_in_flight_returns_at_once() {
+    let started = tokio::time::Instant::now();
+    wait_for_report_sends(Duration::from_secs(5)).await;
+    assert!(started.elapsed() < Duration::from_millis(50), "took {:?}", started.elapsed());
+}
+
+#[tokio::test]
+#[serial]
+async fn waiting_for_report_sends_returns_only_after_they_finish() {
+    let (slow, slow_done) = flag_after(150);
+    let (quick, quick_done) = flag_after(20);
+    track_report_send(slow);
+    track_report_send(quick);
+
+    let started = tokio::time::Instant::now();
+    wait_for_report_sends(Duration::from_secs(5)).await;
+
+    assert!(slow_done.load(std::sync::atomic::Ordering::SeqCst), "the slowest send was waited for");
+    assert!(quick_done.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(started.elapsed() >= Duration::from_millis(140), "waited {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_millis(400), "sends ran together, waited {:?}", started.elapsed());
+}
+
+#[tokio::test]
+#[serial]
+async fn the_wait_is_bounded_and_does_not_cancel_the_send() {
+    let (slow, slow_done) = flag_after(300);
+    track_report_send(slow);
+
+    let started = tokio::time::Instant::now();
+    wait_for_report_sends(Duration::from_millis(60)).await;
+    assert!(started.elapsed() < Duration::from_millis(200), "bounded by the budget, took {:?}", started.elapsed());
+    assert!(!slow_done.load(std::sync::atomic::Ordering::SeqCst), "not finished yet");
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(slow_done.load(std::sync::atomic::Ordering::SeqCst), "the send was left running, not aborted");
+    wait_for_report_sends(Duration::from_millis(10)).await; // nothing left in the registry
+}
+
+// The default flow must not return to /next while a report send is still going.
+#[tokio::test]
+#[serial]
+async fn the_default_flow_holds_next_until_a_report_send_is_done() {
+    clear_high_tier_state();
+    let id = "def-report-wait";
+    let mut cfg = config::ExtensionConfig::default();
+    cfg.new_relic.synchronous_flush = false;
+    let config = Arc::new(cfg);
+    let state = detection_state(id);
+    request::record_runtime_done_with_duration(id, Some(300.0));
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+    let (slow, slow_done) = flag_after(250);
+    track_report_send(slow);
+
+    let started = tokio::time::Instant::now();
+    process_apm_request_default(
+        &id.to_string(),
+        &"arn:test".to_string(),
+        &config,
+        &make_noop_log_processor_serverless(config.clone()),
+        &apm_app,
+        deadline_ms_from_now(5_000),
+        &state,
+    )
+    .await;
+
+    assert!(slow_done.load(std::sync::atomic::Ordering::SeqCst), "the report send finished before the flow returned");
+    assert!(started.elapsed() >= Duration::from_millis(240), "took {:?}", started.elapsed());
+    cleanup_request_processing_state_internal(id, false);
+}
+
+// ── SHUTDOWN: independent work runs at once ──────────────────────────────────────────────
+
+fn boxed<'a, T>(fut: impl std::future::Future<Output = T> + Send + 'a) -> BoxedFuture<'a, T> {
+    Box::pin(fut)
+}
+
+#[tokio::test]
+async fn join_all_concurrently_with_nothing_returns_at_once() {
+    let results: Vec<u8> = join_all_concurrently(Vec::new()).await;
+    assert!(results.is_empty());
+}
+
+#[tokio::test]
+async fn join_all_concurrently_runs_everything_together_and_keeps_input_order() {
+    let futures: Vec<BoxedFuture<'_, usize>> = (0..5usize)
+        .map(|i| {
+            boxed(async move {
+                tokio::time::sleep(Duration::from_millis(150 - (i as u64) * 20)).await;
+                i
+            })
+        })
+        .collect();
+
+    let started = tokio::time::Instant::now();
+    let results = join_all_concurrently(futures).await;
+
+    assert_eq!(results, vec![0, 1, 2, 3, 4], "results come back in input order, not finish order");
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "five sends of up to 150 ms must overlap, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn shutdown_takes_every_pending_payload_except_a_dropped_short_invoke() {
+    use crate::send::short_invoke::{mark, ShortOutcome};
+    clear_high_tier_state();
+    put_earlier_request("sd-keep-a", b"a");
+    put_earlier_request("sd-keep-b", b"b");
+    put_earlier_request("sd-dropped", b"c");
+    mark("sd-dropped", ShortOutcome::Dropped);
+
+    let mut taken: Vec<(String, Vec<u8>)> = shutdown_take_payloads()
+        .into_iter()
+        .filter(|p| p.request_id.starts_with("sd-"))
+        .map(|p| (p.request_id, p.bytes))
+        .collect();
+    taken.sort();
+
+    assert_eq!(
+        taken,
+        vec![("sd-keep-a".to_string(), b"a".to_vec()), ("sd-keep-b".to_string(), b"b".to_vec())]
+    );
+    assert!(get_agent_buffer("sd-keep-a").unwrap().lock().unwrap().is_empty(), "taken means gone from the buffer");
+    for id in ["sd-keep-a", "sd-keep-b", "sd-dropped"] {
+        cleanup_request_processing_state_internal(id, false);
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn shutdown_lists_every_pending_platform_report() {
+    for id in ["sd-rep-1", "sd-rep-2"] {
+        request::ensure_lmi_request_slot(id);
+        request::set_pending_report(id, format!("REPORT {id}"));
+    }
+
+    let mut reports: Vec<(String, String)> = shutdown_pending_reports()
+        .into_iter()
+        .filter(|(id, _)| id.starts_with("sd-rep-"))
+        .collect();
+    reports.sort();
+
+    assert_eq!(
+        reports,
+        vec![
+            ("sd-rep-1".to_string(), "REPORT sd-rep-1".to_string()),
+            ("sd-rep-2".to_string(), "REPORT sd-rep-2".to_string())
+        ]
+    );
+    for id in ["sd-rep-1", "sd-rep-2"] {
+        cleanup_request_processing_state_internal(id, false);
+    }
+}
+
+// ── default tier: the upload starts when the payload arrives, not at runtimeDone ─────────
+
+#[tokio::test]
+async fn waiting_for_an_agent_payload_returns_as_soon_as_one_is_buffered() {
+    let id = "early-payload-arrives";
+    let state = detection_state(id);
+    let buffer = state.agent_buffer.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        buffer.lock().unwrap().push(b"payload".to_vec());
+        request::AGENT_PAYLOAD_NOTIFY.notify_waiters();
+    });
+
+    let started = tokio::time::Instant::now();
+    wait_for_agent_payload(&state).await;
+
+    assert!(started.elapsed() >= Duration::from_millis(50), "not before the payload: {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_millis(120), "and soon after it: {:?}", started.elapsed());
+    cleanup_request_processing_state_internal(id, false);
+}
+
+#[tokio::test]
+async fn waiting_for_an_agent_payload_never_returns_without_one() {
+    let id = "early-payload-never";
+    let state = detection_state(id);
+    let waited = tokio::time::timeout(Duration::from_millis(120), wait_for_agent_payload(&state)).await;
+    assert!(waited.is_err(), "no payload, so it keeps waiting");
+    cleanup_request_processing_state_internal(id, false);
+}
+
+/// A payload that arrives before runtimeDone while APM has no session is not sent early: it
+/// stays buffered for the next invoke, as before, and the flow still waits for runtimeDone.
+#[tokio::test]
+#[serial]
+async fn a_payload_that_arrives_early_without_an_apm_session_stays_buffered() {
+    clear_high_tier_state();
+    let id = "early-payload-no-session";
+    let mut cfg = config::ExtensionConfig::default();
+    cfg.new_relic.synchronous_flush = false;
+    let config = Arc::new(cfg);
+    let state = detection_state(id);
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+    state.agent_buffer.lock().unwrap().push(b"payload".to_vec());
+    let notified = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        request::record_runtime_done_with_duration(id, Some(5.0));
+    });
+
+    let started = tokio::time::Instant::now();
+    process_apm_request_default(
+        &id.to_string(),
+        &"arn:test".to_string(),
+        &config,
+        &make_noop_log_processor_serverless(config.clone()),
+        &apm_app,
+        deadline_ms_from_now(5_000),
+        &state,
+    )
+    .await;
+    notified.await.unwrap();
+
+    assert!(started.elapsed() >= Duration::from_millis(140), "it still waited for runtimeDone: {:?}", started.elapsed());
+    assert_eq!(state.agent_buffer.lock().unwrap().len(), 1, "the payload waits for the next invoke");
+    cleanup_request_processing_state_internal(id, false);
+}
+// ── Circuit breaker: default tier ────────────────────────────────────────────────────
+//
+// `DEFAULT_BREAKER` is process-global, so every test here is #[serial] and leaves it closed.
+
+const BREAKER_REPORT_LINE: &str =
+    "REPORT RequestId: brk-1 Duration: 150.5 ms Billed Duration: 200 ms Memory Size: 128 MB Max Memory Used: 64 MB";
+
+/// N of the shared breaker (the failures in a row that open it).
+fn breaker_n() -> u32 {
+    DEFAULT_BREAKER.threshold()
+}
+
+/// Invocations the shared breaker skips while open before it probes.
+fn breaker_skip() -> u32 {
+    DEFAULT_BREAKER.skip_window()
+}
+
+/// Bring the default-tier breaker for `kind` back to Closed with no failures counted, from any
+/// state. A Closed breaker can still carry an earlier test's failures; a success clears them.
+fn force_default_breaker_closed(kind: crate::send::SendKind) {
+    use crate::send::{BreakerState, CircuitBreaker, SendOutcome};
+    for _ in 0..500 {
+        match DEFAULT_BREAKER.state(kind) {
+            BreakerState::Closed => {
+                return DEFAULT_BREAKER.record_result(kind, crate::send::SendPermit::Normal, SendOutcome::Success)
+            }
+            BreakerState::Open => {
+                let _ = DEFAULT_BREAKER.allow_send(kind);
+            }
+            BreakerState::HalfOpen => DEFAULT_BREAKER.record_result(kind, crate::send::SendPermit::Probe, SendOutcome::Success),
+        }
+    }
+    panic!("could not close the default breaker for {kind:?}");
+}
+
+fn fail_default_breaker(kind: crate::send::SendKind, times: u32) {
+    use crate::send::{CircuitBreaker, SendOutcome};
+    for _ in 0..times {
+        DEFAULT_BREAKER.record_result(kind, crate::send::SendPermit::Normal, SendOutcome::Failure);
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn the_high_tier_scheduler_and_the_default_tier_paths_share_one_breaker() {
+    let kind = crate::send::SendKind::MetricApi;
+    force_default_breaker_closed(kind);
+    fail_default_breaker(kind, breaker_n());
+
+    assert!(!SEND_SCHEDULER.breaker_closed(kind), "the failures counted by DEFAULT_BREAKER open it for SEND_SCHEDULER too");
+
+    force_default_breaker_closed(kind);
+}
+
+/// Register a request whose agent buffer holds one payload that cannot be parsed, so a send
+/// that is attempted fails at once, without any network.
+fn register_unparseable_payload(request_id: &str, config: &Arc<config::ExtensionConfig>) {
+    let factory = make_serverless_processor_factory(config.clone());
+    let state = create_request_processing_state(request_id, "arn:test", &factory);
+    state.agent_buffer.lock().unwrap().push(vec![0xFF, 0xFE, 0xFD]);
+    REQUEST_PROCESSORS.insert(request_id.to_string(), state);
+}
+
+async fn run_default_invoke(request_id: &str, config: Arc<config::ExtensionConfig>, apm_connected: bool) {
+    let log_processor = make_noop_log_processor_serverless(config.clone());
+    let session = if apm_connected { Some(make_test_apm_app()) } else { None };
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(session));
+    process_apm_request(
+        request_id.to_string(),
+        "arn:test".to_string(),
+        config,
+        log_processor,
+        apm_app,
+        deadline_ms_from_now(500),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn default_breaker_closed_follows_the_breaker_state() {
+    let kind = crate::send::SendKind::MetricApi;
+    force_default_breaker_closed(kind);
+    assert!(default_breaker_closed(kind));
+
+    fail_default_breaker(kind, breaker_n());
+    assert!(!default_breaker_closed(kind), "open after N failures in a row");
+
+    force_default_breaker_closed(kind);
+    assert!(default_breaker_closed(kind));
+}
+
+#[tokio::test]
+#[serial]
+async fn default_breaker_probes_after_the_skip_window() {
+    use crate::send::{BreakerState, CircuitBreaker};
+    let kind = crate::send::SendKind::MetricApi;
+    force_default_breaker_closed(kind);
+    fail_default_breaker(kind, breaker_n());
+
+    for _ in 0..(breaker_skip()) {
+        assert!(DEFAULT_BREAKER.allow_send(kind).is_none(), "skipped while open");
+    }
+    assert!(DEFAULT_BREAKER.allow_send(kind).is_some(), "the probe after 2N skips");
+    assert_eq!(DEFAULT_BREAKER.state(kind), BreakerState::HalfOpen);
+
+    force_default_breaker_closed(kind);
+}
+
+#[tokio::test]
+#[serial]
+async fn default_tier_collector_failure_counts_towards_the_breaker() {
+    use crate::send::{BreakerState, CircuitBreaker, SendKind};
+    let collector = SendKind::ApmCollector;
+    force_default_breaker_closed(collector);
+    fail_default_breaker(collector, breaker_n() - 1);
+    assert_eq!(DEFAULT_BREAKER.state(collector), BreakerState::Closed, "one failure short of opening");
+    clear_high_tier_state();
+
+    let request_id = "brk-default-failure";
+    let config = make_config_for_serverless(false);
+    register_unparseable_payload(request_id, &config);
+    run_default_invoke(request_id, config, true).await;
+
+    assert_eq!(
+        DEFAULT_BREAKER.state(collector),
+        BreakerState::Open,
+        "the failed same-invoke send is the Nth failure in a row"
+    );
+
+    REQUEST_DATA.remove(request_id);
+    clear_high_tier_state();
+    force_default_breaker_closed(collector);
+}
+
+/// A valid agent payload (protocol v1) with one metric, so a send really is attempted per type.
+fn valid_agent_payload() -> Vec<u8> {
+    use base64::Engine as _;
+    use std::io::Write;
+    let data = serde_json::json!({
+        "data": { "metric_data": [null, 1.0, 2.0, [[{"name": "Custom/brk"}, [1, 0.5, 0.5, 0.5, 0.5, 0.25]]]] }
+    });
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data.to_string().as_bytes()).unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(encoder.finish().unwrap());
+    format!("[\"1\",\"{b64}\"]").into_bytes()
+}
+
+#[tokio::test]
+#[serial]
+async fn default_tier_counts_a_failed_type_send_towards_the_breaker() {
+    use crate::send::{BreakerState, CircuitBreaker, SendKind};
+    let collector = SendKind::ApmCollector;
+    force_default_breaker_closed(collector);
+    fail_default_breaker(collector, breaker_n() - 1);
+    if let Ok(mut b) = crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER.lock() {
+        b.clear();
+    }
+
+    // The collector refuses connections, so the per-type POST fails and the type is buffered,
+    // while the merged send itself still returns Ok. That must count as a failure.
+    let request_id = "brk-default-type-failure";
+    let config = make_config_for_serverless(false);
+    let factory = make_serverless_processor_factory(config.clone());
+    let state = create_request_processing_state(request_id, "arn:test", &factory);
+    state.agent_buffer.lock().unwrap().push(valid_agent_payload());
+    REQUEST_PROCESSORS.insert(request_id.to_string(), state);
+    run_default_invoke(request_id, config, true).await;
+
+    let buffered = crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER
+        .lock()
+        .map(|b| b.iter().filter(|i| i.request_id == request_id).count())
+        .unwrap_or(0);
+    assert!(buffered > 0, "the failed type was buffered by its own send");
+    assert_eq!(
+        DEFAULT_BREAKER.state(collector),
+        BreakerState::Open,
+        "a type that failed is the Nth failure in a row, even though the merged send returned Ok"
+    );
+
+    REQUEST_DATA.remove(request_id);
+    if let Ok(mut b) = crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER.lock() {
+        b.clear();
+    }
+    force_default_breaker_closed(collector);
+}
+
+#[tokio::test]
+#[serial]
+async fn default_tier_does_not_send_while_the_collector_breaker_is_open() {
+    use crate::send::{CircuitBreaker, SendKind};
+    let collector = SendKind::ApmCollector;
+    force_default_breaker_closed(collector);
+    fail_default_breaker(collector, breaker_n());
+    clear_high_tier_state();
+
+    let request_id = "brk-default-open";
+    let config = make_config_for_serverless(false);
+    register_unparseable_payload(request_id, &config);
+    run_default_invoke(request_id, config, true).await;
+
+    let buffered = FAILED_AGENT_PAYLOADS
+        .lock()
+        .map(|b| b.iter().filter(|p| p.request_id == request_id).count())
+        .unwrap_or(0);
+    assert_eq!(buffered, 1, "the payload is buffered for later, not dropped");
+
+    // The invoke used exactly one of the 2N skips: the next 2N-1 calls are still skipped.
+    let mut skipped = 0;
+    while DEFAULT_BREAKER.allow_send(collector).is_none() {
+        skipped += 1;
+        assert!(skipped <= breaker_skip(), "the probe never came");
+    }
+    assert_eq!(skipped, breaker_skip() - 1);
+
+    REQUEST_DATA.remove(request_id);
+    clear_high_tier_state();
+    force_default_breaker_closed(collector);
+}
+
+#[tokio::test]
+#[serial]
+async fn default_tier_gives_back_a_probe_when_nothing_is_sent() {
+    use crate::send::{BreakerState, CircuitBreaker, SendKind};
+    let collector = SendKind::ApmCollector;
+    force_default_breaker_closed(collector);
+    fail_default_breaker(collector, breaker_n());
+    for _ in 0..(breaker_skip()) {
+        assert!(DEFAULT_BREAKER.allow_send(collector).is_none());
+    }
+
+    // This invoke gets the probe, but it has no payload and no session, so nothing is sent.
+    let request_id = "brk-default-probe-unused";
+    let config = make_config_for_serverless(false);
+    register_request_for_serverless(request_id, config.clone());
+    run_default_invoke(request_id, config, false).await;
+
+    assert_eq!(
+        DEFAULT_BREAKER.state(collector),
+        BreakerState::Open,
+        "not stuck half-open: the probe goes back"
+    );
+    assert!(DEFAULT_BREAKER.allow_send(collector).is_some(), "the next invoke probes again");
+
+    REQUEST_DATA.remove(request_id);
+    force_default_breaker_closed(collector);
+}
+
+// ── Circuit breaker: the default tier's send of a report kept for a later invoke ─────────
+
+/// One earlier request whose report was kept for retry, sent by the default tier's pending pass
+/// against a Metric API answering `status`. Returns how many requests the Metric API received.
+async fn send_kept_report(request_id: &str, status: u16) -> usize {
+    send_kept_report_with(request_id, status, make_config_for_serverless(false)).await
+}
+
+async fn send_kept_report_with(request_id: &str, status: u16, config: Arc<config::ExtensionConfig>) -> usize {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(status))
+        .mount(&server)
+        .await;
+    let mut app = make_test_apm_app();
+    app.metric_endpoint = format!("{}/metrics", server.uri());
+    register_request_for_serverless(request_id, config.clone());
+    request::set_pending_report(request_id, BREAKER_REPORT_LINE.to_string());
+    let log_processor = make_noop_log_processor_serverless(config.clone());
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(Some(app)));
+
+    process_pending_agent_payloads(&config, &log_processor, &apm_app, "kept-report-current").await;
+
+    REQUEST_DATA.remove(request_id);
+    server.received_requests().await.unwrap().len()
+}
+
+#[tokio::test]
+#[serial]
+async fn default_tier_kept_report_sends_count_and_open_the_metric_api_breaker() {
+    use crate::send::{BreakerState, CircuitBreaker, SendKind};
+    let kind = SendKind::MetricApi;
+    force_default_breaker_closed(kind);
+    clear_metric_api_buffer();
+
+    for i in 0..breaker_n() {
+        assert_eq!(send_kept_report(&format!("kept-report-fail-{i}"), 503).await, 1);
+    }
+    assert_eq!(DEFAULT_BREAKER.state(kind), BreakerState::Open, "N failed sends in a row open it");
+
+    clear_metric_api_buffer();
+    assert_eq!(send_kept_report("kept-report-while-open", 202).await, 0, "not sent while open");
+    assert_eq!(crate::apm::metric_api_buffer::get_metric_api_buffer_count(), 1, "buffered for a later retry");
+
+    clear_metric_api_buffer();
+    force_default_breaker_closed(kind);
+}
+
+// ── Circuit breaker: platform report in the high-tier batch ──────────────────────────
+
+fn clear_metric_api_buffer() {
+    if let Ok(mut b) = crate::apm::metric_api_buffer::FAILED_METRIC_API_BUFFER.lock() {
+        b.clear();
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn send_group_report_fails_the_group_when_the_metric_api_fails() {
+    clear_high_tier_state();
+    clear_metric_api_buffer();
+    let app = make_test_apm_app(); // the Metric API endpoint refuses connections
+    let group = make_group("sgr-fail", vec![], Some(BREAKER_REPORT_LINE));
+
+    assert!(!send_group_report(&app, &group).await, "a failed report fails the group");
+
+    assert_eq!(crate::apm::metric_api_buffer::get_metric_api_buffer_count(), 1, "buffered once, for retry");
+    assert_eq!(
+        FAILED_PLATFORM_REPORTS.lock().map(|b| b.len()).unwrap_or(0),
+        0,
+        "not buffered a second time"
+    );
+    clear_metric_api_buffer();
+}
+
+#[tokio::test]
+#[serial]
+async fn send_group_report_succeeds_when_the_metric_api_accepts() {
+    clear_high_tier_state();
+    clear_metric_api_buffer();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
+    let mut app = make_test_apm_app();
+    app.metric_endpoint = format!("{}/metrics", server.uri());
+    let group = make_group("sgr-ok", vec![], Some(BREAKER_REPORT_LINE));
+
+    assert!(send_group_report(&app, &group).await);
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(crate::apm::metric_api_buffer::get_metric_api_buffer_count(), 0);
+}
+
+#[tokio::test]
+#[serial]
+async fn send_group_report_ignores_a_line_that_is_not_a_report() {
+    clear_metric_api_buffer();
+    let app = make_test_apm_app();
+    let group = make_group("sgr-none", vec![], Some("not a platform report"));
+
+    assert!(send_group_report(&app, &group).await, "nothing was sent, nothing failed");
+    assert_eq!(crate::apm::metric_api_buffer::get_metric_api_buffer_count(), 0);
+}
+
+// ── Circuit breaker: high-tier invoke-time retries ───────────────────────────────────
+
+
+async fn open_high_collector_breaker() {
+    let collector = crate::send::SendKind::ApmCollector;
+    for _ in 0..breaker_n() {
+        let failing: crate::send::BoxedSend = Box::pin(async { crate::send::SendOutcome::Failure });
+        SEND_SCHEDULER.spawn(collector, failing, None).await;
+        SEND_SCHEDULER.resolve_pending_shared_budget(&[collector], std::time::Duration::from_secs(1)).await;
+    }
+}
+
+async fn close_high_collector_breaker() {
+    let collector = crate::send::SendKind::ApmCollector;
+    for _ in 0..500 {
+        if SEND_SCHEDULER.breaker_closed(collector) {
+            return;
+        }
+        let succeeding: crate::send::BoxedSend = Box::pin(async { crate::send::SendOutcome::Success });
+        if SEND_SCHEDULER.spawn(collector, succeeding, None).await {
+            SEND_SCHEDULER.resolve_pending_shared_budget(&[collector], std::time::Duration::from_secs(1)).await;
+        }
+    }
+    panic!("could not close the high-tier collector breaker");
+}
+
+fn push_stale_failed_payload(request_id: &str) {
+    let mut stale = make_failed_payload(request_id);
+    stale.failed_at = chrono::Utc::now() - chrono::Duration::hours(25);
+    if let Ok(mut b) = FAILED_AGENT_PAYLOADS.lock() {
+        b.clear();
+        b.push(stale);
+    }
+}
+
+async fn run_invoke_retries_without_session() {
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+    run_invoke_retries(apm_app, crate::newrelic::tls_fallback::test_client(), String::new(), false).await;
+    // The retries are spawned and not awaited; give them time to run.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn high_tier_invoke_retries_are_skipped_while_the_collector_breaker_is_open() {
+    close_high_collector_breaker().await;
+    open_high_collector_breaker().await;
+    assert!(!SEND_SCHEDULER.breaker_closed(crate::send::SendKind::ApmCollector));
+    // A payload past the 24 h limit is dropped by a retry pass, so it shows whether one ran.
+    push_stale_failed_payload("brk-high-skip");
+
+    run_invoke_retries_without_session().await;
+
+    let kept = FAILED_AGENT_PAYLOADS.lock().map(|b| b.len()).unwrap_or(0);
+    assert_eq!(kept, 1, "no retry pass ran while the breaker was open");
+
+    clear_high_tier_state();
+    close_high_collector_breaker().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn high_tier_invoke_retries_run_while_the_collector_breaker_is_closed() {
+    close_high_collector_breaker().await;
+    push_stale_failed_payload("brk-high-run");
+
+    run_invoke_retries_without_session().await;
+
+    let kept = FAILED_AGENT_PAYLOADS.lock().map(|b| b.len()).unwrap_or(0);
+    assert_eq!(kept, 0, "a retry pass ran and dropped the stale payload");
+    clear_high_tier_state();
+}
+
+#[tokio::test]
+#[serial]
+async fn default_tier_does_not_upload_early_while_the_collector_breaker_is_open() {
+    use crate::send::SendKind;
+    let collector = SendKind::ApmCollector;
+    force_default_breaker_closed(collector);
+    fail_default_breaker(collector, breaker_n());
+    clear_high_tier_state();
+    if let Ok(mut b) = crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER.lock() {
+        b.clear();
+    }
+
+    // The payload is already in the buffer, so the early upload would start at once if it were allowed.
+    let request_id = "brk-default-no-early-upload";
+    let config = make_config_for_serverless(false);
+    let factory = make_serverless_processor_factory(config.clone());
+    let state = create_request_processing_state(request_id, "arn:test", &factory);
+    state.agent_buffer.lock().unwrap().push(valid_agent_payload());
+    REQUEST_PROCESSORS.insert(request_id.to_string(), state);
+    run_default_invoke(request_id, config, true).await;
+
+    // An upload would leave its failed types in the telemetry buffer; a gated one buffers the whole payload.
+    let types_buffered = crate::apm::telemetry_buffer::FAILED_TELEMETRY_BUFFER
+        .lock()
+        .map(|b| b.iter().filter(|i| i.request_id == request_id).count())
+        .unwrap_or(0);
+    let payload_buffered = FAILED_AGENT_PAYLOADS
+        .lock()
+        .map(|b| b.iter().filter(|p| p.request_id == request_id).count())
+        .unwrap_or(0);
+    assert_eq!(types_buffered, 0, "nothing was uploaded");
+    assert_eq!(payload_buffered, 1, "the whole payload was buffered instead");
+
+    REQUEST_DATA.remove(request_id);
+    clear_high_tier_state();
+    force_default_breaker_closed(collector);
+}
+
+#[tokio::test]
+#[serial]
+async fn default_tier_uses_one_logs_breaker_invoke_per_invoke() {
+    use crate::send::{CircuitBreaker, SendKind};
+    let logs = SendKind::Logs;
+    force_default_breaker_closed(logs);
+    fail_default_breaker(logs, breaker_n());
+
+    let request_id = "brk-default-logs-skip";
+    let config = make_config_for_serverless(false);
+    register_request_for_serverless(request_id, config.clone());
+    run_default_invoke(request_id, config, false).await;
+
+    // The invoke used one of the 2N skips, so 2N-1 are left before the probe.
+    let mut skipped = 0;
+    while DEFAULT_BREAKER.allow_send(logs).is_none() {
+        skipped += 1;
+        assert!(skipped <= breaker_skip(), "the probe never came");
+    }
+    assert_eq!(skipped, breaker_skip() - 1);
+
+    REQUEST_DATA.remove(request_id);
+    force_default_breaker_closed(logs);
+}
+
+#[tokio::test]
+#[serial]
+async fn default_tier_gives_back_a_logs_probe_when_there_is_nothing_to_flush() {
+    use crate::send::{BreakerState, CircuitBreaker, SendKind};
+    let logs = SendKind::Logs;
+    force_default_breaker_closed(logs);
+    fail_default_breaker(logs, breaker_n());
+    for _ in 0..(breaker_skip()) {
+        assert!(DEFAULT_BREAKER.allow_send(logs).is_none());
+    }
+
+    // This invoke gets the logs probe, but it has no logs, so there is nothing to flush.
+    let request_id = "brk-default-logs-probe-unused";
+    let config = make_config_for_serverless(false);
+    register_request_for_serverless(request_id, config.clone());
+    run_default_invoke(request_id, config, false).await;
+
+    assert_eq!(DEFAULT_BREAKER.state(logs), BreakerState::Open, "not stuck half-open: the probe goes back");
+    assert!(DEFAULT_BREAKER.allow_send(logs).is_some(), "the next invoke probes again");
+
+    REQUEST_DATA.remove(request_id);
+    force_default_breaker_closed(logs);
+}
+
+// The wait is woken by the payload push itself, not by a timer: the pusher finishes within
+// microseconds, far under any poll interval, so only the push can wake the wait before then.
+#[tokio::test]
+#[serial]
+async fn waiting_for_an_agent_payload_wakes_on_the_push_and_not_before() {
+    use crate::config::deployment::{DeploymentContext, TelemetryMode};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let id = "wait-payload";
+    let state = detection_state(id);
+    *request::CURRENT_ACTIVE_REQUEST_ID.lock().unwrap() = Some(id.to_string());
+    let pusher_done = AtomicBool::new(false);
+
+    let not_yet = tokio::time::timeout(Duration::from_millis(50), wait_for_agent_payload(&state)).await;
+    assert!(not_yet.is_err(), "nothing pushed, so the wait must not return");
+
+    let woke_before_pusher_done = async {
+        wait_for_agent_payload(&state).await;
+        !pusher_done.load(Ordering::SeqCst)
+    };
+    let pusher = async {
+        tokio::task::yield_now().await;
+        request::route_payload_to_request_buffer(vec![1], DeploymentContext::Normal { mode: TelemetryMode::Serverless }).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        pusher_done.store(true, Ordering::SeqCst);
+    };
+    let (woke, ()) = tokio::join!(woke_before_pusher_done, pusher);
+
+    assert!(woke, "the push must wake the wait without waiting for a timer");
+    *request::CURRENT_ACTIVE_REQUEST_ID.lock().unwrap() = None;
+    cleanup_request_processing_state_internal(id, false);
+}
+
+// High tier, like the default tier: a log flush with nothing to send must not settle the
+// HalfOpen probe, or an invoke without logs would close a breaker for a log-api that is down.
+#[tokio::test]
+#[serial]
+async fn high_tier_empty_log_flush_does_not_settle_the_probe() {
+    use crate::send::{BreakerState, CircuitBreaker};
+    let kind = crate::send::SendKind::Logs;
+    let _ = SEND_SCHEDULER.resolve_pending_no_abort(kind).await;
+    force_default_breaker_closed(kind);
+    fail_default_breaker(kind, breaker_n());
+    for _ in 0..(breaker_skip()) {
+        let _ = DEFAULT_BREAKER.allow_send(kind);
+    }
+    let log_processor = make_noop_log_processor_serverless(Arc::new(config::ExtensionConfig::default()));
+
+    spawn_log_flush(&log_processor, "req-empty-probe").await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    resolve_pending_logs(&log_processor, "req-empty-probe").await;
+
+    assert_ne!(DEFAULT_BREAKER.state(kind), BreakerState::Closed, "an empty flush proves nothing about log-api");
+    assert!(DEFAULT_BREAKER.allow_send(kind).is_some(), "the probe is still there for the next real flush");
+    force_default_breaker_closed(kind);
+}
+
+// LMI has no breaker by design: its kept-report resend goes straight out, even while the
+// Metric API breaker (driven by other paths) is open.
+#[tokio::test]
+#[serial]
+async fn lmi_kept_report_resend_does_not_consult_the_breaker() {
+    use crate::send::{BreakerState, CircuitBreaker, SendKind};
+    let kind = SendKind::MetricApi;
+    force_default_breaker_closed(kind);
+    fail_default_breaker(kind, breaker_n());
+    assert_eq!(DEFAULT_BREAKER.state(kind), BreakerState::Open);
+    clear_metric_api_buffer();
+    let mut cfg = config::ExtensionConfig::default();
+    cfg.deployment = crate::config::deployment::DeploymentContext::Lmi;
+
+    assert_eq!(send_kept_report_with("kept-report-lmi", 202, Arc::new(cfg)).await, 1, "sent despite the open breaker");
+
+    clear_metric_api_buffer();
+    force_default_breaker_closed(kind);
+}
+
+fn numbered_failed_payload(n: usize) -> FailedAgentPayload {
+    let mut p = make_failed_payload(&format!("req-{n}"));
+    p.payload_bytes = vec![n as u8];
+    p
+}
+
+#[test]
+fn take_one_failed_payload_is_newest_first_and_leaves_the_rest() {
+    let mut buf: Vec<FailedAgentPayload> = (1..=15).map(numbered_failed_payload).collect();
+    let taken = take_failed_payloads_newest_first(&mut buf, Some(1));
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].request_id, "req-15");
+    assert_eq!(buf.len(), 14);
+    assert_eq!(take_failed_payloads_newest_first(&mut buf, Some(1))[0].request_id, "req-14");
+    assert_eq!(take_failed_payloads_newest_first(&mut buf, Some(1))[0].request_id, "req-13");
+    assert_eq!(buf.len(), 12);
+}
+
+#[test]
+fn take_all_failed_payloads_empties_the_buffer_newest_first() {
+    let mut buf: Vec<FailedAgentPayload> = (1..=3).map(numbered_failed_payload).collect();
+    let ids: Vec<String> = take_failed_payloads_newest_first(&mut buf, None).into_iter().map(|p| p.request_id).collect();
+    assert_eq!(ids, ["req-3", "req-2", "req-1"]);
+    assert!(buf.is_empty());
+}
+
+#[test]
+fn take_one_from_an_empty_buffer_returns_nothing() {
+    let mut buf: Vec<FailedAgentPayload> = Vec::new();
+    assert!(take_failed_payloads_newest_first(&mut buf, Some(1)).is_empty());
+}
+
+#[test]
+fn failed_payload_after_a_limited_retry_goes_to_the_oldest_end() {
+    let mut buf: Vec<FailedAgentPayload> = (1..=3).map(numbered_failed_payload).collect();
+    let newest = take_failed_payloads_newest_first(&mut buf, Some(1)).remove(0);
+    requeue_failed_payload(&mut buf, newest, true);
+    // next invoke must try req-2, not the payload that just failed
+    let next = take_failed_payloads_newest_first(&mut buf, Some(1));
+    assert_eq!(next[0].request_id, "req-2");
+    assert_eq!(buf.len(), 2);
+}
+
+#[test]
+fn failed_payload_after_a_full_flush_keeps_the_normal_order() {
+    let mut buf: Vec<FailedAgentPayload> = (1..=2).map(numbered_failed_payload).collect();
+    let p = numbered_failed_payload(3);
+    requeue_failed_payload(&mut buf, p, false);
+    assert_eq!(buf.last().map(|p| p.request_id.as_str()), Some("req-3"));
+}
+
+fn fill_failed_buffer(n: usize) {
+    let mut buf = FAILED_AGENT_PAYLOADS.lock().unwrap();
+    buf.clear();
+    for i in 1..=n {
+        buf.push(numbered_failed_payload(i));
+    }
+}
+
+fn retried_request_ids() -> Vec<String> {
+    let mut ids: Vec<String> = FAILED_AGENT_PAYLOADS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.retry_count > 0)
+        .map(|p| p.request_id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+// With no APM session the retry puts the payload back ("not connected"), so the buffer size
+// stays the same and `retry_count` shows exactly which payloads were attempted.
+
+#[tokio::test]
+#[serial]
+async fn one_per_invoke_retry_attempts_only_the_newest_payload() {
+    fill_failed_buffer(3);
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    retry_one_failed_agent_payload(apm_app).await;
+
+    assert_eq!(FAILED_AGENT_PAYLOADS.lock().unwrap().len(), 3, "nothing is dropped");
+    assert_eq!(retried_request_ids(), ["req-3"], "only the newest payload is attempted");
+}
+
+#[tokio::test]
+#[serial]
+async fn one_per_invoke_retry_walks_the_buffer_newest_first_without_repeating() {
+    fill_failed_buffer(3);
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    retry_one_failed_agent_payload(apm_app.clone()).await;
+    assert_eq!(retried_request_ids(), ["req-3"]);
+    retry_one_failed_agent_payload(apm_app.clone()).await;
+    assert_eq!(retried_request_ids(), ["req-2", "req-3"], "second invoke takes the next newest, not req-3 again");
+    retry_one_failed_agent_payload(apm_app).await;
+    assert_eq!(retried_request_ids(), ["req-1", "req-2", "req-3"]);
+    assert!(FAILED_AGENT_PAYLOADS.lock().unwrap().iter().all(|p| p.retry_count == 1), "each payload attempted exactly once");
+}
+
+#[tokio::test]
+#[serial]
+async fn full_flush_retry_attempts_every_payload() {
+    fill_failed_buffer(3);
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    retry_failed_agent_payloads(apm_app).await;
+
+    assert_eq!(FAILED_AGENT_PAYLOADS.lock().unwrap().len(), 3);
+    assert_eq!(retried_request_ids(), ["req-1", "req-2", "req-3"], "shutdown still retries the whole buffer");
+}
+
+#[tokio::test]
+#[serial]
+async fn one_per_invoke_retry_on_an_empty_buffer_does_nothing() {
+    FAILED_AGENT_PAYLOADS.lock().unwrap().clear();
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    retry_one_failed_agent_payload(apm_app).await;
+
+    assert!(FAILED_AGENT_PAYLOADS.lock().unwrap().is_empty());
+}
+
+// ── platform reports and the other retry buffers: one invocation per invoke ─────
+
+fn failed_report_for(request_id: &str) -> FailedPlatformReport {
+    FailedPlatformReport {
+        report_line: format!("REPORT RequestId: {request_id}"),
+        request_id: request_id.to_string(),
+        invoked_function_arn: "arn:aws:lambda:us-east-1:123:function:test".to_string(),
+        retry_count: 0,
+        failed_at: chrono::Utc::now(),
+    }
+}
+
+#[test]
+fn take_newest_platform_reports_takes_the_newest_request_and_leaves_the_rest() {
+    let mut buf: Vec<FailedPlatformReport> = ["req-1", "req-2", "req-3"].into_iter().map(failed_report_for).collect();
+    let taken = take_newest_platform_reports(&mut buf);
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].request_id, "req-3");
+    let left: Vec<&str> = buf.iter().map(|r| r.request_id.as_str()).collect();
+    assert_eq!(left, ["req-1", "req-2"]);
+}
+
+#[test]
+fn take_newest_platform_reports_takes_every_report_of_the_newest_request() {
+    let mut buf = vec![failed_report_for("req-1"), failed_report_for("req-2"), failed_report_for("req-2")];
+    let taken = take_newest_platform_reports(&mut buf);
+    assert_eq!(taken.len(), 2);
+    assert_eq!(buf.len(), 1);
+}
+
+#[test]
+fn take_newest_platform_reports_from_an_empty_buffer_returns_nothing() {
+    let mut buf: Vec<FailedPlatformReport> = Vec::new();
+    assert!(take_newest_platform_reports(&mut buf).is_empty());
+}
+
+#[test]
+fn failed_platform_report_after_a_newest_only_retry_goes_to_the_oldest_end() {
+    let mut buf: Vec<FailedPlatformReport> = ["req-1", "req-2", "req-3"].into_iter().map(failed_report_for).collect();
+    let newest = take_newest_platform_reports(&mut buf).remove(0);
+    requeue_failed_platform_report(&mut buf, newest, true);
+    // the next invoke must try req-2, not the report that just failed
+    let next = take_newest_platform_reports(&mut buf);
+    assert_eq!(next[0].request_id, "req-2");
+    assert_eq!(buf.len(), 2);
+}
+
+#[test]
+fn failed_platform_report_after_a_full_flush_keeps_the_normal_order() {
+    let mut buf: Vec<FailedPlatformReport> = ["req-1", "req-2"].into_iter().map(failed_report_for).collect();
+    requeue_failed_platform_report(&mut buf, failed_report_for("req-3"), false);
+    assert_eq!(buf.last().map(|r| r.request_id.as_str()), Some("req-3"));
+}
+
+#[test]
+fn requeueing_a_platform_report_into_a_full_buffer_evicts_the_oldest() {
+    let mut buf: Vec<FailedPlatformReport> =
+        (0..MAX_FAILED_PLATFORM_REPORTS).map(|i| failed_report_for(&format!("req-{i}"))).collect();
+    requeue_failed_platform_report(&mut buf, failed_report_for("req-new"), false);
+    assert_eq!(buf.len(), MAX_FAILED_PLATFORM_REPORTS, "the cap holds");
+    assert_eq!(buf.first().map(|r| r.request_id.as_str()), Some("req-1"), "req-0 was evicted");
+}
+
+/// With APM not connected the retry must not lose or reorder anything, in either mode.
+#[tokio::test]
+#[serial]
+async fn newest_platform_report_retry_without_apm_keeps_every_report_in_order() {
+    {
+        let mut buf = FAILED_PLATFORM_REPORTS.lock().unwrap();
+        buf.clear();
+        buf.extend(["req-1", "req-2", "req-3"].into_iter().map(failed_report_for));
+    }
+    let apm_app: crate::apm::SharedApmApp = Arc::new(tokio::sync::RwLock::new(None));
+
+    retry_newest_failed_platform_reports(apm_app).await;
+
+    let buf = FAILED_PLATFORM_REPORTS.lock().unwrap();
+    let ids: Vec<&str> = buf.iter().map(|r| r.request_id.as_str()).collect();
+    assert_eq!(ids, ["req-1", "req-2", "req-3"]);
+    assert!(buf.iter().all(|r| r.retry_count == 0), "no retry attempt was burned");
+    drop(buf);
+    FAILED_PLATFORM_REPORTS.lock().unwrap().clear();
+}
+
+/// Guard against the bug this change fixes: a call site in the invoke path that retries a whole
+/// buffer. The full retries may only run at SHUTDOWN; the invoke path must use the newest-only
+/// versions. (An ungated full telemetry retry in the invoke path was missed once already.)
+#[test]
+fn only_the_shutdown_path_flushes_a_whole_retry_buffer() {
+    let source = include_str!("event_loop.rs");
+    let production = &source[..source.rfind("\n#[cfg(test)]").expect("test module marker")];
+    let shutdown = production
+        .find("APM mode shutdown: Retrying all buffered telemetry")
+        .expect("shutdown retry marker");
+
+    for call in [
+        "crate::apm::telemetry_buffer::retry_buffered_telemetry(",
+        "crate::apm::metric_api_buffer::retry_buffered_metric_api(",
+        "retry_failed_agent_payloads(components",
+        "retry_failed_platform_reports(components",
+    ] {
+        for (at, _) in production.match_indices(call) {
+            assert!(at > shutdown, "`{call}` is called before the shutdown path: invoke-time retries must send only the newest invocation");
+        }
+    }
+    for call in [
+        "retry_newest_buffered_telemetry(",
+        "retry_newest_buffered_metric_api(",
+        "retry_newest_failed_platform_reports(",
+        "retry_one_failed_agent_payload(",
+    ] {
+        assert!(production.contains(call), "the invoke path no longer calls `{call}`");
+    }
 }

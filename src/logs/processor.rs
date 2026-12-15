@@ -4,6 +4,7 @@
 
 use crate::sync_util::LockExt;
 use tracing::{debug, error, info, trace, warn};
+use crate::send::concurrent::{join_all_concurrently, BoxedFuture};
 use crate::{
     config::ExtensionConfig,
     config::deployment::DeploymentContext,
@@ -22,6 +23,7 @@ use std::{
 
 // Pre-interned attribute key constants — avoids per-record heap allocation of the same strings.
 const ATTR_LEVEL: &str = "level";
+
 const ATTR_LOG_PATTERN: &str = "newrelic.logPattern";
 const ATTR_SOURCE: &str = "newrelic.source";
 const ATTR_LOG_TYPE: &str = "_nr.logType";
@@ -118,6 +120,10 @@ impl LogType {
     }
 }
 
+/// The result of sending one log chunk: how many logs it held, and either success or the error
+/// together with the logs handed back so the caller can carry them to the next invoke.
+type ChunkOutcome = (usize, Result<(), (std::io::Error, Vec<payload::LogMessage>)>);
+
 /// The LogProcessor is responsible for handling and transforming function and extension logs.
 #[derive(Debug, Clone)]
 pub struct LogProcessor {
@@ -171,6 +177,14 @@ struct FailedLogEntry {
 
 /// Configuration constants for batching and retry logic
 const MAX_RETRIES: usize = 3;
+
+/// Log chunks whose send failed and was kept for a later retry, since startup.
+static LOG_SEND_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many log chunks have failed to send so far; compare before and after a flush.
+pub fn log_send_failure_count() -> u64 {
+    LOG_SEND_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// Per-LogType capacity. Each of Function/Platform/Extension has its own queue,
 /// so the overall cap equals `MAX_FAILED_BUFFER_PER_TYPE * 3 = 300` — preserving
 /// the original total. With per-type queues, eviction is O(1) (pop_front on the
@@ -304,6 +318,14 @@ impl RequestLogBuffer {
         self.by_request.drain().flat_map(|(_, v)| v).collect()
     }
 
+    fn has(&self, request_id: &str) -> bool {
+        self.by_request.contains_key(request_id)
+    }
+
+    fn peek(&self, request_id: &str) -> &[payload::LogMessage] {
+        self.by_request.get(request_id).map_or(&[], Vec::as_slice)
+    }
+
     #[cfg(test)]
     fn len_for(&self, request_id: &str) -> usize {
         self.by_request.get(request_id).map_or(0, Vec::len)
@@ -354,10 +376,12 @@ impl FailedBuffer {
             LogType::Extension => &mut self.extension,
         };
         if queue.len() >= MAX_FAILED_BUFFER_PER_TYPE {
-            queue.pop_front();
+            let dropped = queue.pop_front();
             warn!(
-                "failed_buffer[{:?}] at capacity ({}) — evicting oldest (FIFO)",
-                log_type, MAX_FAILED_BUFFER_PER_TYPE
+                "failed_buffer[{:?}] at capacity ({}) — dropping the oldest log (request {})",
+                log_type,
+                MAX_FAILED_BUFFER_PER_TYPE,
+                dropped.map_or("?".to_string(), |d| d.original_request_id)
             );
         }
         queue.push_back(entry);
@@ -402,6 +426,34 @@ impl FailedBuffer {
             LogType::Platform => self.platform.len(),
             LogType::Extension => self.extension.len(),
         }
+    }
+}
+
+/// Whether `log` was stamped as belonging to `request_id`.
+fn log_is_for(log: &payload::LogMessage, request_id: &str) -> bool {
+    log.attributes
+        .get(ATTR_FAAS_EXECUTION)
+        .and_then(|v| v.as_str())
+        .is_some_and(|id| id == request_id)
+}
+
+fn log_is_error(log: &payload::LogMessage) -> bool {
+    log.attributes
+        .get(ATTR_LEVEL)
+        .and_then(|v| v.as_str())
+        .is_some_and(|level| level.eq_ignore_ascii_case("ERROR"))
+}
+
+/// A log of a request that was already decided to be a short invoke: dropped, or (when the
+/// invoke recorded an error) kept only if it is an ERROR-level log.
+fn is_filtered_by_short_invoke(log: &payload::LogMessage) -> bool {
+    let Some(request_id) = log.attributes.get(ATTR_FAAS_EXECUTION).and_then(|v| v.as_str()) else {
+        return false;
+    };
+    match crate::send::short_invoke::get(request_id) {
+        Some(crate::send::short_invoke::ShortOutcome::Dropped) => true,
+        Some(crate::send::short_invoke::ShortOutcome::ErrorKept) => !log_is_error(log),
+        None => false,
     }
 }
 
@@ -492,6 +544,83 @@ impl LogProcessor {
         }
     }
 
+    /// Keep the unsent batch to `MAX_FAILED_BUFFER_PER_TYPE` logs per log type (so three times
+    /// that in total): past it, the oldest logs of that type are dropped. Not used in LMI,
+    /// whose batch is flushed by size and would lose logs in normal operation.
+    fn cap_batch_per_type(batch: &mut Vec<payload::LogMessage>) {
+        if batch.len() <= MAX_FAILED_BUFFER_PER_TYPE {
+            return;
+        }
+        const TYPES: [LogType; 3] = [LogType::Function, LogType::Platform, LogType::Extension];
+        let index = |m: &payload::LogMessage| TYPES.iter().position(|t| *t == Self::log_type_from_message(m)).unwrap_or(0);
+        let mut over = [0usize; 3];
+        for m in batch.iter() {
+            over[index(m)] += 1;
+        }
+        for (i, count) in over.iter_mut().enumerate() {
+            *count = count.saturating_sub(MAX_FAILED_BUFFER_PER_TYPE);
+            if *count > 0 {
+                warn!(
+                    "Log batch over {} {:?} logs - dropped the {} oldest",
+                    MAX_FAILED_BUFFER_PER_TYPE, TYPES[i], count
+                );
+            }
+        }
+        batch.retain(|m| {
+            let i = index(m);
+            let drop_it = over[i] > 0;
+            if drop_it {
+                over[i] -= 1;
+            }
+            !drop_it
+        });
+    }
+
+    /// Whether any log of `request_id` that is still unsent (batched or held for its
+    /// trace id) is ERROR level.
+    pub fn has_error_log_for(&self, request_id: &str) -> bool {
+        let in_batch = self
+            .log_batch
+            .lock()
+            .map(|b| b.iter().any(|l| log_is_for(l, request_id) && log_is_error(l)))
+            .unwrap_or(false);
+        in_batch
+            || self
+                .pending_logs
+                .as_ref()
+                .and_then(|p| p.lock().ok())
+                .is_some_and(|p| p.peek(request_id).iter().any(log_is_error))
+    }
+
+    /// A short invoke was decided: apply it to the logs already collected for `request_id`
+    /// (batched ones and ones held for a trace id). `errors_only` keeps its ERROR-level
+    /// logs; otherwise all of its logs are dropped. Logs that arrive later are filtered
+    /// the same way in `process_record`, through the `short_invoke` registry.
+    pub fn apply_short_invoke(&self, request_id: &str, errors_only: bool) {
+        let mut dropped = 0usize;
+        if let Ok(mut batch) = self.log_batch.lock() {
+            let before = batch.len();
+            batch.retain(|l| !log_is_for(l, request_id) || (errors_only && log_is_error(l)));
+            dropped += before - batch.len();
+        }
+        let held = self
+            .pending_logs
+            .as_ref()
+            .and_then(|p| p.lock().ok().map(|mut p| p.take(request_id)))
+            .unwrap_or_default();
+        let (kept, discarded): (Vec<_>, Vec<_>) = held.into_iter().partition(|l| errors_only && log_is_error(l));
+        dropped += discarded.len();
+        if !kept.is_empty() {
+            if let Ok(mut batch) = self.log_batch.lock() {
+                batch.extend(kept);
+            }
+        }
+        debug!(
+            "APM mode (high): short invoke {} - dropped {} log(s) (errors only kept: {})",
+            request_id, dropped, errors_only
+        );
+    }
+
     /// If `log_batch` has reached the auto-flush threshold, drain it and spawn a
     /// background task that ships the drained logs in 1 MB chunks with per-chunk
     /// retry. Shared by `process_record` (per-log push) and by bulk-insert paths
@@ -504,6 +633,15 @@ impl LogProcessor {
         const FLUSH_THRESHOLD: usize = 25;
         const LMI_FLUSH_THRESHOLD_BYTES: usize = 1_000_000;
 
+        let is_lmi = self.config.deployment.is_lmi();
+
+        // High tier: logs are never flushed on a count. They go out only with the batch an
+        // invoke starts once it is known to be long, so here the batch just stays bounded.
+        if self.config.extension.send_tier == crate::send::SendTier::High && !is_lmi {
+            Self::cap_batch_per_type(&mut self.log_batch.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            return;
+        }
+
         let logs_to_send = {
             let mut batch = self.log_batch.lock_safe();
             let should_flush = if self.config.deployment.is_lmi() {
@@ -512,12 +650,19 @@ impl LogProcessor {
             } else {
                 batch.len() >= FLUSH_THRESHOLD
             };
+            // Every mode but LMI caps the logs that stay unsent; a batch the flush takes is never cut.
             if !should_flush {
+                if !is_lmi {
+                    Self::cap_batch_per_type(&mut batch);
+                }
                 return;
             }
             // Atomically claim the flush slot; abort if another flush is already running.
             if self.is_auto_flushing.swap(true, Ordering::AcqRel) {
                 debug!("Auto-flush already in progress - skipping to prevent infinite loop");
+                if !is_lmi {
+                    Self::cap_batch_per_type(&mut batch);
+                }
                 return;
             }
             std::mem::take(&mut *batch)
@@ -552,6 +697,9 @@ impl LogProcessor {
                 );
                 if let Ok(mut batch) = self.log_batch.lock() {
                     batch.extend(logs_to_send);
+                    if !is_lmi {
+                        Self::cap_batch_per_type(&mut batch);
+                    }
                 }
                 self.is_auto_flushing.store(false, Ordering::Release);
                 return;
@@ -930,6 +1078,11 @@ impl LogProcessor {
 
             let log_message = self.apply_current_invocation_metadata(log_message, per_record_request_id.as_deref());
 
+            // High tier: a late log of a request already decided to be a short invoke.
+            if is_filtered_by_short_invoke(&log_message) {
+                return;
+            }
+
             // trace.id buffering (only when collect_trace_id is on). Hold each log under
             // its own request_id until that request's trace.id is known, then stamp + send.
             // apply_current_invocation_metadata already stamped trace.id if the request's
@@ -1110,6 +1263,45 @@ impl LogProcessor {
     fn push_to_failed_buffer(&self, entry: FailedLogEntry) {
         if let Ok(mut buf) = self.failed_logs_buffer.lock() {
             buf.push(entry);
+        }
+    }
+
+    /// Snapshot (clone, don't drain) the current `log_batch` — for a caller
+    /// that needs a write-ahead record of "what's about to be sent" *before*
+    /// handing the real send off to something that might be aborted
+    /// mid-flight (e.g. `SendScheduler`'s shared-budget bound in
+    /// `SendTier::High` — see `event_loop::spawn_log_flush`). `flush()`
+    /// itself still does the real drain (`mem::take`) at send time; this is
+    /// purely a recovery copy, not a second source of truth.
+    pub fn snapshot_batch_for_write_ahead(&self) -> Vec<payload::LogMessage> {
+        self.log_batch.lock().map(|b| b.clone()).unwrap_or_default()
+    }
+
+    /// Re-queue a batch that a caller's send was aborted before finishing —
+    /// routes through the exact same `failed_logs_buffer`/`start_invocation_retry`
+    /// path used for a real per-chunk send failure, so the next invocation's
+    /// already-existing retry pass (`start_invocation_retry`, called
+    /// unconditionally every invocation) picks it up with proper
+    /// `retry_count`/`MAX_RETRIES` handling and `original_request_id`
+    /// attribution — no new retry machinery needed.
+    pub fn requeue_aborted_batch(&self, batch: Vec<payload::LogMessage>, request_id: &str) {
+        if batch.is_empty() {
+            return;
+        }
+        warn!(
+            "APM mode (high): log flush for {} aborted at the shared runtimeDone budget — \
+             re-queuing {} log(s) for retry on the next invocation",
+            request_id,
+            batch.len()
+        );
+        for log_message in batch {
+            let entry = FailedLogEntry {
+                log_type: Self::log_type_from_message(&log_message),
+                log_message,
+                original_request_id: request_id.to_string(),
+                retry_count: 0,
+            };
+            self.push_to_failed_buffer(entry);
         }
     }
 
@@ -1553,6 +1745,15 @@ impl LogProcessor {
         }
     }
 
+    /// Whether logs for `request_id` are still held waiting for a trace.id. The
+    /// `high` tier only waits for the agent payload when this is true.
+    pub fn has_held_logs_for(&self, request_id: &str) -> bool {
+        self.pending_logs
+            .as_ref()
+            .and_then(|p| p.lock().ok())
+            .is_some_and(|p| p.has(request_id))
+    }
+
     /// Test-only: number of logs still held (not yet stamped + routed) for `request_id`.
     #[cfg(test)]
     pub(crate) fn test_pending_logs_len_for(&self, request_id: &str) -> usize {
@@ -1957,11 +2158,22 @@ impl LogProcessor {
         }
         
         let mut successful_chunks = 0;
+        let request_id = context.request_id.clone();
 
-        for chunk in chunks {
-            let chunk_len = chunk.len();
-            let request_id = context.request_id.clone();
-            match self.try_send_chunk(&client, &config, chunk, &effective_arn).await {
+        // The chunks are independent requests, so they go out together: a burst over the 1 MB
+        // chunk size costs one round trip, not one per chunk. Each result is handled afterwards,
+        // exactly as before.
+        let sends: Vec<BoxedFuture<'_, ChunkOutcome>> = chunks
+            .into_iter()
+            .map(|chunk| {
+                let chunk_len = chunk.len();
+                let (client, config, arn) = (&client, &config, &effective_arn);
+                Box::pin(async move { (chunk_len, self.try_send_chunk(client, config, chunk, arn).await) })
+                    as BoxedFuture<'_, _>
+            })
+            .collect();
+        for (chunk_len, result) in join_all_concurrently(sends).await {
+            match result {
                 Ok(()) => {
                     successful_chunks += 1;
                 },
@@ -2018,7 +2230,17 @@ impl LogProcessor {
 
         const MAX_SPLIT_DEPTH: u8 = 4;
 
-        match client.send_logs(config, &chunk, function_arn).await {
+        // APM mode (both tiers): one attempt, a failed chunk is carried to the next invoke.
+        // Keyed on the mode itself, not on `self.apm_app.is_some()`: the processor is handed an
+        // APM handle in every mode (it holds `None` when APM is off), so that check would also be
+        // true in serverless mode and turn off the retries that mode relies on.
+        let single_attempt = config.new_relic.apm_lambda_mode;
+        let sent = if single_attempt {
+            client.send_logs_once(config, &chunk, function_arn).await
+        } else {
+            client.send_logs(config, &chunk, function_arn).await
+        };
+        match sent {
             Ok(()) => Ok(()),
             Err(e) => {
                 let msg = e.to_string();
@@ -2056,6 +2278,7 @@ impl LogProcessor {
                         Err((std::io::Error::new(std::io::ErrorKind::InvalidData, msg), Vec::new()))
                     }
                     SendError::ServerExhausted { .. } | SendError::Network(_) => {
+                        LOG_SEND_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         Err((std::io::Error::new(std::io::ErrorKind::Other, msg), chunk))
                     }
                 }
@@ -2101,12 +2324,19 @@ impl LogProcessor {
             debug!("Chunking logs into {} batches (max 1MB each)", chunks.len());
         }
 
-        for chunk in chunks {
-            let dropped = chunk.len();
-            if let Err(e) = client.send_logs(config, &chunk, function_arn).await {
-                error!("Failed to send log chunk on shutdown — {} logs permanently dropped: {}", dropped, e);
-            }
-        }
+        // At shutdown there is no time to send one chunk after another: send them together.
+        let sends: Vec<BoxedFuture<'_, ()>> = chunks
+            .into_iter()
+            .map(|chunk| {
+                Box::pin(async move {
+                    let dropped = chunk.len();
+                    if let Err(e) = client.send_logs(config, &chunk, function_arn).await {
+                        error!("Failed to send log chunk on shutdown — {} logs permanently dropped: {}", dropped, e);
+                    }
+                }) as BoxedFuture<'_, ()>
+            })
+            .collect();
+        join_all_concurrently(sends).await;
     }
 
 }

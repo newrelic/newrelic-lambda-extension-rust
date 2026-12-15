@@ -74,17 +74,27 @@ fn buffered_request_ids_are_distinct_and_sorted() {
 #[serial]
 fn caps_buffer_size_by_evicting_oldest() {
     clear();
-    for _ in 0..(MAX_BUFFERED_ITEMS + 25) {
+    for i in 0..(max_buffered_items() + 25) {
         buffer_failed_telemetry(
             "metric_data".into(),
             vec![json!(null)],
-            "req".into(),
+            format!("req-{i}"),
             "run".into(),
             "host".into(),
         );
     }
-    assert_eq!(get_buffer_count(), MAX_BUFFERED_ITEMS, "must never exceed cap");
+    assert_eq!(get_buffer_count(), max_buffered_items(), "must never exceed cap");
     clear();
+}
+
+#[test]
+fn the_cap_is_40_in_the_default_tier() {
+    assert_eq!(max_buffered_items_for(crate::send::SendTier::Default), 40);
+}
+
+#[test]
+fn the_cap_is_20_in_the_high_tier() {
+    assert_eq!(max_buffered_items_for(crate::send::SendTier::High), 20);
 }
 
 #[test]
@@ -172,7 +182,7 @@ fn non_collector_error_is_not_detected_as_restart() {
 fn restart_rebuffer_respects_cap() {
     clear();
     // Fill buffer to exactly the cap via the normal path.
-    for i in 0..MAX_BUFFERED_ITEMS {
+    for i in 0..max_buffered_items() {
         buffer_failed_telemetry(
             "metric_data".into(),
             vec![json!({"seq": i})],
@@ -181,26 +191,24 @@ fn restart_rebuffer_respects_cap() {
             "host".into(),
         );
     }
-    assert_eq!(get_buffer_count(), MAX_BUFFERED_ITEMS);
+    assert_eq!(get_buffer_count(), max_buffered_items());
 
     // Simulate apply_retry_decision with RestartException — mirrors the
     // is_restart re-buffer branch in retry_buffered_telemetry.
     let err = anyhow::Error::new(CollectorError::RestartException);
-    let item = make_item();
+    // A request id not yet buffered, so the push is a new invocation over the cap.
+    let item = FailedTelemetry { request_id: "req-new".into(), ..make_item() };
     let result = apply_retry_decision(item, &err);
     assert!(result.is_some(), "RestartException must not drop the item");
 
-    // Manually push through the production re-buffer path to verify the cap.
+    // Re-buffer through the production helper to verify the cap.
     if let Ok(mut buffer) = FAILED_TELEMETRY_BUFFER.lock() {
-        if buffer.len() >= MAX_BUFFERED_ITEMS {
-            buffer.remove(0);
-        }
-        buffer.push(result.unwrap());
+        push_capped(&mut buffer, result.unwrap(), max_buffered_items());
     }
 
     assert_eq!(
         get_buffer_count(),
-        MAX_BUFFERED_ITEMS,
+        max_buffered_items(),
         "buffer must not exceed cap after re-buffering a RestartException item"
     );
     clear();
@@ -351,4 +359,226 @@ async fn retry_buffered_telemetry_covers_remaining_command_types() {
         assert_eq!(get_buffer_count(), 1, "type '{telemetry_type}' should re-buffer on failure");
         clear();
     }
+}
+
+#[test]
+fn push_capped_never_exceeds_cap_and_evicts_oldest_by_failed_at() {
+    let at = |m: i64| FailedTelemetry {
+        request_id: format!("r{m}"),
+        failed_at: chrono::Utc::now() - chrono::TimeDelta::try_minutes(m).unwrap(),
+        ..fresh_item("metric_data")
+    };
+    let mut buf = vec![at(5), at(3)];
+    // A re-buffered older item lands last but must still be the one evicted.
+    push_capped(&mut buf, at(10), 2);
+    assert_eq!(buf.len(), 2);
+    assert!(buf.iter().all(|i| i.request_id != "r10"));
+    push_capped(&mut buf, at(1), 2);
+    assert_eq!(buf.len(), 2);
+    assert!(buf.iter().all(|i| i.request_id != "r5"), "oldest evicted first");
+}
+
+// The cap counts invocations (request ids), like the agent payload buffer, so it matches the
+// breaker's 4N rule: one invoke buffers one item per telemetry type.
+fn item_of(request_id: &str, telemetry_type: &str, minutes_ago: i64) -> FailedTelemetry {
+    FailedTelemetry {
+        request_id: request_id.into(),
+        failed_at: chrono::Utc::now() - chrono::TimeDelta::try_minutes(minutes_ago).unwrap(),
+        ..fresh_item(telemetry_type)
+    }
+}
+
+const SIX_TYPES: [&str; 6] =
+    ["metric_data", "analytic_event_data", "span_event_data", "error_event_data", "error_data", "transaction_sample_data"];
+
+#[test]
+fn push_capped_counts_one_request_with_six_types_as_one() {
+    let mut buf = Vec::new();
+    for ty in SIX_TYPES {
+        push_capped(&mut buf, item_of("r1", ty, 1), 1);
+    }
+    assert_eq!(buf.len(), 6, "all six types of one request fit a cap of 1");
+}
+
+#[test]
+fn push_capped_evicts_all_items_of_the_oldest_request_together() {
+    let mut buf = Vec::new();
+    for ty in SIX_TYPES {
+        push_capped(&mut buf, item_of("old", ty, 10), 2);
+    }
+    push_capped(&mut buf, item_of("mid", "metric_data", 5), 2);
+    assert_eq!(buf.len(), 7, "two requests fit a cap of 2");
+    push_capped(&mut buf, item_of("new", "metric_data", 1), 2);
+    let ids: std::collections::BTreeSet<&str> = buf.iter().map(|i| i.request_id.as_str()).collect();
+    assert_eq!(ids, ["mid", "new"].into_iter().collect(), "every item of the oldest request goes");
+    assert_eq!(buf.len(), 2);
+}
+
+#[test]
+fn push_capped_rebuffering_a_known_request_evicts_nothing() {
+    let mut buf = vec![item_of("a", "metric_data", 5), item_of("b", "metric_data", 3)];
+    push_capped(&mut buf, item_of("a", "span_event_data", 1), 2);
+    assert_eq!(buf.len(), 3, "a known request id does not add an invocation");
+}
+
+// ── one invocation per invoke, newest first ───────────────────────────────────
+
+fn item_for(request_id: &str, telemetry_type: &str) -> FailedTelemetry {
+    let mut item = fresh_item(telemetry_type);
+    item.request_id = request_id.into();
+    item
+}
+
+/// The request ids in buffer order, oldest first.
+fn buffered_order() -> Vec<String> {
+    FAILED_TELEMETRY_BUFFER
+        .lock()
+        .map(|b| b.iter().map(|i| i.request_id.clone()).collect())
+        .unwrap_or_default()
+}
+
+fn retry_count_of(request_id: &str) -> Vec<usize> {
+    FAILED_TELEMETRY_BUFFER
+        .lock()
+        .map(|b| b.iter().filter(|i| i.request_id == request_id).map(|i| i.retry_count).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn take_newest_invocation_takes_every_type_of_the_newest_request_and_leaves_the_rest() {
+    let mut buf = vec![
+        item_for("req-1", "metric_data"),
+        item_for("req-2", "metric_data"),
+        item_for("req-3", "metric_data"),
+        item_for("req-3", "span_event_data"),
+        item_for("req-3", "error_data"),
+    ];
+    let taken = take_newest_invocation(&mut buf);
+    assert_eq!(taken.len(), 3, "all three types of the newest invocation");
+    assert!(taken.iter().all(|i| i.request_id == "req-3"));
+    let left: Vec<&str> = buf.iter().map(|i| i.request_id.as_str()).collect();
+    assert_eq!(left, ["req-1", "req-2"], "older invocations stay buffered, in order");
+}
+
+#[test]
+fn take_newest_invocation_gathers_items_of_the_newest_request_that_are_not_adjacent() {
+    // A re-buffered item of the newest request can land after another request's item.
+    let mut buf = vec![
+        item_for("req-2", "metric_data"),
+        item_for("req-3", "metric_data"),
+        item_for("req-2", "span_event_data"),
+        item_for("req-3", "span_event_data"),
+    ];
+    let taken = take_newest_invocation(&mut buf);
+    assert_eq!(taken.len(), 2);
+    assert!(taken.iter().all(|i| i.request_id == "req-3"));
+    assert_eq!(buf.len(), 2);
+    assert!(buf.iter().all(|i| i.request_id == "req-2"));
+}
+
+#[test]
+fn take_newest_invocation_from_an_empty_buffer_returns_nothing() {
+    let mut buf: Vec<FailedTelemetry> = Vec::new();
+    assert!(take_newest_invocation(&mut buf).is_empty());
+}
+
+#[test]
+fn push_capped_at_puts_the_item_at_the_oldest_end_on_request() {
+    let mut buf = vec![item_for("req-1", "metric_data"), item_for("req-2", "metric_data")];
+    push_capped_at(&mut buf, item_for("req-3", "metric_data"), 10, true);
+    assert_eq!(buf[0].request_id, "req-3", "front = oldest end");
+    let mut buf = vec![item_for("req-1", "metric_data")];
+    push_capped_at(&mut buf, item_for("req-3", "metric_data"), 10, false);
+    assert_eq!(buf.last().map(|i| i.request_id.as_str()), Some("req-3"), "default = newest end");
+}
+
+/// The invoke-time retry touches only the newest invocation. Connection refused makes every send fail,
+/// so a retry shows up as `retry_count` going up.
+#[tokio::test]
+#[serial]
+async fn newest_retry_only_touches_the_newest_invocation() {
+    clear();
+    for id in ["req-1", "req-2", "req-3"] {
+        push_item(item_for(id, "metric_data"));
+        push_item(item_for(id, "span_event_data"));
+    }
+    let client = crate::newrelic::tls_fallback::test_client();
+
+    retry_newest_buffered_telemetry(&client, "key", None, None).await;
+
+    assert_eq!(get_buffer_count(), 6, "nothing lost");
+    assert_eq!(retry_count_of("req-3"), vec![1, 1], "the newest invocation was retried (both types)");
+    assert_eq!(retry_count_of("req-2"), vec![0, 0], "an older invocation was NOT retried");
+    assert_eq!(retry_count_of("req-1"), vec![0, 0], "an older invocation was NOT retried");
+    clear();
+}
+
+/// 15th, 14th, 13th: each invoke retries the next newest, and a failed one does not block the older ones.
+#[tokio::test]
+#[serial]
+async fn newest_retry_walks_back_one_invocation_per_call() {
+    clear();
+    for id in ["req-1", "req-2", "req-3"] {
+        push_item(item_for(id, "metric_data"));
+    }
+    let client = crate::newrelic::tls_fallback::test_client();
+
+    retry_newest_buffered_telemetry(&client, "key", None, None).await; // req-3 fails
+    assert_eq!(buffered_order()[0], "req-3", "the failed invocation went to the oldest end");
+
+    retry_newest_buffered_telemetry(&client, "key", None, None).await; // now req-2
+    assert_eq!(retry_count_of("req-2"), vec![1]);
+    assert_eq!(retry_count_of("req-1"), vec![0]);
+    assert_eq!(retry_count_of("req-3"), vec![1], "req-3 was not retried a second time");
+
+    retry_newest_buffered_telemetry(&client, "key", None, None).await; // now req-1
+    assert_eq!(retry_count_of("req-1"), vec![1]);
+    assert_eq!(get_buffer_count(), 3, "nothing lost");
+    clear();
+}
+
+/// A delivered (or dropped) newest invocation leaves the older ones untouched. An unknown type is
+/// dropped without a send, which stands in for a delivered one.
+#[tokio::test]
+#[serial]
+async fn newest_retry_consumes_only_the_newest_invocation_when_it_does_not_fail() {
+    clear();
+    push_item(item_for("req-1", "metric_data"));
+    push_item(item_for("req-2", "metric_data"));
+    push_item(item_for("req-3", "not_a_real_type"));
+    let client = crate::newrelic::tls_fallback::test_client();
+
+    retry_newest_buffered_telemetry(&client, "key", None, None).await;
+
+    assert_eq!(buffered_order(), ["req-1", "req-2"], "only req-3 left the buffer");
+    assert_eq!(retry_count_of("req-1"), vec![0]);
+    assert_eq!(retry_count_of("req-2"), vec![0]);
+    clear();
+}
+
+#[tokio::test]
+#[serial]
+async fn newest_retry_on_an_empty_buffer_is_a_noop() {
+    clear();
+    let client = crate::newrelic::tls_fallback::test_client();
+    retry_newest_buffered_telemetry(&client, "key", None, None).await;
+    assert_eq!(get_buffer_count(), 0);
+}
+
+/// Shutdown keeps the full flush: every invocation is retried.
+#[tokio::test]
+#[serial]
+async fn full_retry_still_touches_every_invocation() {
+    clear();
+    for id in ["req-1", "req-2", "req-3"] {
+        push_item(item_for(id, "metric_data"));
+    }
+    let client = crate::newrelic::tls_fallback::test_client();
+
+    retry_buffered_telemetry(&client, "key", None, None).await;
+
+    for id in ["req-1", "req-2", "req-3"] {
+        assert_eq!(retry_count_of(id), vec![1], "{id} must be retried by the shutdown flush");
+    }
+    clear();
 }
