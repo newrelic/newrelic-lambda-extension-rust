@@ -85,7 +85,8 @@ def test_a_full_buffer_names_the_request_it_drops(rie: Rie) -> None:
     from test_circuit_breaker import N, fail_until_open
 
     ids = fail_until_open(rie)
-    ids += [rie.invoke() for _ in range(2 * N + 1 + 2 * N)]  # skipped, probe (fails, reopens), skipped again
+    # 3 skip windows of 2N with a failing probe between them: 6N skipped invokes, more than the 4N cap
+    ids += [rie.invoke() for _ in range(2 * N + 1 + 2 * N + 1 + 2 * N)]
     settle()
     dropped = re.findall(r"dropping \d+ (?:payload\(s\)|item\(s\)) of request ([0-9a-f-]{36}) \(the oldest\)", rie.logs())
     assert dropped, f"buffer cap is 4N={4 * N} invocations; nothing was dropped\n{rie.logs()[-3000:]}"
