@@ -290,8 +290,15 @@ In APM mode the extension can send an invocation's telemetry in one of two ways,
 | `NEW_RELIC_EXTENSION_SEND_TIER` | `default` | `default`, `high` | Send tier (see above). Case-insensitive; an unknown value logs a warning and falls back to `default`. `high` has no effect outside APM mode. |
 | `NEW_RELIC_EXTENSION_CIRCUIT_BREAKER_THRESHOLD` | `10` (`default` tier), `5` (`high` tier) | Number (min: 1) | `N`, the consecutive failures that open a breaker. The skip window is `2N` invocations and the buffer cap `3N`. An empty value uses the tier default; an invalid value logs a warning and uses the tier default; `0` is raised to `1`. |
 | `NEW_RELIC_EXTENSION_APM_SHORT_INVOKE_THRESHOLD_MS` | `0` (off) | Number (0–1000) | `high` tier only, **opt-in**. By default every invocation is sent. When set above `0`, an invocation shorter than this many milliseconds (judged from the agent's transaction duration or `platform.runtimeDone`) is treated as a short invoke: nothing is sent for it and its own data is dropped, unless it recorded an error, in which case its agent payload, report and `ERROR` logs are kept for the next long invoke. Invalid values leave it off. |
-| `NEW_RELIC_EXTENSION_APM_PAYLOAD_WINDOW_MS` | `25` | Number (0–250) | `high` tier only. Longest wait at `runtimeDone` for the invocation's own agent payload (only when its logs are held for a `trace.id`). |
-| `NEW_RELIC_EXTENSION_APM_SHUTDOWN_WAIT_MS` | `2000` | Number (0–2000) | `high` tier only. How long `SHUTDOWN` waits for sends still in flight. |
+
+**Short-invoke no-op mode (opt-in, `high` tier).** Off by default, so every invocation is sent. Set `NEW_RELIC_EXTENSION_APM_SHORT_INVOKE_THRESHOLD_MS` (1–1000) to turn it on. An invocation shorter than the threshold starts no send and does not hold `/next`. Its agent payload, platform report and logs are dropped, unless it had an error (error events in the payload, a `runtimeDone` status other than `success`, or an `ERROR` log). In that case they are kept and sent with the next longer invocation.
+
+**Other behaviour in APM mode.**
+- `default` tier uploads the agent payload as soon as it arrives instead of waiting for `platform.runtimeDone`, and sends `platform.report` in the background.
+- Logs are sent once per invocation. A failed chunk carries over to the next invocation.
+- Metric API requests are gzip-compressed, and retries and shutdown reports merge into as few requests as the 900 KB size limit allows.
+- `SHUTDOWN` runs independent sends concurrently.
+- Retry buffers are capped: 30 telemetry items (15 in `high` tier) and 100 Metric API batches.
 
 Lambda Managed Instances (LMI) have no breaker and no `high` tier.
 

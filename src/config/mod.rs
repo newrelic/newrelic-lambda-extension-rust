@@ -172,8 +172,7 @@ pub struct ExtensionSettings {
     /// completely unmodified) or `high` (the new `SendScheduler`-based path for
     /// agent payload, logs, and platform-report metrics). Dual-path by design: `default`
     /// routes through the exact pre-existing code, `high` through new code — not a
-    /// single pipeline configured by tier. See `DUAL_PATH_PLAN.md`. Read once at
-    /// startup.
+    /// single pipeline configured by tier. Read once at startup.
     pub send_tier: crate::send::SendTier,
     /// `NEW_RELIC_EXTENSION_APM_SHORT_INVOKE_THRESHOLD_MS` — `high` tier only, opt-in. By
     /// default (`0`) every invoke is sent. A customer who sets a duration makes any invocation
