@@ -408,7 +408,7 @@ impl FailedBuffer {
         let Some(newest) = self.function.back().or(self.platform.back()).or(self.extension.back()).map(|e| e.original_request_id.clone()) else {
             return (Vec::new(), Vec::new());
         };
-        let mut take = |queue: &mut VecDeque<FailedLogEntry>| -> Vec<FailedLogEntry> {
+        let take = |queue: &mut VecDeque<FailedLogEntry>| -> Vec<FailedLogEntry> {
             let (mine, rest): (Vec<_>, Vec<_>) = queue.drain(..).partition(|e| e.original_request_id == newest);
             *queue = rest.into();
             mine
