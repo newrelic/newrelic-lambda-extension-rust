@@ -60,3 +60,44 @@ def test_failed_probe_reopens_the_breaker(rie: Rie) -> None:
     rie.invoke()
     settle()
     assert len(rie.agent_posts()) == posts, "open again: the next invoke sends nothing"
+
+
+def metric_posts(rie: Rie) -> list[dict]:
+    return [r for r in rie.requests() if r["kind"] == "metric"]
+
+
+def test_metric_api_breaker_opens_after_n_reports_and_skips_exactly_2n_invokes(rie: Rie) -> None:
+    """One failed platform.report is one failure and one skipped invoke is one skip, not two."""
+    rie.mode(metric=503)
+    for _ in range(N):
+        rie.invoke(report=True)
+    settle()
+    assert re.search(rf"MetricApi opened after {N} consecutive failures", rie.logs()), rie.logs()[-3000:]
+    opened_at = len(metric_posts(rie))  # N report sends plus the one-per-invoke buffer retries
+
+    for _ in range(2 * N - 1):
+        rie.invoke(report=True)
+    settle()
+    assert len(metric_posts(rie)) == opened_at, "nothing is sent for the first 2N-1 invokes while open"
+
+    rie.mode(metric=202)
+    rie.invoke(report=True)  # the 2N-th invoke is still skipped: skips are counted per invoke
+    settle()
+    assert "MetricApi closed" not in rie.logs(), "the probe must wait for the 2N+1th invoke"
+    rie.invoke(report=True)
+    settle()
+    assert "MetricApi closed: retry succeeded" in rie.logs(), rie.logs()[-3000:]
+
+
+def test_metric_api_probe_that_fails_reopens_for_another_full_2n_wait(rie: Rie) -> None:
+    rie.mode(metric=503)
+    for _ in range(N + 2 * N):
+        rie.invoke(report=True)
+    rie.invoke(report=True)  # the probe, still failing
+    settle()
+    assert "MetricApi reopened: retry failed" in rie.logs(), rie.logs()[-3000:]
+    posts = len(metric_posts(rie))
+    for _ in range(2 * N):
+        rie.invoke(report=True)
+    settle()
+    assert len(metric_posts(rie)) == posts, "a failed probe restarts the whole 2N wait"
