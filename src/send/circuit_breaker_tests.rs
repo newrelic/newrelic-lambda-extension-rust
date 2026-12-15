@@ -202,3 +202,55 @@ fn the_tier_sets_the_default_threshold_and_the_variable_still_overrides_it() {
         None => std::env::remove_var(CIRCUIT_BREAKER_THRESHOLD_ENV_VAR),
     }
 }
+
+// --- a probe's result counts once ---
+
+#[test]
+fn a_probe_result_recorded_again_after_the_breaker_closed_is_ignored() {
+    let b = ConsecutiveFailureBreaker::new(2);
+    fail_n(&b, SendKind::ApmCollector, 2);
+    for _ in 0..4 {
+        assert!(b.allow_send(SendKind::ApmCollector).is_none());
+    }
+    assert_eq!(b.allow_send(SendKind::ApmCollector), Some(SendPermit::Probe));
+    b.record_result(SendKind::ApmCollector, SendPermit::Probe, SendOutcome::Success);
+    assert_eq!(b.state(SendKind::ApmCollector), BreakerState::Closed);
+
+    // A second upload of the same invoke reports against the same permit.
+    b.record_result(SendKind::ApmCollector, SendPermit::Probe, SendOutcome::Failure);
+    b.record_result(SendKind::ApmCollector, SendPermit::Normal, SendOutcome::Failure);
+
+    assert_eq!(b.state(SendKind::ApmCollector), BreakerState::Closed, "one real failure of N=2 must not open it");
+}
+
+#[test]
+fn a_probe_result_recorded_again_after_the_breaker_reopened_does_not_restart_the_wait() {
+    let b = ConsecutiveFailureBreaker::new(1);
+    fail_n(&b, SendKind::Logs, 1);
+    for _ in 0..2 {
+        assert!(b.allow_send(SendKind::Logs).is_none());
+    }
+    assert_eq!(b.allow_send(SendKind::Logs), Some(SendPermit::Probe));
+    b.record_result(SendKind::Logs, SendPermit::Probe, SendOutcome::Failure);
+    assert!(b.allow_send(SendKind::Logs).is_none(), "skip 1 of 2N");
+
+    b.record_result(SendKind::Logs, SendPermit::Probe, SendOutcome::Failure); // stale duplicate
+
+    assert!(b.allow_send(SendKind::Logs).is_none(), "skip 2 of 2N");
+    assert_eq!(b.allow_send(SendKind::Logs), Some(SendPermit::Probe), "the wait was not restarted");
+}
+
+#[test]
+fn an_unsettled_probe_blocks_every_other_send_until_it_is_released() {
+    let b = ConsecutiveFailureBreaker::new(1);
+    fail_n(&b, SendKind::MetricApi, 1);
+    for _ in 0..2 {
+        b.allow_send(SendKind::MetricApi);
+    }
+    let probe = b.allow_send(SendKind::MetricApi).expect("the probe");
+    for _ in 0..5 {
+        assert!(b.allow_send(SendKind::MetricApi).is_none(), "HalfOpen refuses all but the probe");
+    }
+    b.release_probe(SendKind::MetricApi, probe);
+    assert!(b.allow_send(SendKind::MetricApi).is_some(), "released: offered again");
+}

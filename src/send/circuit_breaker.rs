@@ -181,6 +181,9 @@ impl CircuitBreaker for ConsecutiveFailureBreaker {
         match (entry.state, outcome) {
             // A send started while Closed finished late: only the probe decides HalfOpen.
             (BreakerState::HalfOpen, _) if permit != SendPermit::Probe => {}
+            // The probe settles once; a second result against the same permit (an invoke that
+            // uploads in two chunks) is not a new failure or a new success.
+            (BreakerState::Closed, _) if permit == SendPermit::Probe => {}
             (BreakerState::Closed, SendOutcome::Success) => {
                 entry.failures = 0;
             }
