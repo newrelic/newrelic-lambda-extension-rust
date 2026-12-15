@@ -88,13 +88,13 @@ fn caps_buffer_size_by_evicting_oldest() {
 }
 
 #[test]
-fn the_cap_is_30_in_the_default_tier() {
-    assert_eq!(max_buffered_items_for(crate::send::SendTier::Default), 30);
+fn the_cap_is_40_in_the_default_tier() {
+    assert_eq!(max_buffered_items_for(crate::send::SendTier::Default), 40);
 }
 
 #[test]
-fn the_cap_is_15_in_the_high_tier() {
-    assert_eq!(max_buffered_items_for(crate::send::SendTier::High), 15);
+fn the_cap_is_20_in_the_high_tier() {
+    assert_eq!(max_buffered_items_for(crate::send::SendTier::High), 20);
 }
 
 #[test]
@@ -379,7 +379,7 @@ fn push_capped_never_exceeds_cap_and_evicts_oldest_by_failed_at() {
 }
 
 // The cap counts invocations (request ids), like the agent payload buffer, so it matches the
-// breaker's 3N rule: one invoke buffers one item per telemetry type.
+// breaker's 4N rule: one invoke buffers one item per telemetry type.
 fn item_of(request_id: &str, telemetry_type: &str, minutes_ago: i64) -> FailedTelemetry {
     FailedTelemetry {
         request_id: request_id.into(),

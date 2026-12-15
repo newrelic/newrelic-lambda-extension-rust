@@ -254,3 +254,62 @@ fn an_unsettled_probe_blocks_every_other_send_until_it_is_released() {
     b.release_probe(SendKind::MetricApi, probe);
     assert!(b.allow_send(SendKind::MetricApi).is_some(), "released: offered again");
 }
+
+// --- skip window ---
+
+fn with_skip_env<T>(value: Option<&str>, run: impl FnOnce() -> T) -> T {
+    let saved = std::env::var(SKIP_WINDOW_ENV_VAR).ok();
+    match value {
+        Some(v) => std::env::set_var(SKIP_WINDOW_ENV_VAR, v),
+        None => std::env::remove_var(SKIP_WINDOW_ENV_VAR),
+    }
+    let result = run();
+    match saved {
+        Some(v) => std::env::set_var(SKIP_WINDOW_ENV_VAR, v),
+        None => std::env::remove_var(SKIP_WINDOW_ENV_VAR),
+    }
+    result
+}
+
+#[test]
+#[serial]
+fn the_skip_window_defaults_to_30_invokes_in_the_default_tier_and_15_in_the_high_tier() {
+    with_skip_env(None, || {
+        assert_eq!(ConsecutiveFailureBreaker::for_tier(crate::send::SendTier::Default).skip_window(), 30);
+        assert_eq!(ConsecutiveFailureBreaker::for_tier(crate::send::SendTier::High).skip_window(), 15);
+    });
+}
+
+#[test]
+#[serial]
+fn the_skip_variable_sets_the_window_and_a_bad_value_uses_the_tier_default() {
+    let window = |value| with_skip_env(Some(value), || ConsecutiveFailureBreaker::for_tier(crate::send::SendTier::High).skip_window());
+    assert_eq!(window("4"), 4);
+    assert_eq!(window(" 7 "), 7);
+    assert_eq!(window("0"), 1, "0 is raised to 1");
+    assert_eq!(window(""), 15, "empty uses the tier default");
+    assert_eq!(window("abc"), 15, "invalid uses the tier default");
+    assert_eq!(window("-3"), 15);
+}
+
+#[test]
+fn an_open_breaker_skips_exactly_the_configured_window_then_probes() {
+    let b = ConsecutiveFailureBreaker::new(2).with_skip_window(3);
+    fail_n(&b, SendKind::ApmCollector, 2);
+    for skipped in 1..=3 {
+        assert!(b.allow_send(SendKind::ApmCollector).is_none(), "skip {skipped} of 3");
+    }
+    assert_eq!(b.allow_send(SendKind::ApmCollector), Some(SendPermit::Probe));
+}
+
+#[test]
+fn a_released_probe_keeps_the_configured_window_already_skipped() {
+    let b = ConsecutiveFailureBreaker::new(1).with_skip_window(3);
+    fail_n(&b, SendKind::Logs, 1);
+    for _ in 0..3 {
+        b.allow_send(SendKind::Logs);
+    }
+    let probe = b.allow_send(SendKind::Logs).expect("the probe");
+    b.release_probe(SendKind::Logs, probe);
+    assert!(b.allow_send(SendKind::Logs).is_some(), "offered again at once");
+}

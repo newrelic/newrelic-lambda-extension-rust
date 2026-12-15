@@ -9,7 +9,8 @@ from test_error_handling import settle
 from test_tiers import HIGH
 
 THRESHOLD = "NEW_RELIC_EXTENSION_CIRCUIT_BREAKER_THRESHOLD"
-TIER = "NEW_RELIC_EXTENSION_SEND_TIER"
+SKIP = "NEW_RELIC_EXTENSION_CIRCUIT_BREAKER_SKIP_INVOKES"
+TIER = "NEW_RELIC_EXTENSION_MODE"
 
 
 def failures_to_open(rie: Rie, limit: int) -> int:
@@ -32,6 +33,23 @@ def failures_to_open(rie: Rie, limit: int) -> int:
 ], indirect=["rie"])
 def test_breaker_threshold_value(rie: Rie, expected: int) -> None:
     assert failures_to_open(rie, limit=13) == expected
+
+
+@pytest.mark.parametrize("rie,expected", [
+    ({"env": {SKIP: "2"}}, 2),
+    ({"env": {SKIP: "0"}}, 1),                 # raised to 1
+    ({"env": {SKIP: ""}}, 30),                 # empty = unset = the default tier's 30
+    ({"env": {SKIP: "abc"}}, 30),              # invalid: warns, then the default tier's 30
+], indirect=["rie"])
+def test_breaker_skip_window_value(rie: Rie, expected: int) -> None:
+    failures_to_open(rie, limit=13)
+    for _ in range(expected + 3):
+        rie.invoke()
+        found = re.search(r"half-open: (\d+) invocations skipped", rie.logs())
+        if found:
+            assert int(found.group(1)) == expected
+            return
+    raise AssertionError(f"the breaker never probed after {expected + 3} more invokes")
 
 
 @configured({THRESHOLD: "abc"})

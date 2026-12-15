@@ -29,7 +29,7 @@ fn max_buffered_items() -> usize {
 
 /// Push `item`, then, if more than `cap` request ids are buffered, drop every item of the oldest
 /// one (by `failed_at`). The cap counts invocations like the agent payload buffer, so it matches
-/// the breaker's 3N rule. Used by both the fresh-failure and re-buffer paths.
+/// the breaker's 4N rule. Used by both the fresh-failure and re-buffer paths.
 fn push_capped(buffer: &mut Vec<FailedTelemetry>, item: FailedTelemetry, cap: usize) {
     push_capped_at(buffer, item, cap, false);
 }

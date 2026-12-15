@@ -211,12 +211,12 @@ fn retry_after_gates_send_and_rebuffers() {
 #[serial]
 fn caps_buffer_size_by_evicting_oldest() {
     clear();
-    for _ in 0..(MAX_BUFFERED_BATCHES + 50) {
+    for _ in 0..(max_buffered_batches() + 50) {
         buffer_failed_metric_api(vec![json!({"name": "x"})], "https://m".into(), None);
     }
     assert_eq!(
         get_metric_api_buffer_count(),
-        MAX_BUFFERED_BATCHES,
+        max_buffered_batches(),
         "buffer must never exceed the cap"
     );
     clear();
@@ -634,4 +634,18 @@ async fn full_retry_still_sends_every_batch() {
 
     assert_eq!(get_metric_api_buffer_count(), 0, "the shutdown flush sends everything");
     clear();
+}
+
+#[test]
+#[serial]
+fn the_cap_is_the_same_as_the_agent_payload_buffer() {
+    let saved = std::env::var("NEW_RELIC_EXTENSION_MODE").ok();
+    std::env::remove_var("NEW_RELIC_EXTENSION_MODE");
+    assert_eq!(max_buffered_batches(), 40, "default tier: 4N with N=10");
+    std::env::set_var("NEW_RELIC_EXTENSION_MODE", "high");
+    assert_eq!(max_buffered_batches(), 20, "high tier: 4N with N=5");
+    match saved {
+        Some(v) => std::env::set_var("NEW_RELIC_EXTENSION_MODE", v),
+        None => std::env::remove_var("NEW_RELIC_EXTENSION_MODE"),
+    }
 }

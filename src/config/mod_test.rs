@@ -2106,14 +2106,14 @@ fn test_high_tier_turns_pipeline_flush_off_and_default_tier_keeps_it() {
     // The high tier waits for its sends before /next; a pipelined flush would skip that wait.
     with_full_clean_env(|| {
         env::set_var("NEW_RELIC_EXTENSION_PIPELINE_FLUSH", "true");
-        env::set_var("NEW_RELIC_EXTENSION_SEND_TIER", "high");
+        env::set_var("NEW_RELIC_EXTENSION_MODE", "high");
         assert!(ExtensionConfig::from_env().extension.pipeline_flush, "serverless mode ignores the tier and keeps it");
         env::set_var("NEW_RELIC_APM_LAMBDA_MODE", "true");
         assert!(!ExtensionConfig::from_env().extension.pipeline_flush, "high tier forces it off");
-        env::set_var("NEW_RELIC_EXTENSION_SEND_TIER", "default");
+        env::set_var("NEW_RELIC_EXTENSION_MODE", "default");
         assert!(ExtensionConfig::from_env().extension.pipeline_flush, "default tier keeps it");
         env::remove_var("NEW_RELIC_APM_LAMBDA_MODE");
-        env::remove_var("NEW_RELIC_EXTENSION_SEND_TIER");
+        env::remove_var("NEW_RELIC_EXTENSION_MODE");
         env::remove_var("NEW_RELIC_EXTENSION_PIPELINE_FLUSH");
     });
 }
@@ -2122,12 +2122,12 @@ fn test_high_tier_turns_pipeline_flush_off_and_default_tier_keeps_it() {
 #[serial]
 fn test_high_tier_is_apm_only() {
     with_full_clean_env(|| {
-        env::set_var("NEW_RELIC_EXTENSION_SEND_TIER", "high");
+        env::set_var("NEW_RELIC_EXTENSION_MODE", "high");
         assert_eq!(ExtensionConfig::from_env().extension.send_tier, crate::send::SendTier::Default, "serverless ignores high");
         env::set_var("NEW_RELIC_APM_LAMBDA_MODE", "true");
         assert_eq!(ExtensionConfig::from_env().extension.send_tier, crate::send::SendTier::High, "APM keeps high");
         env::remove_var("NEW_RELIC_APM_LAMBDA_MODE");
-        env::remove_var("NEW_RELIC_EXTENSION_SEND_TIER");
+        env::remove_var("NEW_RELIC_EXTENSION_MODE");
     });
 }
 
@@ -2139,12 +2139,12 @@ fn test_apm_mode_ignores_http_and_data_collection_timeouts_in_both_tiers() {
         env::set_var("NEW_RELIC_HTTP_TIMEOUT", "3000");
         env::set_var("NEW_RELIC_APM_LAMBDA_MODE", "true");
         for tier in ["default", "high"] {
-            env::set_var("NEW_RELIC_EXTENSION_SEND_TIER", tier);
+            env::set_var("NEW_RELIC_EXTENSION_MODE", tier);
             let config = ExtensionConfig::from_env();
             assert_eq!(config.new_relic.data_collection_timeout, None, "{tier}");
             assert_eq!(config.new_relic.http_timeout, None, "{tier}");
         }
-        env::remove_var("NEW_RELIC_EXTENSION_SEND_TIER");
+        env::remove_var("NEW_RELIC_EXTENSION_MODE");
         env::remove_var("NEW_RELIC_APM_LAMBDA_MODE");
         env::remove_var("NEW_RELIC_HTTP_TIMEOUT");
         env::remove_var("NEW_RELIC_DATA_COLLECTION_TIMEOUT");

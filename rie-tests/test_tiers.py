@@ -5,7 +5,7 @@ import time
 from conftest import Rie, configured
 
 N = 3
-HIGH = {"NEW_RELIC_EXTENSION_SEND_TIER": "high"}  # the short-invoke threshold stays at its default (off)
+HIGH = {"NEW_RELIC_EXTENSION_MODE": "high"}  # the short-invoke threshold stays at its default (off)
 
 
 def step(rie: Rie, ids: list[str]) -> list[str]:

@@ -5518,6 +5518,11 @@ fn breaker_n() -> u32 {
     DEFAULT_BREAKER.threshold()
 }
 
+/// Invocations the shared breaker skips while open before it probes.
+fn breaker_skip() -> u32 {
+    DEFAULT_BREAKER.skip_window()
+}
+
 /// Bring the default-tier breaker for `kind` back to Closed with no failures counted, from any
 /// state. A Closed breaker can still carry an earlier test's failures; a success clears them.
 fn force_default_breaker_closed(kind: crate::send::SendKind) {
@@ -5595,13 +5600,13 @@ async fn default_breaker_closed_follows_the_breaker_state() {
 
 #[tokio::test]
 #[serial]
-async fn default_breaker_probes_after_2n_skipped_invocations() {
+async fn default_breaker_probes_after_the_skip_window() {
     use crate::send::{BreakerState, CircuitBreaker};
     let kind = crate::send::SendKind::MetricApi;
     force_default_breaker_closed(kind);
     fail_default_breaker(kind, breaker_n());
 
-    for _ in 0..(2 * breaker_n()) {
+    for _ in 0..(breaker_skip()) {
         assert!(DEFAULT_BREAKER.allow_send(kind).is_none(), "skipped while open");
     }
     assert!(DEFAULT_BREAKER.allow_send(kind).is_some(), "the probe after 2N skips");
@@ -5712,9 +5717,9 @@ async fn default_tier_does_not_send_while_the_collector_breaker_is_open() {
     let mut skipped = 0;
     while DEFAULT_BREAKER.allow_send(collector).is_none() {
         skipped += 1;
-        assert!(skipped <= 2 * breaker_n(), "the probe never came");
+        assert!(skipped <= breaker_skip(), "the probe never came");
     }
-    assert_eq!(skipped, 2 * breaker_n() - 1);
+    assert_eq!(skipped, breaker_skip() - 1);
 
     REQUEST_DATA.remove(request_id);
     clear_high_tier_state();
@@ -5728,7 +5733,7 @@ async fn default_tier_gives_back_a_probe_when_nothing_is_sent() {
     let collector = SendKind::ApmCollector;
     force_default_breaker_closed(collector);
     fail_default_breaker(collector, breaker_n());
-    for _ in 0..(2 * breaker_n()) {
+    for _ in 0..(breaker_skip()) {
         assert!(DEFAULT_BREAKER.allow_send(collector).is_none());
     }
 
@@ -5983,9 +5988,9 @@ async fn default_tier_uses_one_logs_breaker_invoke_per_invoke() {
     let mut skipped = 0;
     while DEFAULT_BREAKER.allow_send(logs).is_none() {
         skipped += 1;
-        assert!(skipped <= 2 * breaker_n(), "the probe never came");
+        assert!(skipped <= breaker_skip(), "the probe never came");
     }
-    assert_eq!(skipped, 2 * breaker_n() - 1);
+    assert_eq!(skipped, breaker_skip() - 1);
 
     REQUEST_DATA.remove(request_id);
     force_default_breaker_closed(logs);
@@ -5998,7 +6003,7 @@ async fn default_tier_gives_back_a_logs_probe_when_there_is_nothing_to_flush() {
     let logs = SendKind::Logs;
     force_default_breaker_closed(logs);
     fail_default_breaker(logs, breaker_n());
-    for _ in 0..(2 * breaker_n()) {
+    for _ in 0..(breaker_skip()) {
         assert!(DEFAULT_BREAKER.allow_send(logs).is_none());
     }
 
@@ -6059,7 +6064,7 @@ async fn high_tier_empty_log_flush_does_not_settle_the_probe() {
     let _ = SEND_SCHEDULER.resolve_pending_no_abort(kind).await;
     force_default_breaker_closed(kind);
     fail_default_breaker(kind, breaker_n());
-    for _ in 0..(2 * breaker_n()) {
+    for _ in 0..(breaker_skip()) {
         let _ = DEFAULT_BREAKER.allow_send(kind);
     }
     let log_processor = make_noop_log_processor_serverless(Arc::new(config::ExtensionConfig::default()));

@@ -92,11 +92,11 @@ pub static FAILED_AGENT_PAYLOADS: once_cell::sync::Lazy<Arc<Mutex<Vec<FailedAgen
     once_cell::sync::Lazy::new(|| Arc::new(Mutex::new(Vec::new())));
 
 /// Max buffered invocations (distinct request ids, each possibly many chunks) = the circuit
-/// breaker's **3N** buffer cap, derived once from `NEW_RELIC_EXTENSION_SEND_TIER`: high tier
-/// `N=5 → 3N=15`, default tier `N=10 → 3N=30`. When full, every payload of the oldest
+/// breaker's **4N** buffer cap, derived once from `NEW_RELIC_EXTENSION_MODE`: high tier
+/// `N=5 → 4N=20`, default tier `N=10 → 4N=40`. When full, every payload of the oldest
 /// invocation is evicted (and counted), so a long disconnected period on a busy function
 /// can't grow unbounded. (Was a flat 500 payloads before the invocation-count breaker model;
-/// the per-tier 3N cap replaces it so the buffer matches the breaker's lifecycle.)
+/// the per-tier 4N cap replaces it so the buffer matches the breaker's lifecycle.)
 static MAX_FAILED_AGENT_PAYLOADS: once_cell::sync::Lazy<usize> = once_cell::sync::Lazy::new(|| {
     crate::send::circuit_breaker::buffer_cap_for(crate::send::SendTier::from_env())
 });
@@ -432,7 +432,7 @@ static SEND_SCHEDULER: once_cell::sync::Lazy<crate::send::SendScheduler> =
     once_cell::sync::Lazy::new(|| crate::send::SendScheduler::new(DEFAULT_BREAKER.clone()));
 
 /// The process-wide breaker, one state per endpoint, used by both tiers (`SEND_SCHEDULER` holds
-/// it too). N follows the configured tier: high 5, default 10 (open for 2N invokes).
+/// it too). Follows the configured tier: high opens after 5 failures and skips 15 invokes, default after 10 and 30.
 pub(crate) static DEFAULT_BREAKER: once_cell::sync::Lazy<std::sync::Arc<crate::send::ConsecutiveFailureBreaker>> =
     once_cell::sync::Lazy::new(|| {
         std::sync::Arc::new(crate::send::ConsecutiveFailureBreaker::for_tier(crate::send::SendTier::from_env()))
@@ -2408,7 +2408,7 @@ async fn process_apm_request_default(
 ) {
     use crate::send::CircuitBreaker;
     let collector = crate::send::SendKind::ApmCollector;
-    // One check per invocation: false while open, true for the single retry after 2N.
+    // One check per invocation: false while open, true for the single retry after the skip window.
     let collector_permit = DEFAULT_BREAKER.allow_send(collector);
     let breaker_allows = collector_permit.is_some();
     let breaker_resolved = std::sync::atomic::AtomicBool::new(false);

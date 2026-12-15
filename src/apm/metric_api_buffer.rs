@@ -24,7 +24,10 @@ const MAX_RETRY_ATTEMPTS: usize = 10;
 const MAX_AGE_MINUTES: i64 = 60;
 /// Hard cap on buffered batches to bound memory during a sustained Metric API
 /// failure on a high-traffic function. When full, the oldest batch is evicted.
-const MAX_BUFFERED_BATCHES: usize = 100;
+/// The same cap as the agent payload buffer: 40 in the default tier, 20 in the high tier.
+fn max_buffered_batches() -> usize {
+    crate::send::circuit_breaker::buffer_cap_for(crate::send::SendTier::from_env())
+}
 
 /// A platform-metric batch that failed to send and must be retried.
 #[derive(Debug, Clone)]
@@ -60,7 +63,7 @@ pub fn buffer_failed_metric_api(metrics: Vec<Value>, endpoint: String, retry_aft
     };
     if let Ok(mut buffer) = FAILED_METRIC_API_BUFFER.lock() {
         // Bound memory: evict oldest if at capacity (prefer keeping fresher metrics).
-        push_capped(&mut buffer, item, MAX_BUFFERED_BATCHES);
+        push_capped(&mut buffer, item, max_buffered_batches());
         debug!(
             "APM mode: Buffered failed platform metrics (total buffered: {})",
             buffer.len()
@@ -288,7 +291,7 @@ fn re_buffer(item: FailedMetricApi) {
 
 fn re_buffer_at(item: FailedMetricApi, to_oldest_end: bool) {
     if let Ok(mut buffer) = FAILED_METRIC_API_BUFFER.lock() {
-        push_capped_at(&mut buffer, item, MAX_BUFFERED_BATCHES, to_oldest_end);
+        push_capped_at(&mut buffer, item, max_buffered_batches(), to_oldest_end);
     }
 }
 

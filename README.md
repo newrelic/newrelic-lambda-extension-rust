@@ -281,14 +281,14 @@ In APM mode the extension can send an invocation's telemetry in one of two ways,
 - **`default` tier** (default): the invocation's own data is sent during that invocation, before the extension returns control to Lambda.
 - **`high` tier** (APM mode only): an invocation's data is sent during the *next* invocation, in parallel with that invocation's handler, instead of after the handler of its own invocation.
 
-**Circuit breaker.** Each endpoint (APM collector, Metric API, Logs) has its own breaker. After `N` consecutive failed sends it opens and skips sends for `2N` invocations; the data is buffered instead. The next invocation then makes one probe send: if it succeeds the breaker closes and the buffers drain, if it fails the breaker reopens. Cooldowns count **invocations, not time**, because a Lambda sandbox is frozen between invocations.
+**Circuit breaker.** Each endpoint (APM collector, Metric API, Logs) has its own breaker. After 10 consecutive failed sends (5 in the `high` tier) it opens and skips sends for the next 30 invocations (15 in the `high` tier); the data is buffered instead. The next invocation then makes one probe send: if it succeeds the breaker closes and the buffers drain, if it fails the breaker reopens. Cooldowns count **invocations, not time**, because a Lambda sandbox is frozen between invocations.
 
-**Retries and buffers.** While a breaker is closed, each retry buffer (agent payloads, per-type telemetry, Metric API batches, platform reports) retries its newest entry once per invocation, never in the invocation that failed. A retry that fails again goes to the oldest end of its buffer so one bad entry cannot block the rest. The agent payload and telemetry buffers hold at most `3N` invocations; when full, the oldest invocation is dropped and the log names its request id (`dropping … of request <id> (the oldest) …`).
+**Retries and buffers.** While a breaker is closed, each retry buffer (agent payloads, per-type telemetry, Metric API batches, platform reports) retries its newest entry once per invocation, never in the invocation that failed. A retry that fails again goes to the oldest end of its buffer so one bad entry cannot block the rest. The agent payload, telemetry and Metric API buffers hold at most 40 invocations (20 in the `high` tier); when full, the oldest invocation is dropped and the log names its request id (`dropping … of request <id> (the oldest) …`).
 
 | Environment variable | Default value | Options | Description |
 |--------|-----------|-------------|-------------|
-| `NEW_RELIC_EXTENSION_SEND_TIER` | `default` | `default`, `high` | Send tier (see above). Case-insensitive; an unknown value logs a warning and falls back to `default`. `high` has no effect outside APM mode. |
-| `NEW_RELIC_EXTENSION_CIRCUIT_BREAKER_THRESHOLD` | `10` (`default` tier), `5` (`high` tier) | Number (min: 1) | `N`, the consecutive failures that open a breaker. The skip window is `2N` invocations and the buffer cap `3N`. An empty value uses the tier default; an invalid value logs a warning and uses the tier default; `0` is raised to `1`. |
+| `NEW_RELIC_EXTENSION_MODE` | `default` | `default`, `high` | Send tier (see above). Case-insensitive; an unknown value logs a warning and falls back to `default`. `high` has no effect outside APM mode. |
+| `NEW_RELIC_EXTENSION_CIRCUIT_BREAKER_SKIP_INVOKES` | `30` (`default` tier), `15` (`high` tier) | Number (min: 1) | How many invocations an open breaker skips before it makes one probe send. An empty or invalid value uses the tier default; `0` is raised to `1`. |
 | `NEW_RELIC_EXTENSION_APM_SHORT_INVOKE_THRESHOLD_MS` | `0` (off) | Number (0–1000) | `high` tier only, **opt-in**. By default every invocation is sent. When set above `0`, an invocation shorter than this many milliseconds (judged from the agent's transaction duration or `platform.runtimeDone`) is treated as a short invoke: nothing is sent for it and its own data is dropped, unless it recorded an error, in which case its agent payload, report and `ERROR` logs are kept for the next long invoke. Invalid values leave it off. |
 
 **Short-invoke no-op mode (opt-in, `high` tier).** Off by default, so every invocation is sent. Set `NEW_RELIC_EXTENSION_APM_SHORT_INVOKE_THRESHOLD_MS` (1–1000) to turn it on. An invocation shorter than the threshold starts no send and does not hold `/next`. Its agent payload, platform report and logs are dropped, unless it had an error (error events in the payload, a `runtimeDone` status other than `success`, or an `ERROR` log). In that case they are kept and sent with the next longer invocation.
@@ -303,10 +303,10 @@ Retry buffers are capped. When one is full, the oldest entry is dropped.
 
 | Buffer | Holds | Capacity |
 |--------|-------|----------|
-| Agent payloads | Failed APM agent payloads | `3N` invocations: 30 (`default`), 15 (`high`) |
-| Telemetry | Failed per-type telemetry | `3N` invocations: 30 (`default`), 15 (`high`) |
+| Agent payloads | Failed APM agent payloads | 40 invocations (`default`), 20 (`high`) |
+| Telemetry | Failed per-type telemetry | 40 invocations (`default`), 20 (`high`) |
 | Platform reports | Failed `platform.report` lines | 100 reports, then dropped after the retry limit |
-| Metric API | Failed metric batches | 100 batches |
+| Metric API | Failed metric batches | 40 batches (`default`), 20 (`high`) |
 | Logs | Failed log entries | 100 per type (function, platform, extension), dropped after 3 retries |
 
 Lambda Managed Instances (LMI) have no breaker and no `high` tier.

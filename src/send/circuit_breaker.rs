@@ -15,9 +15,9 @@
 //! Cooldown is counted in **invocations, not wall-clock time** — deliberately,
 //! because the Lambda sandbox freezes between invokes, so a time-based cooldown
 //! would measure only active (unfrozen) time. Per-tier numbers:
-//!   - default tier: `N = 10` → open `2N = 20` → buffer cap `3N = 30`
-//!   - high tier:    `N = 5`  → open `2N = 10` → buffer cap `3N = 15`
-//! Only `N` is configured; `2N`/`3N` derive from it. (The `3N` buffer itself
+//!   - default tier: `N = 10` → skip 30 invocations → buffer cap `4N = 40`
+//!   - high tier:    `N = 5`  → skip 15 invocations → buffer cap `4N = 20`
+//! The skip window is set by `NEW_RELIC_EXTENSION_CIRCUIT_BREAKER_SKIP_INVOKES`; the `4N` cap derives from `N`. (The `4N` buffer itself
 //! lives in the send path, not here — this file is only the breaker state
 //! machine: it decides *whether to attempt* a send.)
 
@@ -99,6 +99,8 @@ pub struct ConsecutiveFailureBreaker {
     /// `N`: consecutive failures before Open. The open window is `2N`
     /// invocations (derived).
     threshold: u32,
+    /// Invocations skipped while Open before the probe. `2N` unless set otherwise.
+    skip_window: u32,
     state: Mutex<HashMap<SendKind, KindState>>,
 }
 
@@ -107,10 +109,18 @@ impl ConsecutiveFailureBreaker {
     /// derives from it. Each `SendKind` starts `Closed` lazily on first lookup.
     pub fn new(threshold: u32) -> Self {
         // A zero threshold would open immediately and never recover; clamp to 1.
+        let threshold = threshold.max(1);
         Self {
-            threshold: threshold.max(1),
+            threshold,
+            skip_window: threshold.saturating_mul(2),
             state: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Set the number of invocations skipped while Open (at least 1).
+    pub fn with_skip_window(mut self, skip_window: u32) -> Self {
+        self.skip_window = skip_window.max(1);
+        self
     }
 
     /// Build from `NEW_RELIC_EXTENSION_CIRCUIT_BREAKER_THRESHOLD`, falling back
@@ -123,10 +133,16 @@ impl ConsecutiveFailureBreaker {
 
     /// Build with the tier's default `N` (high 5, default 10), overridable by the env var.
     pub fn for_tier(tier: super::SendTier) -> Self {
-        Self::from_env(match tier {
-            super::SendTier::High => DEFAULT_THRESHOLD_HIGH,
-            super::SendTier::Default => DEFAULT_THRESHOLD_DEFAULT,
-        })
+        let (threshold, skip_window) = match tier {
+            super::SendTier::High => (DEFAULT_THRESHOLD_HIGH, DEFAULT_SKIP_WINDOW_HIGH),
+            super::SendTier::Default => (DEFAULT_THRESHOLD_DEFAULT, DEFAULT_SKIP_WINDOW_DEFAULT),
+        };
+        Self::from_env(threshold).with_skip_window(skip_window_from_env(skip_window))
+    }
+
+    /// The invocations skipped while Open.
+    pub fn skip_window(&self) -> u32 {
+        self.skip_window
     }
 
     /// `N`, the consecutive failures that open a kind.
@@ -134,9 +150,9 @@ impl ConsecutiveFailureBreaker {
         self.threshold
     }
 
-    /// The open window in invocations (`2N`).
+    /// The open window in invocations.
     fn open_window(&self) -> u32 {
-        self.threshold.saturating_mul(2)
+        self.skip_window
     }
 
     /// The state stays usable after a panic elsewhere poisoned the lock: recover it, as
@@ -175,7 +191,7 @@ impl CircuitBreaker for ConsecutiveFailureBreaker {
     }
 
     fn record_result(&self, kind: SendKind, permit: SendPermit, outcome: SendOutcome) {
-        let threshold = self.threshold;
+        let (threshold, open_window) = (self.threshold, self.open_window());
         let mut map = self.lock();
         let entry = map.entry(kind).or_default();
         match (entry.state, outcome) {
@@ -197,7 +213,7 @@ impl CircuitBreaker for ConsecutiveFailureBreaker {
                          (skipping sends for {} invocations)",
                         kind,
                         entry.failures,
-                        threshold.saturating_mul(2)
+                        open_window
                     );
                 }
             }
@@ -238,9 +254,29 @@ impl CircuitBreaker for ConsecutiveFailureBreaker {
 pub const CIRCUIT_BREAKER_THRESHOLD_ENV_VAR: &str = "NEW_RELIC_EXTENSION_CIRCUIT_BREAKER_THRESHOLD";
 
 /// Per-tier default thresholds. Only `N` is configured; open window (`2N`) and
-/// buffer cap (`3N`, in the send path) derive from it.
+/// buffer cap (`4N`, in the send path) derive from it.
 pub const DEFAULT_THRESHOLD_HIGH: u32 = 5;
 pub const DEFAULT_THRESHOLD_DEFAULT: u32 = 10;
+
+/// Invocations skipped while Open (`NEW_RELIC_EXTENSION_CIRCUIT_BREAKER_SKIP_INVOKES`).
+pub const SKIP_WINDOW_ENV_VAR: &str = "NEW_RELIC_EXTENSION_CIRCUIT_BREAKER_SKIP_INVOKES";
+pub const DEFAULT_SKIP_WINDOW_HIGH: u32 = 15;
+pub const DEFAULT_SKIP_WINDOW_DEFAULT: u32 = 30;
+
+/// Read the skip window: empty or unset uses `default`; an invalid value warns and uses `default`.
+pub fn skip_window_from_env(default: u32) -> u32 {
+    let Ok(raw) = std::env::var(SKIP_WINDOW_ENV_VAR) else { return default };
+    if raw.trim().is_empty() {
+        return default;
+    }
+    raw.trim().parse::<u32>().map_or_else(
+        |_| {
+            tracing::warn!("Invalid {} value '{}' - falling back to {}", SKIP_WINDOW_ENV_VAR, raw, default);
+            default
+        },
+        |n| n.max(1),
+    )
+}
 
 /// Parse `NEW_RELIC_EXTENSION_CIRCUIT_BREAKER_THRESHOLD`. Empty/unset falls back
 /// to `default` silently (the expected case); a present-but-invalid value warns
@@ -261,10 +297,10 @@ pub fn parse_threshold(raw: &str, default: u32) -> u32 {
     })
 }
 
-/// Retry-buffer cap for a tier: `3N`, so the buffers match the breaker's fill/retry/slide cycle.
+/// Retry-buffer cap for a tier: `4N`, so a buffer holds the whole skip window plus the invokes around it.
 /// Both the agent-payload and the telemetry buffers use this, so they cannot drift from `N`.
 pub fn buffer_cap_for(tier: super::SendTier) -> usize {
-    3 * ConsecutiveFailureBreaker::for_tier(tier).threshold() as usize
+    4 * ConsecutiveFailureBreaker::for_tier(tier).threshold() as usize
 }
 
 pub fn threshold_from_env(default: u32) -> u32 {
@@ -395,16 +431,16 @@ mod tests {
     // --- Per-tier N (open window derives as 2N) ---
 
     #[test]
-    fn default_tier_threshold_opens_at_10_and_skips_20() {
-        let b = ConsecutiveFailureBreaker::new(DEFAULT_THRESHOLD_DEFAULT); // 10
+    fn default_tier_opens_at_10_failures_and_skips_30_invokes() {
+        let b = ConsecutiveFailureBreaker::new(DEFAULT_THRESHOLD_DEFAULT).with_skip_window(DEFAULT_SKIP_WINDOW_DEFAULT);
         fail_n(&b, SendKind::ApmCollector, 9);
         assert_eq!(b.state(SendKind::ApmCollector), BreakerState::Closed);
         b.record_result(SendKind::ApmCollector, SendPermit::Normal, SendOutcome::Failure); // 10th
         assert_eq!(b.state(SendKind::ApmCollector), BreakerState::Open);
-        for _ in 0..20 {
+        for _ in 0..30 {
             assert!(b.allow_send(SendKind::ApmCollector).is_none());
         }
-        assert!(b.allow_send(SendKind::ApmCollector).is_some()); // retry after 2N=20
+        assert!(b.allow_send(SendKind::ApmCollector).is_some()); // the probe after 30 skipped invokes
     }
 
     #[test]

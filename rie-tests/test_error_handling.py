@@ -88,7 +88,7 @@ def test_a_full_buffer_names_the_request_it_drops(rie: Rie) -> None:
     ids += [rie.invoke() for _ in range(2 * N + 1 + 2 * N)]  # skipped, probe (fails, reopens), skipped again
     settle()
     dropped = re.findall(r"dropping \d+ (?:payload\(s\)|item\(s\)) of request ([0-9a-f-]{36}) \(the oldest\)", rie.logs())
-    assert dropped, f"buffer cap is 3N={3 * N} invocations; nothing was dropped\n{rie.logs()[-3000:]}"
+    assert dropped, f"buffer cap is 4N={4 * N} invocations; nothing was dropped\n{rie.logs()[-3000:]}"
     assert set(dropped) <= set(ids), "the log names a request this test invoked"
     assert dropped[0] == min(dropped, key=ids.index), "the oldest request goes first"
 
