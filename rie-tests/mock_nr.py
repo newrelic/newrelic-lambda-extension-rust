@@ -31,12 +31,17 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):  # keep the container log for the extension, not the mock
         pass
 
+    @staticmethod
+    def _sanitize_header_part(value):
+        """Remove CR/LF and other control chars to prevent header injection/splitting."""
+        return "".join(ch for ch in str(value) if ch >= " " and ch != "\x7f")
+
     def _reply(self, status, body=b"{}", headers=None):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         for name, value in (headers or {}).items():
-            self.send_header(name, value)
+            self.send_header(self._sanitize_header_part(name), self._sanitize_header_part(value))
         self.end_headers()
         self.wfile.write(body)
 

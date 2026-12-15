@@ -298,7 +298,16 @@ In APM mode the extension can send an invocation's telemetry in one of two ways,
 - Logs are sent once per invocation. A failed chunk carries over to the next invocation.
 - Metric API requests are gzip-compressed, and retries and shutdown reports merge into as few requests as the 900 KB size limit allows.
 - `SHUTDOWN` runs independent sends concurrently.
-- Retry buffers are capped: 30 telemetry items (15 in `high` tier) and 100 Metric API batches.
+
+Retry buffers are capped. When one is full, the oldest entry is dropped.
+
+| Buffer | Holds | Capacity |
+|--------|-------|----------|
+| Agent payloads | Failed APM agent payloads | `3N` invocations: 30 (`default`), 15 (`high`) |
+| Telemetry | Failed per-type telemetry | `3N` invocations: 30 (`default`), 15 (`high`) |
+| Platform reports | Failed `platform.report` lines | 100 reports, then dropped after the retry limit |
+| Metric API | Failed metric batches | 100 batches |
+| Logs | Failed log entries | 100 per type (function, platform, extension), dropped after 3 retries |
 
 Lambda Managed Instances (LMI) have no breaker and no `high` tier.
 
