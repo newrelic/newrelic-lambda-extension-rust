@@ -331,4 +331,251 @@ mod tests {
         let msg = decode_license_key(r#"{"Other":"SECRETVALUE"}"#).unwrap_err().to_string();
         assert!(msg.contains("missing field `LicenseKey`") && !msg.contains("SECRETVALUE"), "{msg}");
     }
+
+    // =========================================================================
+    // Cross-region ARNs: the client must use the region in the ARN
+    // =========================================================================
+
+    #[test]
+    fn arn_region_parses_secrets_manager_and_ssm_arns() {
+        use super::super::credentials::arn_region;
+        let sm = "arn:aws:secretsmanager:us-west-2:123456789012:secret:nr-license-AbCdEf";
+        assert_eq!(arn_region(sm, "secretsmanager"), Some("us-west-2"));
+        // Partial ARN (no random 6-character suffix) still carries the region.
+        assert_eq!(
+            arn_region(
+                "arn:aws:secretsmanager:eu-west-1:123456789012:secret:nr-license",
+                "secretsmanager"
+            ),
+            Some("eu-west-1")
+        );
+        assert_eq!(
+            arn_region(
+                "arn:aws:ssm:ap-south-1:123456789012:parameter/newrelic/license",
+                "ssm"
+            ),
+            Some("ap-south-1")
+        );
+        // Other partitions.
+        assert_eq!(
+            arn_region(
+                "arn:aws-cn:secretsmanager:cn-north-1:123456789012:secret:nr",
+                "secretsmanager"
+            ),
+            Some("cn-north-1")
+        );
+        assert_eq!(
+            arn_region(
+                "arn:aws-us-gov:ssm:us-gov-west-1:123456789012:parameter/nr",
+                "ssm"
+            ),
+            Some("us-gov-west-1")
+        );
+        // ARN of the other service is not used for this one.
+        assert_eq!(arn_region(sm, "ssm"), None);
+    }
+
+    #[test]
+    fn arn_region_is_none_for_names_and_malformed_arns() {
+        use super::super::credentials::arn_region;
+        for id in [
+            "NEW_RELIC_LICENSE_KEY",
+            "my/secret:with:colons",
+            "/newrelic/license",
+            "",
+            "arn",
+            "arn:aws:secretsmanager",
+            "arn:aws:secretsmanager:us-west-2",
+            "arn:aws:secretsmanager:us-west-2:123456789012",
+            "arn:aws:secretsmanager:us-west-2:123456789012:",
+            "arn:aws:secretsmanager::123456789012:secret:nr",
+            "arn::secretsmanager:us-west-2:123456789012:secret:nr",
+            "arn:aws:secretsmanager:us-west-2::secret:nr",
+            "arn:aws:secretsmanager:US-WEST-2:123456789012:secret:nr",
+            "arn:aws:secretsmanager:us-west-2/x:123456789012:secret:nr",
+            "ARN:aws:secretsmanager:us-west-2:123456789012:secret:nr",
+        ] {
+            assert_eq!(arn_region(id, "secretsmanager"), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn cross_region_only_for_an_arn_in_another_region() {
+        use super::super::credentials::cross_region;
+        let arn = "arn:aws:secretsmanager:us-west-2:123456789012:secret:nr";
+        assert_eq!(
+            cross_region(arn, "secretsmanager", Some("us-east-1")),
+            Some("us-west-2")
+        );
+        assert_eq!(cross_region(arn, "secretsmanager", Some("us-west-2")), None);
+        assert_eq!(cross_region(arn, "secretsmanager", None), Some("us-west-2"));
+        assert_eq!(
+            cross_region("nr-license", "secretsmanager", Some("us-east-1")),
+            None
+        );
+    }
+
+    async fn sdk_config(region: &'static str, endpoint: &str) -> aws_config::SdkConfig {
+        aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .region(aws_config::Region::new(region))
+            .endpoint_url(endpoint)
+            .credentials_provider(aws_sdk_secretsmanager::config::Credentials::new(
+                "test-key-id",
+                "test-secret-key",
+                None,
+                None,
+                "test",
+            ))
+            .retry_config(aws_config::retry::RetryConfig::disabled())
+            .load()
+            .await
+    }
+
+    /// A cross-region ARN gets a client for the ARN's region; names and same-region ARNs keep the default client.
+    #[tokio::test]
+    async fn client_for_cross_region_arn_uses_arn_region() {
+        use super::super::credentials::{secrets_manager_client_for, ssm_client_for};
+        let conf = sdk_config("us-east-1", "http://127.0.0.1:1").await;
+        let secrets_default = aws_sdk_secretsmanager::Client::new(&conf);
+        let params_default = aws_sdk_ssm::Client::new(&conf);
+        let secret_client_region = |id| {
+            secrets_manager_client_for(&conf, &secrets_default, id)
+                .config()
+                .region()
+                .map(ToString::to_string)
+        };
+        let param_client_region = |id| {
+            ssm_client_for(&conf, &params_default, id)
+                .config()
+                .region()
+                .map(ToString::to_string)
+        };
+
+        assert_eq!(
+            secret_client_region("arn:aws:secretsmanager:us-west-2:123456789012:secret:nr")
+                .as_deref(),
+            Some("us-west-2")
+        );
+        assert_eq!(
+            secret_client_region("arn:aws:secretsmanager:us-east-1:123456789012:secret:nr")
+                .as_deref(),
+            Some("us-east-1")
+        );
+        assert_eq!(
+            secret_client_region("nr-license").as_deref(),
+            Some("us-east-1")
+        );
+        assert_eq!(
+            param_client_region("arn:aws:ssm:eu-central-1:123456789012:parameter/nr").as_deref(),
+            Some("eu-central-1")
+        );
+        assert_eq!(
+            param_client_region("/newrelic/license").as_deref(),
+            Some("us-east-1")
+        );
+    }
+
+    /// End to end: the `GetSecretValue` request for a cross-region ARN is signed for the ARN's region.
+    #[tokio::test]
+    async fn cross_region_secret_request_is_signed_for_arn_region() {
+        use super::super::credentials::secrets_manager_client_for;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "application/x-amz-json-1.1")
+                    .set_body_string(
+                        r#"{"SecretString":"{\"LicenseKey\":\"test-license-key-12345\"}"}"#,
+                    ),
+            )
+            .mount(&mock)
+            .await;
+
+        let conf = sdk_config("us-east-1", &mock.uri()).await;
+        let default = aws_sdk_secretsmanager::Client::new(&conf);
+        let arn = "arn:aws:secretsmanager:us-west-2:123456789012:secret:nr-license-AbCdEf";
+        let client = secrets_manager_client_for(&conf, &default, arn);
+        let response = client
+            .get_secret_value()
+            .secret_id(arn)
+            .send()
+            .await
+            .expect("mocked GetSecretValue");
+        assert!(response.secret_string().is_some());
+
+        let requests = mock
+            .received_requests()
+            .await
+            .expect("request recording on");
+        let auth = requests[0]
+            .headers
+            .get("authorization")
+            .expect("signed request")
+            .to_str()
+            .unwrap_or_default();
+        assert!(
+            auth.contains("/us-west-2/secretsmanager/aws4_request"),
+            "signed for wrong region: {auth}"
+        );
+    }
+
+    /// A configured secret that fails logs a WARN with the AWS error code and message (not only DEBUG),
+    /// so the user can see why the extension runs in no-op mode.
+    #[tokio::test]
+    async fn failed_configured_secret_warns_with_the_aws_error() {
+        use super::super::credentials::warn_on_failure;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .insert_header("Content-Type", "application/x-amz-json-1.1")
+                    .set_body_string(r#"{"__type":"AccessDeniedException","Message":"not authorized to perform secretsmanager:GetSecretValue"}"#),
+            )
+            .mount(&mock)
+            .await;
+
+        let conf = sdk_config("us-east-1", &mock.uri()).await;
+        let client = aws_sdk_secretsmanager::Client::new(&conf);
+        let err = client
+            .get_secret_value()
+            .secret_id("nr-license")
+            .send()
+            .await
+            .expect_err("mocked AccessDenied");
+        let result: anyhow::Result<String> = Err(err.into());
+
+        let buf = crate::log_hygiene_local_tests::Buf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let result = tracing::subscriber::with_default(sub, || {
+            warn_on_failure(result, "NEW_RELIC_LICENSE_KEY_SECRET")
+        });
+        assert!(result.is_err());
+
+        let logged = String::from_utf8_lossy(
+            &buf.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .to_string();
+        assert_eq!(
+            logged.matches("WARN").count(),
+            1,
+            "expected one WARN, got: {logged}"
+        );
+        assert!(
+            logged.contains("NEW_RELIC_LICENSE_KEY_SECRET")
+                && logged.contains("AccessDeniedException"),
+            "{logged}"
+        );
+    }
 }

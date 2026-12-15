@@ -10,13 +10,14 @@
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use aws_config::BehaviorVersion;
+use aws_config::{BehaviorVersion, Region, SdkConfig};
 use aws_sdk_secretsmanager::Client as SecretsManagerClient;
 use aws_sdk_ssm::Client as SsmClient;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use tracing::{debug, info, warn};
 use crate::config::Configuration;
+use crate::newrelic::client::error_chain;
 
 pub(crate) const SYSTEM_BUNDLE_PATHS: &[&str] = &[
     "/etc/pki/tls/certs/ca-bundle.crt",
@@ -168,8 +169,100 @@ impl SsmAPI for DefaultSsm {
     }
 }
 
+/// Region of an ARN (`arn:<partition>:<service>:<region>:<account>:<resource>`) of `service`.
+/// None for a plain name, an ARN of another service or a malformed ARN. Any partition is accepted
+/// (`aws`, `aws-cn`, `aws-us-gov`): the SDK resolves the partition's endpoint from the region.
+pub(crate) fn arn_region<'a>(id: &'a str, service: &str) -> Option<&'a str> {
+    let mut parts = id.splitn(6, ':');
+    let (prefix, partition, arn_service, region, account, resource) = (
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+    );
+    let region_ok = !region.is_empty()
+        && region
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if prefix != "arn"
+        || partition.is_empty()
+        || arn_service != service
+        || !region_ok
+        || account.is_empty()
+        || resource.is_empty()
+    {
+        return None;
+    }
+    Some(region)
+}
+
+/// Region of `id` when it is an ARN in a region other than `client_region`. Secrets Manager and SSM
+/// only find a secret/parameter through the endpoint of its own region, so such an ARN needs its own client.
+pub(crate) fn cross_region<'a>(
+    id: &'a str,
+    service: &str,
+    client_region: Option<&str>,
+) -> Option<&'a str> {
+    arn_region(id, service).filter(|r| Some(*r) != client_region)
+}
+
+/// Secrets Manager client for `secret_id`: `default` for a name or a same-region ARN,
+/// else a client with the same settings (no retries, credentials) for the ARN's region.
+pub(crate) fn secrets_manager_client_for(
+    sdk_config: &SdkConfig,
+    default: &SecretsManagerClient,
+    secret_id: &str,
+) -> SecretsManagerClient {
+    match cross_region(
+        secret_id,
+        "secretsmanager",
+        sdk_config.region().map(Region::as_ref),
+    ) {
+        Some(region) => {
+            debug!(
+                "Secret ARN is in region {}, using a Secrets Manager client for that region",
+                region
+            );
+            let conf = aws_sdk_secretsmanager::config::Builder::from(sdk_config)
+                .region(Region::new(region.to_string()))
+                .build();
+            SecretsManagerClient::from_conf(conf)
+        }
+        None => default.clone(),
+    }
+}
+
+/// SSM client for `parameter_name`: `default` for a name or a same-region ARN,
+/// else a client with the same settings (no retries, credentials) for the ARN's region.
+pub(crate) fn ssm_client_for(
+    sdk_config: &SdkConfig,
+    default: &SsmClient,
+    parameter_name: &str,
+) -> SsmClient {
+    match cross_region(
+        parameter_name,
+        "ssm",
+        sdk_config.region().map(Region::as_ref),
+    ) {
+        Some(region) => {
+            debug!(
+                "SSM parameter ARN is in region {}, using an SSM client for that region",
+                region
+            );
+            let conf = aws_sdk_ssm::config::Builder::from(sdk_config)
+                .region(Region::new(region.to_string()))
+                .build();
+            SsmClient::from_conf(conf)
+        }
+        None => default.clone(),
+    }
+}
+
 /// Global AWS configuration and clients
 struct AwsClients {
+    sdk_config: SdkConfig,
     secrets_manager: DefaultSecretsManager,
     ssm: DefaultSsm,
 }
@@ -222,6 +315,7 @@ async fn initialize_aws_clients() -> Result<()> {
     let ssm = ssm_result.map_err(|e| anyhow!("SSM client failed: {}", e))?;
     
     let clients = AwsClients {
+        sdk_config: config,
         secrets_manager: DefaultSecretsManager::new(secrets_manager),
         ssm: DefaultSsm::new(ssm),
     };
@@ -270,7 +364,14 @@ async fn try_license_key_from_secret(secret_id: &str) -> Result<String> {
     
 
     
-    let secret_string = clients.secrets_manager.get_secret_value(secret_id).await?;
+    let client = secrets_manager_client_for(
+        &clients.sdk_config,
+        &clients.secrets_manager.client,
+        secret_id,
+    );
+    let secret_string = DefaultSecretsManager::new(client)
+        .get_secret_value(secret_id)
+        .await?;
     
     let license_key = decode_license_key(&secret_string)?;
     
@@ -286,11 +387,29 @@ async fn try_license_key_from_ssm_parameter(parameter_name: &str) -> Result<Stri
     
 
     
-    let parameter_value = clients.ssm.get_parameter(parameter_name).await?.trim().to_string();
+    let client = ssm_client_for(&clients.sdk_config, &clients.ssm.client, parameter_name);
+    let parameter_value = DefaultSsm::new(client)
+        .get_parameter(parameter_name)
+        .await?
+        .trim()
+        .to_string();
 
 
 
     Ok(parameter_value)
+}
+
+/// Log the real cause when a configured secret/parameter fails: the caller only reports
+/// "no license key" and runs in no-op mode. The error never contains the secret value.
+pub(crate) fn warn_on_failure(result: Result<String>, source: &str) -> Result<String> {
+    if let Err(e) = &result {
+        warn!(
+            "Failed to get the New Relic license key from {}: {}",
+            source,
+            error_chain(e.as_ref())
+        );
+    }
+    result
 }
 
 /// Get New Relic license key from AWS sources only This function is called only when environment variables are not available.
@@ -303,27 +422,39 @@ pub async fn get_new_relic_license_key(conf: &Configuration) -> Result<String> {
     if let Ok(secret_name_or_arn) = std::env::var(ENV_LICENSE_KEY_SECRET) {
         if !secret_name_or_arn.is_empty() {
             debug!("Using NEW_RELIC_LICENSE_KEY_SECRET environment variable to fetch from Secrets Manager: {}", secret_name_or_arn);
-            return try_license_key_from_secret(&secret_name_or_arn).await;
+            return warn_on_failure(
+                try_license_key_from_secret(&secret_name_or_arn).await,
+                ENV_LICENSE_KEY_SECRET,
+            );
         }
     }
     
     if let Ok(parameter_name_or_arn) = std::env::var(ENV_LICENSE_KEY_SSM_PARAMETER) {
         if !parameter_name_or_arn.is_empty() {
             debug!("Using NEW_RELIC_LICENSE_KEY_SSM_PARAMETER_NAME environment variable to fetch from SSM: {}", parameter_name_or_arn);
-            return try_license_key_from_ssm_parameter(&parameter_name_or_arn).await;
+            return warn_on_failure(
+                try_license_key_from_ssm_parameter(&parameter_name_or_arn).await,
+                ENV_LICENSE_KEY_SSM_PARAMETER,
+            );
         }
     }
     
     let secret_id = &conf.license_key_secret_id;
     if !secret_id.is_empty() {
 
-        return try_license_key_from_secret(secret_id).await;
+        return warn_on_failure(
+            try_license_key_from_secret(secret_id).await,
+            "the configured Secrets Manager secret",
+        );
     }
     
     let parameter_name = &conf.license_key_ssm_parameter_name;
     if !parameter_name.is_empty() {
 
-        return try_license_key_from_ssm_parameter(parameter_name).await;
+        return warn_on_failure(
+            try_license_key_from_ssm_parameter(parameter_name).await,
+            "the configured SSM parameter",
+        );
     }
     
 
