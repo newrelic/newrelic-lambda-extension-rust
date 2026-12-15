@@ -387,6 +387,38 @@ impl FailedBuffer {
         queue.push_back(entry);
     }
 
+    /// Put a retried entry back at the oldest end, so a log that keeps failing does not block the
+    /// newer failures behind it. A full queue drops the entry: it is the oldest, as in `push`.
+    fn push_oldest(&mut self, entry: FailedLogEntry) {
+        let queue = match entry.log_type {
+            LogType::Function => &mut self.function,
+            LogType::Platform => &mut self.platform,
+            LogType::Extension => &mut self.extension,
+        };
+        if queue.len() >= MAX_FAILED_BUFFER_PER_TYPE {
+            warn!("failed_buffer[{:?}] at capacity ({}) - dropping the retried log (request {})", entry.log_type, MAX_FAILED_BUFFER_PER_TYPE, entry.original_request_id);
+            return;
+        }
+        queue.push_front(entry);
+    }
+
+    /// Like `drain_partitioned`, but only the entries of the newest failed request (the last
+    /// entry pushed). Older requests stay for later invokes, one request per invoke.
+    fn drain_newest_request(&mut self) -> (Vec<FailedLogEntry>, Vec<FailedLogEntry>) {
+        let Some(newest) = self.function.back().or(self.platform.back()).or(self.extension.back()).map(|e| e.original_request_id.clone()) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut take = |queue: &mut VecDeque<FailedLogEntry>| -> Vec<FailedLogEntry> {
+            let (mine, rest): (Vec<_>, Vec<_>) = queue.drain(..).partition(|e| e.original_request_id == newest);
+            *queue = rest.into();
+            mine
+        };
+        let mut high = take(&mut self.function);
+        high.extend(take(&mut self.platform));
+        let low = take(&mut self.extension);
+        (high, low)
+    }
+
     /// Drain all entries, returning `(high_priority, low_priority)` matching the
     /// existing `start_invocation_retry` partition: Function + Platform first,
     /// then Extension.
@@ -800,7 +832,7 @@ impl LogProcessor {
                 "Shutdown drain: pass {} with {} log(s) still in failed_logs_buffer",
                 attempt, remaining
             );
-            self.start_invocation_retry();
+            self.start_invocation_retry_all();
             if let Err(e) = self.flush().await {
                 warn!("Shutdown drain pass {} failed: {}", attempt, e);
                 return Err(e);
@@ -1266,6 +1298,12 @@ impl LogProcessor {
         }
     }
 
+    fn push_oldest_to_failed_buffer(&self, entry: FailedLogEntry) {
+        if let Ok(mut buf) = self.failed_logs_buffer.lock() {
+            buf.push_oldest(entry);
+        }
+    }
+
     /// Snapshot (clone, don't drain) the current `log_batch` — for a caller
     /// that needs a write-ahead record of "what's about to be sent" *before*
     /// handing the real send off to something that might be aborted
@@ -1310,15 +1348,28 @@ impl LogProcessor {
     ///
     /// Must be called exactly once per invocation, before flush().
     /// Calling twice without an intervening flush() aborts the prior retry task and may lose in-flight logs.
+    ///
+    /// Retries the newest failed invocation only, so a backlog is spread over later invokes
+    /// instead of landing on one. A log that fails again goes back to the oldest end.
     pub fn start_invocation_retry(&self) {
+        self.start_retry(false);
+    }
+
+    /// Like `start_invocation_retry`, but for every failed invocation at once. Shutdown only:
+    /// there is no later invoke to leave the rest to.
+    fn start_invocation_retry_all(&self) {
+        self.start_retry(true);
+    }
+
+    fn start_retry(&self, all: bool) {
         // Drain atomically per-type — release lock before any async work.
-        // drain_partitioned returns (Function+Platform, Extension) already split.
+        // The drain returns (Function+Platform, Extension) already split.
         let (high_pri, low_pri): (Vec<_>, Vec<_>) = {
             let mut buf = self.failed_logs_buffer.lock_safe();
             if buf.is_empty() {
                 return;
             }
-            buf.drain_partitioned()
+            if all { buf.drain_partitioned() } else { buf.drain_newest_request() }
         };
 
         let prepare = |group: Vec<FailedLogEntry>| -> Vec<FailedLogEntry> {
@@ -1384,7 +1435,7 @@ impl LogProcessor {
                             } else {
                                 warn!("Invocation retry send failed after in-task retries: {} — re-buffering {} logs (origin req: {})", e, chunk.len(), origin_req);
                                 for entry in chunk {
-                                    proc.push_to_failed_buffer(entry);
+                                    proc.push_oldest_to_failed_buffer(entry);
                                 }
                             }
                         }

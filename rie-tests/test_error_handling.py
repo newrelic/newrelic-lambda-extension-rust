@@ -2,8 +2,6 @@
 import re
 import time
 
-import pytest
-
 from conftest import Rie, configured
 
 RETRIED = r"Successfully retried [\w ]+ for request ([0-9a-f-]{36})"
@@ -107,8 +105,6 @@ def test_a_failed_log_send_is_not_retried_in_the_invoke_that_failed(rie: Rie) ->
     assert len(log_posts(rie, mark)) == 1, f"one attempt, the retry waits for the next invoke: {log_posts(rie, mark)}"
 
 
-@pytest.mark.xfail(reason="finding: the whole failed-log backlog is resent in the first invoke after recovery "
-                          "(one merged POST); it should be spread over invokes", strict=False)
 @configured({"NEW_RELIC_EXTENSION_CIRCUIT_BREAKER_THRESHOLD": "50"})
 def test_failed_logs_are_retried_spread_over_invokes_not_all_at_once(rie: Rie) -> None:
     rie.mode(log=503)

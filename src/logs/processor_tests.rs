@@ -13,7 +13,7 @@
 
 #[cfg(test)]
 mod tests {
-    use super::super::{LogProcessor, LogType, FailedLogEntry, RequestTraceMap, RequestLogBuffer, MAX_TRACE_ID_MAP};
+    use super::super::{LogProcessor, LogType, FailedLogEntry, FailedBuffer, RequestTraceMap, RequestLogBuffer, MAX_TRACE_ID_MAP, MAX_FAILED_BUFFER_PER_TYPE};
     use crate::newrelic::flush::Flush;
     use crate::config::ExtensionConfig;
     use crate::context::InvocationContext;
@@ -1078,6 +1078,63 @@ mod tests {
         // If the entry was filtered out, handle is None (nothing to send)
         assert!(p.invocation_retry_handle.lock().unwrap().is_none(),
             "No handle should be created when all entries are exhausted");
+    }
+
+    fn entry_of(request_id: &str, log_type: LogType) -> FailedLogEntry {
+        FailedLogEntry { original_request_id: request_id.to_string(), ..make_entry(log_type, 0) }
+    }
+
+    // A retry pass takes the newest failed invocation only; the rest wait for later invokes.
+    #[tokio::test]
+    async fn test_start_invocation_retry_takes_only_the_newest_request() {
+        let p = create_test_processor();
+        p.push_to_failed_buffer(entry_of("a", LogType::Function));
+        p.push_to_failed_buffer(entry_of("a", LogType::Platform));
+        p.push_to_failed_buffer(entry_of("b", LogType::Function));
+        p.push_to_failed_buffer(entry_of("c", LogType::Function));
+        p.push_to_failed_buffer(entry_of("c", LogType::Extension));
+        p.start_invocation_retry();
+        assert_eq!(p.failed_logs_buffer.lock().unwrap().len(), 3, "only request c (2 logs) was taken");
+        assert!(p.failed_logs_buffer.lock().unwrap().iter_all().all(|e| e.original_request_id != "c"));
+    }
+
+    // Shutdown has no later invoke, so it still drains everything.
+    #[tokio::test]
+    async fn test_flush_on_shutdown_still_drains_every_request() {
+        let p = create_test_processor();
+        for id in ["a", "b", "c"] {
+            // Past the retry budget, so nothing is sent and the loop ends at once.
+            p.push_to_failed_buffer(FailedLogEntry { retry_count: 3, ..entry_of(id, LogType::Function) });
+        }
+        let _ = p.flush_on_shutdown().await;
+        assert_eq!(p.failed_logs_buffer_len(), 0);
+    }
+
+    #[test]
+    fn test_drain_newest_request_on_an_empty_buffer_returns_nothing() {
+        let (high, low) = FailedBuffer::new().drain_newest_request();
+        assert!(high.is_empty() && low.is_empty());
+    }
+
+    #[test]
+    fn test_push_oldest_puts_a_failed_retry_at_the_front() {
+        let mut buf = FailedBuffer::new();
+        buf.push(entry_of("a", LogType::Function));
+        buf.push_oldest(entry_of("b", LogType::Function));
+        assert_eq!(buf.front_of(LogType::Function).unwrap().original_request_id, "b");
+        let (high, _) = buf.drain_newest_request();
+        assert_eq!(high[0].original_request_id, "a", "the retried entry is not the newest");
+    }
+
+    #[test]
+    fn test_push_oldest_into_a_full_queue_drops_the_retried_entry() {
+        let mut buf = FailedBuffer::new();
+        for i in 0..MAX_FAILED_BUFFER_PER_TYPE {
+            buf.push(entry_of(&format!("r{i}"), LogType::Function));
+        }
+        buf.push_oldest(entry_of("retried", LogType::Function));
+        assert_eq!(buf.len(), MAX_FAILED_BUFFER_PER_TYPE);
+        assert!(buf.iter_all().all(|e| e.original_request_id != "retried"), "newer failures keep their place");
     }
 
     #[tokio::test]
