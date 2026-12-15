@@ -1,3 +1,8 @@
+[features]
+# Enable FIPS-validated crypto for GovCloud / FedRAMP High builds.
+# Commercial builds are unaffected — no cmake/go needed, same binary size.
+fips = ["aws-lc-rs/fips"]
+
 [package]
 name = "newrelic-lambda-extension"
 version = "2.7.5"
@@ -39,6 +44,7 @@ reqwest = { version = "0.13.1", features = ["json", "rustls"], default-features 
 # duplicates introduced).
 rustls = "0.23.36"
 rustls-platform-verifier = "0.7"
+aws-lc-rs = { version = "1.18.1", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tracing = "0.1"

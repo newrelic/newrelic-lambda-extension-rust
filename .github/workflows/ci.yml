@@ -44,7 +44,7 @@ jobs:
         uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Run tests with coverage
-        run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
+        run: cargo llvm-cov --workspace --lcov --output-path lcov.info
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4
@@ -68,3 +68,23 @@ jobs:
 
       - name: Run local log matrix (fails on any leaked secret)
         run: scripts/log-hygiene/run-local.sh
+
+  fips-build:
+    name: FIPS build check (GovCloud)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install cmake and go (required for aws-lc-rs FIPS build)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y cmake golang
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+
+      - name: Build with FIPS feature
+        run: cargo build --features fips
