@@ -2,7 +2,9 @@
 import re
 import time
 
-from conftest import Rie
+import pytest
+
+from conftest import Rie, configured
 
 RETRIED = r"Successfully retried [\w ]+ for request ([0-9a-f-]{36})"
 
@@ -89,3 +91,31 @@ def test_a_full_buffer_names_the_request_it_drops(rie: Rie) -> None:
     assert dropped, f"buffer cap is 3N={3 * N} invocations; nothing was dropped\n{rie.logs()[-3000:]}"
     assert set(dropped) <= set(ids), "the log names a request this test invoked"
     assert dropped[0] == min(dropped, key=ids.index), "the oldest request goes first"
+
+
+def log_posts(rie: Rie, since: int = 0) -> list[dict]:
+    return [r for r in rie.requests()[since:] if r["kind"] == "log"]
+
+
+@configured({"NEW_RELIC_EXTENSION_CIRCUIT_BREAKER_THRESHOLD": "50"})
+def test_a_failed_log_send_is_not_retried_in_the_invoke_that_failed(rie: Rie) -> None:
+    rie.mode(log=503)
+    mark = rie.mark()
+    rie.invoke()
+    settle()
+    assert len(log_posts(rie, mark)) == 1, f"one attempt, the retry waits for the next invoke: {log_posts(rie, mark)}"
+
+
+@pytest.mark.xfail(reason="finding: the whole failed-log backlog is resent in the first invoke after recovery "
+                          "(one merged POST); it should be spread over invokes", strict=False)
+@configured({"NEW_RELIC_EXTENSION_CIRCUIT_BREAKER_THRESHOLD": "50"})
+def test_failed_logs_are_retried_spread_over_invokes_not_all_at_once(rie: Rie) -> None:
+    rie.mode(log=503)
+    for _ in range(3):  # each invoke carries one function log line
+        rie.invoke()
+    settle()
+    rie.mode(log=202)
+    rie.invoke()
+    settle()
+    sent = [int(n) for n in re.findall(r"Invocation retry: sent (\d+) logs successfully", rie.logs())]
+    assert sum(sent) <= 1, f"the first invoke after recovery resent {sum(sent)} earlier logs; expected at most 1"
