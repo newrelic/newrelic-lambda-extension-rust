@@ -18,7 +18,7 @@ import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 PORT = 9999
 OK = {"handshake": 200, "collector": 200, "metric": 202, "log": 202, "telemetry": 202}
@@ -35,6 +35,11 @@ class Handler(BaseHTTPRequestHandler):
     def _sanitize_header_part(value):
         """Remove CR/LF and other control chars to prevent header injection/splitting."""
         return "".join(ch for ch in str(value) if ch >= " " and ch != "\x7f")
+
+    @staticmethod
+    def _own_location(path):
+        """The request's own path for a redirect loop, percent-encoded so it cannot carry CR/LF into a header."""
+        return quote(path, safe="/?=&:%").replace("\r", "").replace("\n", "")
 
     def _reply(self, status, body=b"{}", headers=None):
         self.send_response(status)
@@ -82,7 +87,7 @@ class Handler(BaseHTTPRequestHandler):
         elif action == "echo":
             self._reply(500, f"upstream failed for {self.path}".encode())
         elif action == "redirect":
-            self._reply(302, b"", {"Location": self.path})
+            self._reply(302, b"", {"Location": self._own_location(self.path)})
         return action
 
     def do_POST(self):
